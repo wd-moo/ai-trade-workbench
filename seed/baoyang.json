@@ -1,0 +1,346 @@
+{
+  "seed_version": "1.0",
+  "profile": {
+    "name": "宝洋泳池",
+    "company_name": "Linyi Baoyang Plastic Co., Ltd.",
+    "company_name_alternatives": [
+      {
+        "name": "Linyi Yangchen Import And Export Co., Ltd.",
+        "source": "alibaba",
+        "note": "阿里国际站店铺主体；开发信署名用哪个待朋友确认"
+      }
+    ],
+    "website": "https://baoyangpools.com/",
+    "marketplace_url": "https://lyyangchen.en.alibaba.com/",
+    "location": "Ezhuang Community, Zaoyuan Town, Lanshan District, Linyi City, Shandong Province, China",
+    "positioning": "Manufacturer of PVC inflatable and foldable water play products; serves wholesalers, brand owners and Amazon sellers; OEM/ODM.",
+    "product_lines": [
+      {
+        "name": "Inflatable swimming pool",
+        "zh": "充气泳池",
+        "features": [
+          "Family-sized, kid-friendly, and themed pools for backyard fun"
+        ],
+        "count_on_site": 13,
+        "source": "official_site"
+      },
+      {
+        "name": "Folding pool",
+        "zh": "折叠泳池（免充气）",
+        "features": [
+          "Easy-to-store, non-inflatable solutions for families and pet owners"
+        ],
+        "count_on_site": 5,
+        "source": "official_site"
+      },
+      {
+        "name": "Foldable bathtub",
+        "zh": "折叠浴缸 / 冰浴桶",
+        "features": [
+          "Easy-to-store, non-inflatable",
+          "pet bathtub (meta keyword)",
+          "ice bath / spa tub listings on Alibaba"
+        ],
+        "count_on_site": 18,
+        "source": "official_site+alibaba"
+      },
+      {
+        "name": "Inflatable sand pit",
+        "zh": "充气沙池",
+        "features": [
+          "Creative play areas for kids"
+        ],
+        "count_on_site": 7,
+        "source": "official_site"
+      },
+      {
+        "name": "Inflatable accessories",
+        "zh": "充气泵配件",
+        "features": [
+          "air pumps incl. 600W high-power, hand pump, car air pump"
+        ],
+        "count_on_site": 8,
+        "source": "official_site"
+      },
+      {
+        "name": "Inflatable sofa",
+        "zh": "充气沙发",
+        "features": [],
+        "count_on_site": 4,
+        "source": "official_site"
+      },
+      {
+        "name": "Inflatable mattress",
+        "zh": "充气床垫",
+        "features": [
+          "21/32/40/42/56-hole, automatic/manual pump versions"
+        ],
+        "count_on_site": 10,
+        "source": "official_site"
+      },
+      {
+        "name": "Inflatable water products",
+        "zh": "充气水上用品（桨板、脚踏船、橡皮艇、游泳圈）",
+        "features": [],
+        "count_on_site": 8,
+        "source": "official_site"
+      }
+    ],
+    "selling_points": [
+      {
+        "text": "100% Eco-friendly PVC, 6P/7P free",
+        "source": "official_site",
+        "url": "https://baoyangpools.com/index.php?m=home&c=Lists&a=index&tid=1",
+        "status": "claimed"
+      },
+      {
+        "text": "Full-service OEM & ODM; custom designs for clients' own brands",
+        "source": "official_site",
+        "status": "claimed"
+      },
+      {
+        "text": "High-frequency welding machines and automatic precision cutting systems",
+        "source": "official_site",
+        "status": "claimed"
+      },
+      {
+        "text": "Sample ready in 3-5 days; bulk orders delivered in 20-25 days",
+        "source": "official_site",
+        "status": "claimed"
+      },
+      {
+        "text": "Direct factory price, no middlemen",
+        "source": "official_site",
+        "status": "claimed"
+      },
+      {
+        "text": "Every product undergoes air leakage / inflation test before packaging",
+        "source": "official_site+alibaba",
+        "status": "conflict",
+        "note": "官网写 48 小时，阿里写 24 小时；确认前草稿不写小时数"
+      },
+      {
+        "text": "Factory 20,000+ sqm, 50,000+ units/month",
+        "source": "official_site",
+        "status": "conflict",
+        "note": "阿里供应商卡片写 Floorspace 150m²；确认前草稿不写面积"
+      },
+      {
+        "text": "Existing samples can be sent free; custom sample fee depends on design and logo",
+        "source": "alibaba",
+        "status": "claimed"
+      },
+      {
+        "text": "Logo/pattern customization MOQ 3,000 pcs (specific rectangular inflatable pool listing)",
+        "source": "alibaba",
+        "status": "claimed"
+      }
+    ],
+    "certifications": [
+      {
+        "name": "EN71",
+        "source": "official_site",
+        "status": "unverified"
+      },
+      {
+        "name": "CE",
+        "source": "official_site+alibaba",
+        "status": "unverified"
+      },
+      {
+        "name": "FCC",
+        "source": "official_site",
+        "status": "unverified"
+      },
+      {
+        "name": "ASTM",
+        "source": "official_site",
+        "status": "unverified"
+      },
+      {
+        "name": "SGS verified supplier",
+        "source": "alibaba",
+        "status": "unverified"
+      }
+    ],
+    "moq": "按商品不同：阿里展示 1–100 pieces 不等",
+    "lead_time": "官网：样品 3–5 天，大货 20–25 天；阿里：1–1,000 件 3 天，1,001–5,000 件 15 天，5,001–10,000 件 25 天",
+    "price_range": "阿里展示约 3.3–89 美元/件（Drop Stitch 大型泳池 350–740 美元，来自搜索摘要）",
+    "trade_terms": null,
+    "target_markets": [
+      {
+        "market": "Argentina",
+        "priority": 1,
+        "source": "alibaba"
+      },
+      {
+        "market": "India",
+        "priority": 1,
+        "source": "alibaba"
+      },
+      {
+        "market": "Cameroon",
+        "priority": 1,
+        "source": "alibaba"
+      },
+      {
+        "market": "United States",
+        "priority": 1,
+        "source": "alibaba"
+      },
+      {
+        "market": "Zambia",
+        "priority": 1,
+        "source": "alibaba"
+      },
+      {
+        "market": "United Kingdom",
+        "priority": 2,
+        "source": "inferred"
+      },
+      {
+        "market": "Germany",
+        "priority": 2,
+        "source": "inferred"
+      }
+    ],
+    "buyer_types": [
+      "regional importer/distributor",
+      "toy/outdoor/home wholesaler",
+      "pool & garden retail chain",
+      "baby & kids product channel",
+      "pet product channel",
+      "ice bath / wellness channel",
+      "overseas brand owner (OEM/ODM)",
+      "cross-border e-commerce seller (Amazon etc.)",
+      "camping & outdoor channel"
+    ],
+    "keywords": {
+      "Inflatable swimming pool": [
+        "inflatable pool importer",
+        "inflatable swimming pool wholesaler",
+        "blow up pool wholesale",
+        "kids inflatable pool distributor"
+      ],
+      "Folding pool": [
+        "foldable pool wholesale",
+        "collapsible kiddie pool importer",
+        "non-inflatable pool distributor"
+      ],
+      "Foldable bathtub": [
+        "foldable bathtub wholesale",
+        "portable bathtub distributor",
+        "collapsible ice bath tub supplier",
+        "baby foldable bath tub importer"
+      ],
+      "Inflatable sand pit": [
+        "inflatable sand pit wholesale",
+        "inflatable sandbox distributor"
+      ],
+      "Inflatable mattress": [
+        "inflatable mattress wholesaler",
+        "air mattress distributor",
+        "drop stitch air mattress importer"
+      ],
+      "Inflatable sofa": [
+        "inflatable sofa wholesale",
+        "inflatable lounger distributor"
+      ],
+      "Inflatable water products": [
+        "inflatable paddle board wholesaler",
+        "inflatable kayak distributor",
+        "swim ring wholesale"
+      ],
+      "Inflatable accessories": [
+        "electric air pump wholesale",
+        "pool air pump distributor"
+      ]
+    },
+    "hs_codes": [
+      {
+        "code": "9506.99",
+        "applies_to": "inflatable/foldable pools",
+        "status": "candidate_needs_verification"
+      },
+      {
+        "code": "3926.90",
+        "applies_to": "plastic pool articles (alternative)",
+        "status": "candidate_needs_verification"
+      },
+      {
+        "code": "8414.80",
+        "applies_to": "air pumps",
+        "status": "candidate_needs_verification"
+      },
+      {
+        "code": "8903.10",
+        "applies_to": "inflatable boats",
+        "status": "candidate_needs_verification"
+      }
+    ],
+    "exclusion_rules": {
+      "types": [
+        "peer_factory",
+        "freight_forwarder",
+        "customs_broker",
+        "b2c_only",
+        "unrelated",
+        "self"
+      ],
+      "keywords": [
+        "manufacturer",
+        "factory",
+        "producer",
+        "freight",
+        "forwarder",
+        "logistics",
+        "shipping agency",
+        "customs broker",
+        "clearance"
+      ],
+      "self_names": [
+        "Linyi Baoyang Plastic",
+        "Baoyang",
+        "Linyi Yangchen Import And Export",
+        "Yangchen"
+      ]
+    },
+    "pending_fields": [
+      "开发信署名主体（宝洋塑业 / 阳辰进出口）",
+      "工厂面积与漏气测试时长口径",
+      "认证证书原件、编号、覆盖 SKU",
+      "主推爆款 SKU",
+      "装箱尺寸、装柜量",
+      "贸易术语、起运港、付款方式",
+      "旺季交期与产能",
+      "历史成交客户类型（脱敏）"
+    ],
+    "conflict_needles": [
+      "Linyi Baoyang Plastic Co., Ltd.",
+      "Linyi Yangchen Import And Export Co., Ltd.",
+      "20,000",
+      "20000",
+      "20,000+",
+      "20,000+ sqm",
+      "20,000 sqm",
+      "150 sqm",
+      "floorspace 150",
+      "150m²",
+      "150 m²",
+      "48-hour",
+      "48 hour",
+      "48小时",
+      "48 小时",
+      "24-hour",
+      "24 hour",
+      "24小时",
+      "24 小时"
+    ],
+    "follow_up_schedule_days": [
+      3,
+      7,
+      14
+    ],
+    "first_email_max_words": 80
+  }
+}

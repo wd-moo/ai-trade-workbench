@@ -1,0 +1,390 @@
+"""线索、联系人、背调卡与开发信草稿的读写。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ...db import dumps, get_conn, loads, row_to_dict
+from ...timeutil import now_iso
+from .textutil import normalize_domain, normalize_name
+
+
+def list_leads(profile_id: int | None = None, workspace_id: str = "default") -> list[dict[str, Any]]:
+    sql = "SELECT * FROM leads WHERE workspace_id = ?"
+    params: list[Any] = [workspace_id]
+    if profile_id:
+        sql += " AND profile_id = ?"
+        params.append(profile_id)
+    sql += " ORDER BY id ASC"
+    with get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [serialize_lead(row_to_dict(r) or {}) for r in rows]
+
+
+def get_lead(lead_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+    data = row_to_dict(row)
+    return serialize_lead(data) if data else None
+
+
+def serialize_lead(data: dict[str, Any]) -> dict[str, Any]:
+    item = dict(data)
+    item["contacts"] = list_contacts(int(item["id"])) if item.get("id") else []
+    item["research"] = get_research(int(item["id"])) if item.get("id") else None
+    item["drafts"] = list_drafts(int(item["id"])) if item.get("id") else []
+    return item
+
+
+def find_duplicate(profile_id: int, domain: str, normalized_name: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        if domain:
+            row = conn.execute(
+                "SELECT * FROM leads WHERE profile_id = ? AND domain = ? LIMIT 1",
+                (profile_id, domain),
+            ).fetchone()
+            if row:
+                return row_to_dict(row)
+        if normalized_name:
+            row = conn.execute(
+                "SELECT * FROM leads WHERE profile_id = ? AND normalized_name = ? LIMIT 1",
+                (profile_id, normalized_name),
+            ).fetchone()
+            if row:
+                return row_to_dict(row)
+    return None
+
+
+def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str | None = None) -> dict[str, Any]:
+    stamp = now_iso()
+    website = (payload.get("website") or "").strip()
+    domain = normalize_domain(payload.get("domain") or website)
+    name = (payload.get("company_name") or domain or "未命名公司").strip()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO leads (
+                profile_id, company_name, normalized_name, domain, website, country, buyer_type,
+                product_keywords, source_count, exclusion_flag, status, notes,
+                workspace_id, pipeline_status, workflow_run_id, last_completed_stage,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?)
+            """,
+            (
+                profile_id,
+                name,
+                normalize_name(name),
+                domain,
+                website,
+                payload.get("country") or infer_country(domain),
+                payload.get("buyer_type") or "unknown",
+                payload.get("product_keywords") or "",
+                payload.get("notes") or "",
+                workflow_run_id,
+                stamp,
+                stamp,
+            ),
+        )
+        lead_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO source_records (
+                lead_id, source_type, source_url, source_name, raw_payload_json, import_batch_id, checked_at, created_at, workspace_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'default')
+            """,
+            (
+                lead_id,
+                payload.get("source_type") or "manual",
+                website,
+                payload.get("source_name") or "",
+                dumps(payload),
+                payload.get("import_batch_id"),
+                stamp,
+                stamp,
+            ),
+        )
+    lead = get_lead(lead_id)
+    assert lead is not None
+    return lead
+
+
+def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
+    allowed = {
+        "company_name",
+        "normalized_name",
+        "domain",
+        "website",
+        "country",
+        "buyer_type",
+        "exclusion_flag",
+        "exclusion_reason",
+        "tier",
+        "tier_auto",
+        "status",
+        "notes",
+        "pipeline_status",
+        "fail_reason",
+        "score",
+        "website_title",
+        "website_excerpt",
+        "workflow_run_id",
+        "last_completed_stage",
+        "cross_verified",
+    }
+    sets = []
+    values: list[Any] = []
+    for key, value in fields.items():
+        if key not in allowed:
+            continue
+        sets.append(f"{key} = ?")
+        values.append(value)
+    if not sets:
+        lead = get_lead(lead_id)
+        assert lead is not None
+        return lead
+    sets.append("updated_at = ?")
+    values.append(now_iso())
+    values.append(lead_id)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE leads SET {', '.join(sets)} WHERE id = ?", values)
+    lead = get_lead(lead_id)
+    assert lead is not None
+    return lead
+
+
+def list_contacts(lead_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM contacts WHERE lead_id = ? ORDER BY id ASC", (lead_id,)
+        ).fetchall()
+    return [row_to_dict(r) or {} for r in rows]
+
+
+def replace_contacts(lead_id: int, contacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    stamp = now_iso()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM contacts WHERE lead_id = ?", (lead_id,))
+        for item in contacts:
+            conn.execute(
+                """
+                INSERT INTO contacts (
+                    lead_id, full_name, title, email, is_generic, syntax_ok, mx_status,
+                    verify_status, verify_reason, verified_at, created_at, workspace_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default')
+                """,
+                (
+                    lead_id,
+                    item.get("full_name"),
+                    item.get("title") or "公开邮箱",
+                    item.get("email"),
+                    int(item.get("is_generic") or 0),
+                    item.get("syntax_ok"),
+                    item.get("mx_status") or "unchecked",
+                    item.get("verify_status") or "not_found",
+                    item.get("reason") or item.get("verify_reason") or "",
+                    stamp,
+                    stamp,
+                ),
+            )
+    return list_contacts(lead_id)
+
+
+def save_research(lead_id: int, research: dict[str, Any], generated_by: str) -> dict[str, Any]:
+    stamp = now_iso()
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id FROM research_cards WHERE lead_id = ? ORDER BY id DESC LIMIT 1",
+            (lead_id,),
+        ).fetchone()
+        values = (
+            research.get("summary"),
+            research.get("main_business"),
+            research.get("sells_similar_products"),
+            dumps(research.get("facts") or []),
+            dumps([research.get("hook")] if research.get("hook") else []),
+            research.get("score"),
+            research.get("match_reason"),
+            research.get("followup_check"),
+            generated_by,
+            stamp,
+        )
+        if existing:
+            conn.execute(
+                """
+                UPDATE research_cards SET
+                    summary=?, main_business=?, sells_similar_products=?, facts_json=?,
+                    hook_candidates_json=?, score=?, match_reason=?, followup_check=?, generated_by=?, updated_at=?
+                WHERE id=?
+                """,
+                values + (existing["id"],),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO research_cards (
+                    lead_id, summary, main_business, sells_similar_products, facts_json,
+                    hook_candidates_json, score, match_reason, followup_check, generated_by, workspace_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?)
+                """,
+                (lead_id,) + values[:-1] + (stamp, stamp),
+            )
+    card = get_research(lead_id)
+    assert card is not None
+    return card
+
+
+def get_research(lead_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM research_cards WHERE lead_id = ? ORDER BY id DESC LIMIT 1",
+            (lead_id,),
+        ).fetchone()
+    data = row_to_dict(row)
+    if not data:
+        return None
+    data["facts"] = loads(data.get("facts_json"), [])
+    data["hook_candidates"] = loads(data.get("hook_candidates_json"), [])
+    return data
+
+
+def save_drafts(lead_id: int, contact_id: int | None, draft: dict[str, Any], generated_by: str) -> list[dict[str, Any]]:
+    stamp = now_iso()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM follow_up_tasks WHERE lead_id = ?", (lead_id,))
+        conn.execute("DELETE FROM email_drafts WHERE lead_id = ?", (lead_id,))
+        cur = conn.execute(
+            """
+            INSERT INTO email_drafts (
+                lead_id, contact_id, round, subject, body_en, body_zh, hook_text, hook_source_url,
+                word_count, status, generated_by, requires_human_gate, workspace_id, created_at, updated_at
+            ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, 'default', ?, ?)
+            """,
+            (
+                lead_id,
+                contact_id,
+                draft.get("subject"),
+                draft.get("body_en"),
+                draft.get("body_zh"),
+                draft.get("hook_text"),
+                draft.get("hook_source_url"),
+                draft.get("word_count"),
+                generated_by,
+                stamp,
+                stamp,
+            ),
+        )
+        base_id = int(cur.lastrowid)
+        for item in draft.get("follow_ups") or []:
+            follow = conn.execute(
+                """
+                INSERT INTO email_drafts (
+                    lead_id, contact_id, round, subject, body_en, body_zh, status,
+                    generated_by, requires_human_gate, workspace_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, 1, 'default', ?, ?)
+                """,
+                (
+                    lead_id,
+                    contact_id,
+                    item.get("round"),
+                    item.get("subject"),
+                    item.get("body_en"),
+                    item.get("body_zh"),
+                    generated_by,
+                    stamp,
+                    stamp,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO follow_up_tasks (
+                    lead_id, base_draft_id, round, offset_days, status, draft_id, created_at, workspace_id
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, 'default')
+                """,
+                (
+                    lead_id,
+                    base_id,
+                    item.get("round"),
+                    item.get("offset_days"),
+                    int(follow.lastrowid),
+                    stamp,
+                ),
+            )
+    return list_drafts(lead_id)
+
+
+def list_drafts(lead_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM email_drafts WHERE lead_id = ? ORDER BY round ASC, id ASC",
+            (lead_id,),
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = row_to_dict(row) or {}
+        item["review_result"] = loads(item.get("review_result_json"), None)
+        item["requires_human_gate"] = bool(item.get("requires_human_gate"))
+        items.append(item)
+    return items
+
+
+def get_draft(draft_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
+    data = row_to_dict(row)
+    if not data:
+        return None
+    data["review_result"] = loads(data.get("review_result_json"), None)
+    data["requires_human_gate"] = bool(data.get("requires_human_gate"))
+    return data
+
+
+def update_draft(draft_id: int, **fields: Any) -> dict[str, Any]:
+    allowed = {
+        "subject",
+        "body_en",
+        "body_zh",
+        "status",
+        "review_result_json",
+        "requires_human_gate",
+        "check_result_json",
+        "word_count",
+    }
+    sets = []
+    values: list[Any] = []
+    for key, value in fields.items():
+        if key not in allowed:
+            continue
+        if key in {"review_result_json", "check_result_json"} and not isinstance(value, str):
+            value = dumps(value)
+        sets.append(f"{key} = ?")
+        values.append(value)
+    sets.append("updated_at = ?")
+    values.append(now_iso())
+    values.append(draft_id)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE email_drafts SET {', '.join(sets)} WHERE id = ?", values)
+    draft = get_draft(draft_id)
+    assert draft is not None
+    return draft
+
+
+def infer_country(domain: str) -> str:
+    mapping = {
+        ".co.uk": "United Kingdom",
+        ".uk": "United Kingdom",
+        ".com.au": "Australia",
+        ".au": "Australia",
+        ".ca": "Canada",
+        ".de": "Germany",
+        ".fr": "France",
+        ".in": "India",
+        ".co.za": "South Africa",
+        ".nz": "New Zealand",
+    }
+    for suffix, country in mapping.items():
+        if domain.endswith(suffix):
+            return country
+    if domain.endswith(".com"):
+        return ""
+    return ""

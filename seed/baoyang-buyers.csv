@@ -1,0 +1,42 @@
+company_name,website,country,buyer_type,notes
+Heritage Pool Supply Group,https://www.heritagepoolsupplygroup.com/,United States,distributor,公开泳池用品分销商
+Leslie's Pool Supplies,https://www.lesliespool.com/,United States,retailer,泳池用品零售连锁
+In The Swim,https://www.intheswim.com/,United States,retailer,泳池用品零售
+Blue Wave Products,https://bluewaveproducts.com/,United States,distributor,地上泳池与充气产品
+P&P Imports,https://www.pandpimports.com/,United States,importer,充气产品进口品牌方
+SOL Marketing,https://soltexas.com/,United States,distributor,Intex 充气产品分销
+123 Pools,https://www.123pools.co.uk/,United Kingdom,distributor,英国泳池产品分销
+Easy Spa Direct,https://www.easyspa.co.uk/,United Kingdom,retailer,英国充气泳池与热水浴缸
+Axis Toys,https://www.axistoys.com.au/,Australia,wholesaler,澳新戏水与泳池用品批发
+Qmax Group,https://qmaxgroup.com.au/,Australia,distributor,澳大利亚批发分销
+Ideal Sources,https://idealsources.com.au/,Australia,distributor,澳大利亚 Intex 分销
+Adnohr,https://adnohr.com.au/,Australia,distributor,澳大利亚玩具批发
+ATL Distributing,https://atldistributing.ca/,Canada,distributor,加拿大水上玩具批发
+Aquiform,https://www.aquiform.com/,Canada,distributor,加拿大泳池与水疗分销
+Wholesale Resort Accessories,https://www.wholesaleresortaccessories.com/,United States,wholesaler,美国度假村充气产品批发
+Pool Supply World,https://www.poolsupplyworld.com/,United States,retailer,泳池用品电商
+Jacksons Leisure Supplies,https://www.swimmingpooltoys.co.uk/,United Kingdom,wholesaler,英国泳池玩具与充气产品
+Inflatable Toy World,https://www.inflatabletoyworld.co.uk/,United Kingdom,wholesaler,英国充气玩具批发
+Wholesale Summer Toys,https://wholesalesummertoys.co.uk/,United Kingdom,wholesaler,英国夏季玩具批发
+Formula Sports,https://www.formulasports.com.au/,Australia,distributor,澳大利亚运动与游戏分销批发
+Sunfloats,https://www.sunfloats.com/,Canada,brand,美加充气浮排品牌渠道
+Recreonics,https://www.recreonics.com/,United States,distributor,美国商用泳池设备分销
+Poolweb,https://www.poolweb.com/,United States,distributor,美国商用泳池用品
+Pioneer Family Pools,https://www.pioneerfamilypools.ca/,Canada,retailer,加拿大泳池零售
+GEM Imports,https://www.gemimports.co.uk/,United Kingdom,importer,英国批发进口商
+Inyo Pools,https://www.inyopools.com/,United States,retailer,美国泳池设备零售
+PoolZoom,https://www.poolzoom.com/,United States,retailer,美国泳池用品零售
+Spa Parts Plus,https://www.spaparts.com/,Canada,distributor,加拿大 spa 配件分销
+Leisure Pools and Spas,https://www.leisurepoolsandspas.com/,United States,retailer,美国泳池与热水浴缸零售
+Discount Pool Supply Canada,https://www.discountpoolsupply.com/,Canada,retailer,加拿大泳池用品零售
+FUNBOY,https://www.funboy.com/,United States,brand,充气休闲品牌方
+Bestway USA,https://bestwayusa.com/,United States,brand,充气与地上泳池品牌渠道
+POOLCORP,https://www.poolcorp.com/,United States,distributor,公开分销商；本次抓取可能被站点拒绝
+Pinch A Penny,https://pinchapenny.com/,United States,retailer,公开零售连锁；本次抓取可能被站点拒绝
+DK Wholesale,https://dkwholesale.com/,United Kingdom,wholesaler,英国批发商；本次抓取可能被站点拒绝
+Wilton Bradley,https://www.wiltonbradley.com/,United Kingdom,distributor,英国休闲用品供应；本次抓取可能被站点拒绝
+Alibaba Marketplace,https://www.alibaba.com/,China,platform,过滤样本：平台页
+Yellow Pages Directory,https://www.yellowpages.com/,United States,directory,过滤样本：黄页
+Baoyang Self Site,https://baoyangpools.com/,China,self,过滤样本：本企业官网
+Winsun USA,https://winsunusa.com/,United States,peer,过滤样本：充气产品制造商页面
+Polygroup,https://www.polygroup.com/,United States,peer,品牌方兼制造商页面，用于观察过滤与分层

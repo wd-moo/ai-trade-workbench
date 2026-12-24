@@ -1,0 +1,264 @@
+export type JsonMap = Record<string, unknown>;
+
+export interface ProductLine {
+  name: string;
+  zh?: string;
+  features?: string[];
+  count_on_site?: number;
+  source?: string;
+}
+
+export interface SellingPoint {
+  text: string;
+  source?: string;
+  url?: string;
+  status?: string;
+  note?: string;
+}
+
+export interface Certification {
+  name: string;
+  source?: string;
+  status?: string;
+}
+
+export interface TargetMarket {
+  market: string;
+  priority?: number;
+  source?: string;
+  reason?: string;
+}
+
+export interface HsCode {
+  code: string;
+  applies_to?: string;
+  status?: string;
+  note?: string;
+}
+
+export interface ExclusionRules {
+  types?: string[];
+  keywords?: string[];
+  self_names?: string[];
+}
+
+export interface ConflictItem {
+  field: string;
+  index?: number;
+  label: string;
+  title: string;
+  detail?: string;
+  note?: string;
+}
+
+export interface Profile {
+  id: number;
+  name: string;
+  company_name: string;
+  website: string;
+  marketplace_url: string;
+  location: string;
+  positioning: string;
+  product_lines: ProductLine[];
+  selling_points: SellingPoint[];
+  certifications: Certification[];
+  moq: string;
+  lead_time: string;
+  price_range: string;
+  trade_terms: string;
+  target_markets: TargetMarket[];
+  buyer_types: string[];
+  keywords: Record<string, string[]>;
+  hs_codes: HsCode[];
+  exclusion_rules: ExclusionRules;
+  pending_fields: string[];
+  sender_signature: string;
+  extra: JsonMap;
+  is_seed: number;
+  created_at: string;
+  updated_at: string;
+  conflict_items: ConflictItem[];
+  pending_tags: string[];
+}
+
+export interface WebAiTarget {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+}
+
+export interface Settings {
+  ai_mode: "A" | "B" | "C";
+  web_ai_targets: WebAiTarget[];
+  default_web_ai_id: string;
+  api_provider: string;
+  api_base_url: string;
+  api_model: string;
+  api_key_masked: string;
+  api_key_set: boolean;
+  hunter_key_masked: string;
+  hunter_key_set: boolean;
+  cli_name: string;
+  cli_path: string;
+  follow_up_schedule_days: number[];
+  current_profile_id: number | null;
+  mode_c_available: boolean;
+  mode_c_note: string;
+}
+
+export interface PromptTemplate {
+  code: string;
+  node: string;
+  name: string;
+  purpose: string;
+  body: string;
+  json_schema: JsonMap;
+  constraints_text: string;
+  updated_at: string;
+}
+
+export interface Dashboard {
+  app: string;
+  version: string;
+  current_profile: Profile | null;
+  profile_count: number;
+  follow_up_due_today: number;
+  ai_mode: string;
+  compliance: { auto_send: boolean; note: string };
+}
+
+export interface Contact {
+  id: number;
+  email?: string | null;
+  mx_status?: string;
+  verify_status?: string;
+  verify_reason?: string;
+  syntax_ok?: number;
+  is_generic?: number;
+}
+
+export interface ResearchCard {
+  summary?: string;
+  main_business?: string;
+  match_reason?: string;
+  score?: number;
+  facts?: { text?: string; source_url?: string }[];
+}
+
+export interface Draft {
+  id: number;
+  round: number;
+  subject?: string;
+  body_en?: string;
+  body_zh?: string;
+  status?: string;
+}
+
+export interface Lead {
+  id: number;
+  company_name: string;
+  website: string;
+  domain?: string;
+  country?: string;
+  exclusion_flag?: string;
+  exclusion_reason?: string;
+  pipeline_status: string;
+  last_completed_stage?: string;
+  fail_reason?: string | null;
+  tier?: string;
+  score?: number | null;
+  website_title?: string;
+  website_excerpt?: string;
+  contacts?: Contact[];
+  research?: ResearchCard | null;
+  drafts?: Draft[];
+}
+
+export interface PipelineStats {
+  fetched?: number;
+  lead_count: number;
+  after_filter: number;
+  excluded?: number;
+  emails_found?: number;
+  mx_ok: number;
+  workflow_run_id?: string | null;
+  scope?: string;
+  tiers: Record<string, number>;
+  review_block: number;
+  review_flag: number;
+  review_pass: number;
+  failed: number;
+  needs_review: number;
+  isolated_failures?: number;
+  auto_send: boolean;
+}
+
+export interface WorkflowRun {
+  run_id: string;
+  status: string;
+  error_message?: string | null;
+  stats?: PipelineStats;
+}
+
+export interface PipelineOverview {
+  profile: Profile | null;
+  stats: PipelineStats;
+  runs: WorkflowRun[];
+  leads: Lead[];
+  compliance: { auto_send: boolean; note: string };
+  review_label?: string;
+  run_scope?: string;
+  selected_run_id?: string | null;
+}
+
+export interface ReviewFlag {
+  code: string;
+  label: string;
+  detail?: string;
+}
+
+export interface ReviewItem {
+  lead_id: number;
+  draft_id: number;
+  company_name: string;
+  website: string;
+  country?: string;
+  summary?: string;
+  match_reason?: string;
+  score?: number | null;
+  tier?: string;
+  email?: string | null;
+  mx_status?: string;
+  verify_status?: string;
+  verify_reason?: string;
+  review_result?: {
+    decision?: string;
+    review_status?: string;
+    summary?: string;
+    flags?: ReviewFlag[];
+    review_engine?: string;
+    review_label?: string;
+  } | null;
+  review_label?: string;
+  status?: string;
+  subject?: string;
+  body_en?: string;
+  website_title?: string;
+  website_excerpt?: string;
+  follow_ups?: Draft[];
+}
+
+export interface PrepareResult {
+  job_id: number;
+  node: string;
+  mode: string;
+  status: string;
+  template_code: string;
+  prompt: string;
+  json_schema: JsonMap;
+  web_ai_targets: WebAiTarget[];
+  selected_web_ai: WebAiTarget | null;
+  profile_id: number | null;
+  hint: string;
+}

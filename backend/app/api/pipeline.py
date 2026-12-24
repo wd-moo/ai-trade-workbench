@@ -1,0 +1,320 @@
+"""海鱼获客流水线、审核台、事件与导出 API。系统不提供任何发信接口。"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from ..config import REPO_ROOT, data_dir, db_path
+from ..db import init_db
+from ..services.jobs import JobStateError, get_contract_job, list_events, transition_job
+from ..services.pipeline.llm import llm_available
+from ..services.pipeline.runner import (
+    collect_stats,
+    current_profile_id,
+    decide_draft,
+    export_review_csv,
+    get_run,
+    import_rows,
+    list_runs,
+    parse_csv,
+    resume_pipeline,
+    review_queue,
+    run_pipeline,
+)
+from ..services.pipeline.store import get_lead, list_leads
+from ..services.profiles import get_profile, list_profiles
+from ..services.settings_store import get_public_settings, update_public_settings
+
+router = APIRouter(prefix="/api/v1", tags=["pipeline"])
+
+
+class ImportRequest(BaseModel):
+    profile_id: int | None = None
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    urls: list[str] = Field(default_factory=list)
+    csv_text: str | None = None
+
+
+class RunRequest(BaseModel):
+    profile_id: int | None = None
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    urls: list[str] = Field(default_factory=list)
+    csv_text: str | None = None
+    use_keyword_search: bool = False
+    resume_run_id: str | None = None
+
+
+class ReviewAction(BaseModel):
+    subject: str | None = None
+    body_en: str | None = None
+    body_zh: str | None = None
+    confirm_blocked: bool | None = None
+    confirm_reason: str | None = None
+
+
+class JobTransition(BaseModel):
+    status: str
+    detail: dict[str, Any] | None = None
+
+
+def _profile_id(value: int | None) -> int:
+    pid = value or current_profile_id()
+    if not pid:
+        profiles = list_profiles()
+        if not profiles:
+            raise HTTPException(status_code=400, detail="请先创建或导入产品档案")
+        pid = int(profiles[0]["id"])
+        update_public_settings({"current_profile_id": pid})
+    if get_profile(int(pid)) is None:
+        raise HTTPException(status_code=404, detail="档案不存在")
+    return int(pid)
+
+
+def _rows_from_payload(payload: ImportRequest | RunRequest) -> list[dict[str, Any]]:
+    rows = list(payload.rows or [])
+    if payload.csv_text:
+        rows.extend(parse_csv(payload.csv_text))
+    urls = list(payload.urls or [])
+    if len(urls) > 200:
+        raise ValueError("一次最多导入 200 条线索")
+    for url in urls:
+        rows.append({"website": url, "company_name": ""})
+    if len(rows) > 200:
+        raise ValueError("一次最多导入 200 条线索")
+    return rows
+
+
+def _profile_runs(profile_id: int) -> list[dict[str, Any]]:
+    return list_runs(limit=50, profile_id=profile_id)
+
+
+def _resolve_run_scope(profile_id: int, run_id: str | None) -> tuple[str | None, str]:
+    if run_id == "all":
+        return None, "all"
+    if run_id:
+        return run_id, "run"
+    runs = _profile_runs(profile_id)
+    if runs:
+        return str(runs[0]["run_id"]), "latest"
+    return None, "all"
+
+
+@router.get("/pipeline/overview")
+def api_pipeline_overview(profile_id: int | None = None, run_id: str | None = None) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    profile = get_profile(pid)
+    scoped_run_id, scope = _resolve_run_scope(pid, run_id)
+    stats = collect_stats(pid, workflow_run_id=scoped_run_id)
+    leads = list_leads(pid)
+    if scoped_run_id:
+        leads = [lead for lead in leads if lead.get("workflow_run_id") == scoped_run_id]
+    return {
+        "profile": profile,
+        "stats": stats,
+        "runs": _profile_runs(pid),
+        "run_scope": scope,
+        "selected_run_id": scoped_run_id,
+        "leads": [
+            {
+                "id": lead["id"],
+                "company_name": lead.get("company_name"),
+                "website": lead.get("website"),
+                "pipeline_status": lead.get("pipeline_status"),
+                "last_completed_stage": lead.get("last_completed_stage"),
+                "fail_reason": lead.get("fail_reason"),
+                "tier": lead.get("tier"),
+                "score": lead.get("score"),
+                "exclusion_flag": lead.get("exclusion_flag"),
+                "workflow_run_id": lead.get("workflow_run_id"),
+            }
+            for lead in leads
+        ],
+        "compliance": {
+            "auto_send": False,
+            "note": "MVP 阶段零自动发信。审核通过只表示草稿可导出，系统不会发送任何邮件。",
+        },
+        "settings": {
+            "ai_mode": get_public_settings().get("ai_mode") or "A",
+            "current_profile_id": pid,
+        },
+        "review_label": "AI 模型初审" if llm_available() else "规则初审",
+    }
+
+
+@router.post("/pipeline/import")
+def api_import(payload: ImportRequest) -> dict[str, Any]:
+    pid = _profile_id(payload.profile_id)
+    try:
+        rows = _rows_from_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not rows:
+        raise HTTPException(status_code=400, detail="请提供 CSV、URL 或线索行")
+    try:
+        return import_rows(pid, rows, source_type="import")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/pipeline/import-file")
+async def api_import_file(profile_id: int | None = None, file: UploadFile = File(...)) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    raw = await file.read(512_001)
+    if len(raw) > 512_000:
+        raise HTTPException(status_code=400, detail="CSV 内容过大，请拆成不超过 200 行的文件后再导入")
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        rows = parse_csv(text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not rows:
+        raise HTTPException(status_code=400, detail="CSV 中没有可导入的线索")
+    try:
+        return import_rows(pid, rows, source_type="csv")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/pipeline/run")
+def api_run(payload: RunRequest) -> dict[str, Any]:
+    pid = _profile_id(payload.profile_id)
+    try:
+        if payload.resume_run_id:
+            return resume_pipeline(payload.resume_run_id)
+        return run_pipeline(
+            pid,
+            rows=_rows_from_payload(payload),
+            use_keyword_search=payload.use_keyword_search,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/pipeline/runs/{run_id}/resume")
+def api_resume(run_id: str) -> dict[str, Any]:
+    try:
+        return resume_pipeline(run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/pipeline/runs")
+def api_runs() -> dict[str, Any]:
+    return {"items": list_runs()}
+
+
+@router.get("/pipeline/runs/{run_id}")
+def api_run_detail(run_id: str) -> dict[str, Any]:
+    run = get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="流水线任务不存在")
+    return run
+
+
+@router.get("/leads")
+def api_leads(profile_id: int | None = None, run_id: str | None = None) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")
+    items = list_leads(pid)
+    if scoped_run_id:
+        items = [lead for lead in items if lead.get("workflow_run_id") == scoped_run_id]
+    return {"items": items, "stats": collect_stats(pid, workflow_run_id=scoped_run_id), "run_scope": scope}
+
+
+@router.get("/leads/{lead_id}")
+def api_lead_detail(lead_id: int) -> dict[str, Any]:
+    lead = get_lead(lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="线索不存在")
+    return lead
+
+
+@router.get("/review-queue")
+def api_review_queue(profile_id: int | None = None) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    items = review_queue(pid)
+    labels = {item.get("review_label") or "规则初审" for item in items}
+    review_label = "AI 模型初审" if labels == {"AI 模型初审"} else "规则初审"
+    return {"items": items, "auto_send": False, "review_label": review_label}
+
+
+@router.get("/review-queue/export.csv")
+def api_export_csv(profile_id: int | None = None) -> Response:
+    pid = _profile_id(profile_id)
+    content = export_review_csv(pid)
+    return Response(
+        content=content.encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="haiyu-review-queue.csv"'},
+    )
+
+
+@router.post("/review-queue/{draft_id}/save")
+def api_review_save(draft_id: int, payload: ReviewAction) -> dict[str, Any]:
+    try:
+        return decide_draft(draft_id, "save", payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/review-queue/{draft_id}/approve")
+def api_review_approve(draft_id: int, payload: ReviewAction | None = None) -> dict[str, Any]:
+    try:
+        edits = payload.model_dump(exclude_unset=True) if payload else None
+        return decide_draft(draft_id, "approve", edits)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/review-queue/{draft_id}/reject")
+def api_review_reject(draft_id: int) -> dict[str, Any]:
+    try:
+        return decide_draft(draft_id, "reject")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/job-events")
+def api_job_events(workflow_run_id: str | None = None, job_id: int | None = None) -> dict[str, Any]:
+    return {
+        "items": list_events(workflow_run_id=workflow_run_id, job_id=job_id),
+        "webhook": {"status": "reserved", "note": "webhook_url 与 webhook_status 已预留，MVP 不向外推送。"},
+    }
+
+
+@router.get("/jobs/{job_id}")
+def api_job(job_id: int) -> dict[str, Any]:
+    job = get_contract_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return job
+
+
+@router.post("/jobs/{job_id}/transition")
+def api_job_transition(job_id: int, payload: JobTransition) -> dict[str, Any]:
+    try:
+        return transition_job(job_id, payload.status, detail=payload.detail)
+    except JobStateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/pipeline/load-trial")
+def api_load_trial() -> dict[str, Any]:
+    snapshot = REPO_ROOT / "seed" / "haiyu-trial.db"
+    if not snapshot.exists():
+        raise HTTPException(status_code=404, detail="尚未生成试跑数据库 seed/haiyu-trial.db")
+    target = db_path()
+    data_dir()
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(target) + suffix) if suffix else target
+        if path.exists() and suffix:
+            path.unlink()
+    shutil.copy2(snapshot, target)
+    init_db()
+    return {"ok": True, "loaded": str(snapshot), "db": str(target)}

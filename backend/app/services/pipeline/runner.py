@@ -1,0 +1,1083 @@
+"""海鱼 6 步获客流水线：单条失败隔离，支持断点续跑。"""
+
+from __future__ import annotations
+
+import csv
+import io
+import logging
+import uuid
+from typing import Any, Callable
+
+from ...db import dumps, get_conn, loads, row_to_dict
+from ...timeutil import now_iso
+from ..jobs import create_contract_job, transition_job
+from ..profiles import get_profile
+from ..settings_store import get_public_settings
+from .emails import verify_email
+from .fetch import candidate_pages, fetch_url
+from .safe_url import normalize_public_website
+from .filters import classify_lead
+from .llm import complete_json, llm_available, outreach_prompt, research_prompt, review_prompt
+from .outreach import build_drafts, conflict_hits
+from .profile_terms import product_label, product_match_terms
+from .review import review_draft
+from .scoring import research_and_score
+from .search import search_public_web
+from .store import (
+    find_duplicate,
+    get_draft,
+    get_lead,
+    insert_lead,
+    list_contacts,
+    list_drafts,
+    list_leads,
+    replace_contacts,
+    save_drafts,
+    save_research,
+    update_draft,
+    update_lead,
+)
+from .textutil import extract_page, normalize_domain, normalize_name
+
+logger = logging.getLogger(__name__)
+
+FetchFn = Callable[[str], dict]
+
+
+def create_run(profile_id: int) -> dict[str, Any]:
+    run_id = uuid.uuid4().hex[:12]
+    stamp = now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO workflow_runs (run_id, workspace_id, profile_id, status, stats_json, created_at, updated_at)
+            VALUES (?, 'default', ?, 'queued', '{}', ?, ?)
+            """,
+            (run_id, profile_id, stamp, stamp),
+        )
+    return get_run(run_id) or {"run_id": run_id}
+
+
+def get_run(run_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+    data = row_to_dict(row)
+    if not data:
+        return None
+    data["stats"] = loads(data.get("stats_json"), {})
+    return data
+
+
+def list_runs(limit: int = 20, profile_id: int | None = None) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if profile_id is None:
+            rows = conn.execute(
+                "SELECT * FROM workflow_runs ORDER BY created_at DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE profile_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (profile_id, limit),
+            ).fetchall()
+    items = []
+    for row in rows:
+        item = row_to_dict(row) or {}
+        item["stats"] = loads(item.get("stats_json"), {})
+        items.append(item)
+    return items
+
+
+def update_run(run_id: str, **fields: Any) -> dict[str, Any]:
+    sets = []
+    values: list[Any] = []
+    for key, value in fields.items():
+        if key == "stats":
+            sets.append("stats_json = ?")
+            values.append(dumps(value))
+        elif key in {"status", "error_message"}:
+            sets.append(f"{key} = ?")
+            values.append(value)
+    sets.append("updated_at = ?")
+    values.append(now_iso())
+    values.append(run_id)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE workflow_runs SET {', '.join(sets)} WHERE run_id = ?", values)
+    run = get_run(run_id)
+    assert run is not None
+    return run
+
+
+def import_rows(
+    profile_id: int,
+    rows: list[dict[str, Any]],
+    *,
+    workflow_run_id: str | None = None,
+    source_type: str = "csv",
+) -> dict[str, Any]:
+    if len(rows) > MAX_IMPORT_ROWS:
+        raise ValueError("一次最多导入 200 条线索")
+    created = 0
+    duplicates = 0
+    lead_ids: list[int] = []
+    for raw in rows:
+        website = (raw.get("website") or raw.get("url") or "").strip()
+        name = (raw.get("company_name") or raw.get("name") or "").strip()
+        if not website and not name:
+            continue
+        if website:
+            website = normalize_public_website(website)
+        domain = normalize_domain(website)
+        dup = find_duplicate(profile_id, domain, normalize_name(name or domain))
+        if dup:
+            duplicates += 1
+            lead_ids.append(int(dup["id"]))
+            continue
+        lead = insert_lead(
+            profile_id,
+            {
+                "company_name": name or domain,
+                "website": website,
+                "domain": domain,
+                "country": raw.get("country") or "",
+                "buyer_type": raw.get("buyer_type") or "unknown",
+                "notes": raw.get("notes") or "",
+                "source_type": raw.get("source_type") or source_type,
+                "source_name": raw.get("source_name") or source_type,
+                "product_keywords": raw.get("product_keywords") or "",
+            },
+            workflow_run_id=workflow_run_id,
+        )
+        created += 1
+        lead_ids.append(int(lead["id"]))
+    return {"created": created, "duplicates": duplicates, "lead_ids": lead_ids, "input_count": len(rows)}
+
+
+MAX_CSV_CHARS = 512_000
+MAX_IMPORT_ROWS = 200
+
+
+def parse_csv(text: str) -> list[dict[str, Any]]:
+    sample = text.lstrip("\ufeff")
+    if len(sample) > MAX_CSV_CHARS:
+        raise ValueError("CSV 内容过大，请拆成不超过 200 行的文件后再导入")
+    reader = csv.DictReader(io.StringIO(sample))
+    rows = []
+    for row in reader:
+        if len(rows) >= MAX_IMPORT_ROWS:
+            raise ValueError("一次最多导入 200 条线索")
+        mapped = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
+        rows.append(
+            {
+                "company_name": mapped.get("company_name") or mapped.get("name") or mapped.get("公司") or "",
+                "website": mapped.get("website") or mapped.get("url") or mapped.get("官网") or "",
+                "country": mapped.get("country") or mapped.get("国家") or "",
+                "buyer_type": mapped.get("buyer_type") or "",
+                "notes": mapped.get("notes") or "",
+            }
+        )
+    if rows:
+        return rows
+    # 无表头时按 URL 列表处理
+    plain = []
+    for line in sample.splitlines():
+        value = line.strip()
+        if value and not value.lower().startswith("company"):
+            plain.append({"company_name": "", "website": value})
+            if len(plain) > MAX_IMPORT_ROWS:
+                raise ValueError("一次最多导入 200 条线索")
+    return plain
+
+
+def intake_from_keywords(profile: dict[str, Any], limit_per_keyword: int = 4) -> list[dict[str, Any]]:
+    keywords = profile.get("keywords") or {}
+    queries: list[str] = []
+    for values in keywords.values():
+        if isinstance(values, list):
+            queries.extend(str(v) for v in values[:2])
+        if len(queries) >= 6:
+            break
+    markets = profile.get("target_markets") or []
+    market_names = []
+    for item in markets[:3]:
+        if isinstance(item, dict) and item.get("market"):
+            market_names.append(str(item["market"]))
+        elif item:
+            market_names.append(str(item))
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for query in queries:
+        full = query if not market_names else f"{query} {market_names[0]}"
+        try:
+            results = search_public_web(full, limit=limit_per_keyword)
+        except Exception as exc:
+            logger.warning("公开搜索失败 query=%s err=%s", full, exc)
+            continue
+        for item in results:
+            domain = item.get("domain") or normalize_domain(item.get("website"))
+            if domain in seen:
+                continue
+            seen.add(domain)
+            item["product_keywords"] = query
+            found.append(item)
+    return found
+
+
+def run_pipeline(
+    profile_id: int,
+    *,
+    rows: list[dict[str, Any]] | None = None,
+    use_keyword_search: bool = False,
+    resume_run_id: str | None = None,
+    fetch_fn: FetchFn | None = None,
+    check_mx: bool = True,
+) -> dict[str, Any]:
+    profile = get_profile(profile_id)
+    if profile is None:
+        raise ValueError("档案不存在")
+    fetch = fetch_fn or fetch_url
+    if resume_run_id:
+        run = get_run(resume_run_id)
+        if run is None:
+            raise ValueError("流水线任务不存在")
+        run_id = resume_run_id
+    else:
+        run = create_run(profile_id)
+        run_id = run["run_id"]
+    update_run(run_id, status="running")
+    intake_job = create_contract_job(
+        node="sourcing",
+        profile_id=profile_id,
+        workflow_run_id=run_id,
+        role_id="intake_clerk",
+        step_stage="intake",
+        executor_type="browser_rpa",
+        input_json={"use_keyword_search": use_keyword_search, "row_count": len(rows or [])},
+    )
+    transition_job(intake_job["id"], "running")
+    imported = {"created": 0, "duplicates": 0, "lead_ids": [], "input_count": 0}
+    try:
+        incoming = list(rows or [])
+        if use_keyword_search and not resume_run_id:
+            incoming.extend(intake_from_keywords(profile))
+        if incoming:
+            imported = import_rows(profile_id, incoming, workflow_run_id=run_id, source_type="pipeline")
+        intake_job = transition_job(
+            intake_job["id"],
+            "completed",
+            artifacts={"imported": imported, "engine": "deterministic+public_fetch"},
+        )
+    except Exception as exc:
+        transition_job(intake_job["id"], "failed", error_message=str(exc))
+        update_run(run_id, status="failed", error_message=str(exc))
+        raise
+
+    leads = list_leads(profile_id)
+    if resume_run_id:
+        leads = [
+            lead
+            for lead in leads
+            if lead.get("workflow_run_id") == run_id
+            and (
+                lead.get("pipeline_status") in {"failed", "queued", "running"}
+                or (
+                    lead.get("last_completed_stage") not in {"review", "deliver"}
+                    and lead.get("pipeline_status") not in {"needs_review", "approved", "rejected", "completed"}
+                )
+            )
+        ]
+    else:
+        leads = [
+            lead
+            for lead in leads
+            if (
+                lead.get("workflow_run_id") == run_id
+                and (
+                    lead.get("pipeline_status") in {"queued", "failed", "running", None, ""}
+                    or lead.get("last_completed_stage") in {None, "", "intake"}
+                )
+            )
+            or (
+                lead.get("workflow_run_id") in {None, ""}
+                and (lead.get("pipeline_status") or "queued") in {"queued", ""}
+                and lead.get("last_completed_stage") in {None, "", "intake"}
+            )
+        ]
+
+    isolated_failures = 0
+    intake_job_id = int(intake_job["id"])
+    for lead in leads:
+        try:
+            process_lead(
+                lead["id"],
+                profile,
+                run_id,
+                fetch,
+                check_mx=check_mx,
+                upstream_job_id=intake_job_id,
+            )
+        except Exception as exc:
+            isolated_failures += 1
+            logger.exception("线索处理失败 lead_id=%s", lead["id"])
+            update_lead(
+                lead["id"],
+                pipeline_status="failed",
+                fail_reason=str(exc)[:500],
+                status="failed",
+            )
+
+    stats = collect_stats(profile_id, imported, isolated_failures, workflow_run_id=run_id)
+    update_run(run_id, status="needs_review", stats=stats)
+    return {"run": get_run(run_id), "stats": stats, "imported": imported}
+
+
+def process_lead(
+    lead_id: int,
+    profile: dict[str, Any],
+    run_id: str,
+    fetch: FetchFn,
+    *,
+    check_mx: bool = True,
+    upstream_job_id: int | None = None,
+) -> dict[str, Any]:
+    lead = get_lead(lead_id)
+    if lead is None:
+        raise ValueError("线索不存在")
+    update_lead(lead_id, pipeline_status="running", workflow_run_id=run_id, fail_reason=None)
+    stage = lead.get("last_completed_stage") or "intake"
+    last_job_id = upstream_job_id or _latest_job_id(run_id, lead_id) or _latest_job_id(run_id, None, "intake")
+
+    if stage in {None, "", "intake"}:
+        plan_job = _stage_job(
+            profile["id"],
+            lead_id,
+            run_id,
+            "cleaning",
+            "plan_clerk",
+            "plan",
+            "browser_rpa",
+            upstream_job_id=last_job_id,
+        )
+        try:
+            lead = _run_plan(lead, profile, fetch, check_mx=check_mx)
+            plan_job = transition_job(plan_job["id"], "completed", artifacts={"lead_id": lead_id, "exclusion": lead.get("exclusion_flag")})
+            last_job_id = int(plan_job["id"])
+        except Exception as exc:
+            transition_job(plan_job["id"], "failed", error_message=str(exc))
+            raise
+        stage = "plan"
+
+    if lead.get("exclusion_flag") not in (None, "", "none"):
+        update_lead(
+            lead_id,
+            pipeline_status="completed",
+            last_completed_stage="plan",
+            status="excluded",
+            tier="excluded",
+        )
+        return get_lead(lead_id) or lead
+
+    if stage == "plan":
+        exec_job = _stage_job(
+            profile["id"],
+            lead_id,
+            run_id,
+            "research",
+            "research_writer",
+            "execute",
+            "api_ai",
+            upstream_job_id=last_job_id or _latest_job_id(run_id, lead_id, "plan"),
+        )
+        try:
+            lead = _run_execute(lead, profile, fetch)
+            exec_job = transition_job(exec_job["id"], "completed", artifacts={"lead_id": lead_id, "score": lead.get("score"), "tier": lead.get("tier")})
+            last_job_id = int(exec_job["id"])
+        except Exception as exc:
+            transition_job(exec_job["id"], "failed", error_message=str(exc))
+            raise
+        stage = "execute"
+
+    if stage == "execute":
+        review_job = _stage_job(
+            profile["id"],
+            lead_id,
+            run_id,
+            "review",
+            "reviewer",
+            "review",
+            "api_ai",
+            requires_human_gate=True,
+            upstream_job_id=last_job_id or _latest_job_id(run_id, lead_id, "execute"),
+        )
+        try:
+            result = _run_review(lead_id, profile)
+            review_job = transition_job(
+                review_job["id"],
+                "needs_review",
+                artifacts={"lead_id": lead_id},
+                review_result=result,
+                requires_human_gate=True,
+            )
+            last_job_id = int(review_job["id"])
+        except Exception as exc:
+            transition_job(review_job["id"], "failed", error_message=str(exc))
+            raise
+        deliver_job = _stage_job(
+            profile["id"],
+            lead_id,
+            run_id,
+            "deliver",
+            "human_reviewer",
+            "deliver",
+            "api_ai",
+            requires_human_gate=True,
+            upstream_job_id=last_job_id,
+        )
+        transition_job(
+            deliver_job["id"],
+            "needs_review",
+            artifacts={"lead_id": lead_id, "gate": "human_confirm"},
+            review_result=result,
+            requires_human_gate=True,
+        )
+    return get_lead(lead_id) or lead
+
+
+def resume_pipeline(run_id: str, fetch_fn: FetchFn | None = None, check_mx: bool = True) -> dict[str, Any]:
+    run = get_run(run_id)
+    if run is None:
+        raise ValueError("流水线任务不存在")
+    return run_pipeline(
+        int(run["profile_id"]),
+        resume_run_id=run_id,
+        fetch_fn=fetch_fn,
+        check_mx=check_mx,
+    )
+
+
+def _stage_job(
+    profile_id: int,
+    lead_id: int,
+    run_id: str,
+    node: str,
+    role_id: str,
+    stage: str,
+    executor: str,
+    requires_human_gate: bool = False,
+    upstream_job_id: int | None = None,
+) -> dict[str, Any]:
+    job = create_contract_job(
+        node=node,
+        profile_id=profile_id,
+        lead_id=lead_id,
+        workflow_run_id=run_id,
+        upstream_job_id=upstream_job_id,
+        role_id=role_id,
+        step_stage=stage,
+        executor_type=executor,
+        requires_human_gate=requires_human_gate,
+    )
+    return transition_job(job["id"], "running")
+
+
+def _latest_job_id(run_id: str, lead_id: int | None, stage: str | None = None) -> int | None:
+    sql = "SELECT id FROM ai_jobs WHERE workflow_run_id = ?"
+    params: list[Any] = [run_id]
+    if lead_id is None:
+        sql += " AND lead_id IS NULL"
+    else:
+        sql += " AND lead_id = ?"
+        params.append(lead_id)
+    if stage:
+        sql += " AND step_stage = ?"
+        params.append(stage)
+    sql += " ORDER BY id DESC LIMIT 1"
+    with get_conn() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return int(row["id"]) if row else None
+
+
+def _run_plan(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, check_mx: bool) -> dict[str, Any]:
+    page = _fetch_public_pages(lead, fetch)
+    classified = classify_lead({**lead, **page}, profile)
+    contacts = []
+    lead_domain = normalize_domain(lead.get("website") or lead.get("domain") or "")
+    extracted = list(page.get("emails") or [])
+    same_domain = [
+        email
+        for email in extracted
+        if lead_domain and (email.endswith("@" + lead_domain) or email.split("@")[-1].endswith("." + lead_domain))
+    ]
+    free_mail = {"gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "qq.com", "163.com", "126.com"}
+    chosen = same_domain or [email for email in extracted if email.split("@")[-1].lower() not in free_mail]
+    for email in chosen:
+        verified = verify_email(email, check_mx=check_mx)
+        email_domain = email.split("@", 1)[-1].lower()
+        if lead_domain and email_domain != lead_domain and not email_domain.endswith("." + lead_domain):
+            verified["verify_status"] = "caution"
+            verified["reason"] = (verified.get("reason") or "") + "；邮箱域名与官网不一致，需人工核对"
+        contacts.append(verified)
+    contacts.sort(key=lambda item: 0 if lead_domain and str(item.get("email") or "").endswith("@" + lead_domain) else 1)
+    if not contacts:
+        contacts = [
+            {
+                "email": None,
+                "syntax_ok": 0,
+                "mx_status": "unchecked",
+                "is_generic": 0,
+                "verify_status": "not_found",
+                "reason": "官网公开页面未发现可提取邮箱",
+            }
+        ]
+    replace_contacts(int(lead["id"]), contacts)
+    if not page.get("ok"):
+        update_lead(
+            int(lead["id"]),
+            website_title=page.get("title") or "",
+            website_excerpt=page.get("excerpt") or "",
+            exclusion_flag=classified["flag"],
+            exclusion_reason=classified["reason"],
+            last_completed_stage="intake",
+            pipeline_status="failed",
+            fail_reason=(page.get("error") or "官网抓取失败").splitlines()[0][:300],
+            status="failed",
+        )
+        raise RuntimeError((page.get("error") or "官网抓取失败").splitlines()[0][:300])
+    return update_lead(
+        int(lead["id"]),
+        website_title=page.get("title") or "",
+        website_excerpt=page.get("excerpt") or "",
+        exclusion_flag=classified["flag"],
+        exclusion_reason=classified["reason"],
+        last_completed_stage="plan",
+        pipeline_status="running",
+        fail_reason=None,
+    )
+
+
+def _run_execute(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn) -> dict[str, Any]:
+    page = {
+        "url": lead.get("website"),
+        "title": lead.get("website_title") or "",
+        "excerpt": lead.get("website_excerpt") or "",
+        "description": lead.get("website_excerpt") or "",
+        "text": lead.get("website_excerpt") or "",
+        "emails": [],
+    }
+    if not page["excerpt"] and lead.get("website"):
+        fetched = _fetch_public_pages(lead, fetch)
+        page.update(fetched)
+        update_lead(
+            int(lead["id"]),
+            website_title=page.get("title") or lead.get("website_title"),
+            website_excerpt=page.get("excerpt") or lead.get("website_excerpt"),
+        )
+    research = research_and_score(lead, profile, page)
+    generated_by = "rules"
+    if llm_available():
+        try:
+            model = complete_json(research_prompt(lead, profile, page))
+            research = _merge_research(research, model, page)
+            generated_by = "api_ai"
+        except Exception as exc:
+            logger.warning("背调模型失败，回退规则引擎 lead=%s err=%s", lead.get("id"), exc)
+            research["match_reason"] = (research.get("match_reason") or "") + f" 模型失败已回退规则引擎：{exc}"
+    save_research(int(lead["id"]), research, generated_by)
+    draft = build_drafts(lead, profile, research)
+    if llm_available():
+        try:
+            model_draft = complete_json(outreach_prompt(lead, profile, research))
+            draft = _merge_draft(draft, model_draft)
+            generated_by = "api_ai"
+        except Exception as exc:
+            logger.warning("开发信模型失败，回退规则引擎 lead=%s err=%s", lead.get("id"), exc)
+    draft, followup_note = _ensure_followups_match_profile(draft, lead, profile, research)
+    research["followup_check"] = followup_note or "跟进信与当前产品档案一致"
+    if followup_note:
+        research["match_reason"] = ((research.get("match_reason") or "") + " " + followup_note).strip()
+    save_research(int(lead["id"]), research, generated_by)
+    if conflict_hits(" ".join([draft.get("subject") or "", draft.get("body_en") or "", draft.get("body_zh") or ""]), profile):
+        draft = build_drafts(lead, profile, research)
+        generated_by = "rules"
+    contacts = [c for c in list_contacts(int(lead["id"])) if c.get("email")]
+    contact_id = contacts[0]["id"] if contacts else None
+    save_drafts(int(lead["id"]), contact_id, draft, generated_by)
+    return update_lead(
+        int(lead["id"]),
+        score=research.get("score"),
+        tier=research.get("tier") or "C",
+        tier_auto=research.get("tier") or "C",
+        last_completed_stage="execute",
+        pipeline_status="running",
+    )
+
+
+def _review_payload(lead: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+    drafts = list_drafts(int(lead["id"]))
+    first = next((d for d in drafts if int(d.get("round") or 0) == 0), None)
+    if first is None:
+        raise ValueError("缺少开发信草稿，无法初审")
+    contacts = [c for c in list_contacts(int(lead["id"])) if c.get("email")]
+    research = lead.get("research") or {}
+    hook = research.get("hook") or ((research.get("hook_candidates") or [None])[0])
+    research_payload = {
+        "summary": research.get("summary"),
+        "match_reason": research.get("match_reason"),
+        "tier": lead.get("tier"),
+        "hook": hook,
+    }
+    return first, contacts[0] if contacts else None, research_payload
+
+
+def refresh_review(lead_id: int, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    lead = get_lead(lead_id)
+    if lead is None:
+        raise ValueError("线索不存在")
+    if profile is None and lead.get("profile_id"):
+        profile = get_profile(int(lead["profile_id"]))
+    first, contact, research_payload = _review_payload(lead)
+    engine = "rules"
+    model_note = ""
+    model_payload: dict[str, Any] | None = None
+    if llm_available():
+        try:
+            model_payload = complete_json(review_prompt(lead, first, research_payload))
+            engine = "api_ai"
+        except Exception as exc:
+            logger.warning("模型初审失败，回退规则初审 lead=%s err=%s", lead_id, exc)
+            model_note = f"模型初审失败，已回退规则初审：{exc}"
+    result = review_draft(
+        lead=lead,
+        draft=first,
+        research=research_payload,
+        contact=contact,
+        profile=profile,
+        review_engine=engine,
+    )
+    if model_payload is not None:
+        result = _merge_model_review(result, model_payload)
+    if model_note:
+        result["summary"] = f"{result['summary']}。{model_note}"
+        result["review_engine"] = "rules"
+        result["review_label"] = "规则初审"
+    update_draft(
+        int(first["id"]),
+        review_result_json=result,
+        requires_human_gate=1,
+        check_result_json=result,
+    )
+    return result
+
+
+_REVIEW_RANK = {"pass": 0, "flag": 1, "block": 2}
+
+
+def _merge_model_review(rules: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(rules)
+    decision = str(model.get("decision") or "").strip().lower()
+    if decision not in _REVIEW_RANK:
+        merged["summary"] = f"{rules.get('summary') or ''}。模型初审返回无效，已保留规则结论".strip("。")
+        merged["review_engine"] = "rules"
+        merged["review_label"] = "规则初审"
+        return merged
+    flags = list(rules.get("flags") or [])
+    flags.append(
+        {
+            "code": "model_review",
+            "label": "模型初审意见",
+            "detail": str(model.get("summary") or decision),
+        }
+    )
+    for item in model.get("flags") or []:
+        if isinstance(item, dict) and (item.get("code") or item.get("label")):
+            flags.append(
+                {
+                    "code": str(item.get("code") or "model_flag"),
+                    "label": str(item.get("label") or item.get("code") or "模型标记"),
+                    "detail": str(item.get("detail") or ""),
+                }
+            )
+    rules_decision = str(rules.get("decision") or "flag")
+    stricter = decision if _REVIEW_RANK[decision] > _REVIEW_RANK.get(rules_decision, 1) else rules_decision
+    merged["flags"] = flags
+    merged["decision"] = stricter
+    merged["review_status"] = stricter
+    merged["blocked"] = stricter == "block"
+    merged["review_engine"] = "api_ai"
+    merged["review_label"] = "AI 模型初审"
+    merged["model_review"] = {
+        "decision": decision,
+        "summary": model.get("summary"),
+        "flags": model.get("flags") or [],
+    }
+    if model.get("summary"):
+        merged["summary"] = f"{rules.get('summary') or '初审完成'}；模型意见：{model.get('summary')}"
+    return merged
+
+
+def _run_review(lead_id: int, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    result = refresh_review(lead_id, profile)
+    lead = get_lead(lead_id)
+    assert lead is not None
+    drafts = list_drafts(lead_id)
+    first = next((d for d in drafts if int(d.get("round") or 0) == 0), None)
+    if first is None:
+        raise ValueError("缺少开发信草稿，无法初审")
+    update_draft(
+        int(first["id"]),
+        review_result_json=result,
+        requires_human_gate=1,
+        status="needs_review",
+        check_result_json=result,
+    )
+    for draft in drafts:
+        if int(draft["id"]) != int(first["id"]):
+            update_draft(int(draft["id"]), requires_human_gate=1, status="needs_review")
+    update_lead(
+        lead_id,
+        last_completed_stage="review",
+        pipeline_status="needs_review",
+        status="needs_review",
+    )
+    return result
+
+
+def _fetch_public_pages(lead: dict[str, Any], fetch: FetchFn) -> dict[str, Any]:
+    website = lead.get("website") or ""
+    if not website:
+        return {"ok": False, "error": "缺少官网 URL", "emails": [], "title": "", "excerpt": ""}
+    emails: list[str] = []
+    last_error = ""
+    merged = {"ok": False, "error": "", "emails": [], "title": "", "excerpt": "", "url": website, "description": "", "text": ""}
+    for url in candidate_pages(website)[:3]:
+        try:
+            raw = fetch(url)
+            page = extract_page(raw.get("html") or "", raw.get("url") or url)
+            if not merged["ok"]:
+                merged.update(page)
+                merged["ok"] = True
+            for email in page.get("emails") or []:
+                if email not in emails:
+                    emails.append(email)
+            if emails and merged.get("excerpt"):
+                break
+        except Exception as exc:
+            last_error = str(exc)[:300]
+            continue
+    merged["emails"] = emails
+    if not merged["ok"]:
+        merged["error"] = last_error or "官网抓取失败"
+    return merged
+
+
+def _merge_research(base: dict[str, Any], model: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key in ("summary", "main_business", "sells_similar_products", "match_reason"):
+        if model.get(key):
+            merged[key] = model[key]
+    if isinstance(model.get("score"), (int, float)):
+        merged["score"] = max(0, min(100, int(model["score"])))
+    if model.get("tier") in {"A", "B", "C", "excluded"}:
+        merged["tier"] = model["tier"]
+    if isinstance(model.get("facts"), list) and model["facts"]:
+        merged["facts"] = model["facts"]
+    if isinstance(model.get("hook"), dict) and model["hook"].get("text"):
+        merged["hook"] = model["hook"]
+    if not merged.get("facts"):
+        merged["facts"] = base.get("facts")
+    if not (merged.get("hook") or {}).get("source_url"):
+        merged["hook"] = base.get("hook")
+    merged.setdefault("hook", {"text": page.get("title") or "", "source_url": page.get("url") or ""})
+    return merged
+
+
+def _merge_draft(base: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key in ("subject", "body_en", "body_zh", "hook_text", "hook_source_url"):
+        if model.get(key):
+            merged[key] = model[key]
+    if isinstance(model.get("follow_ups"), list) and len(model["follow_ups"]) >= 3:
+        merged["follow_ups"] = model["follow_ups"]
+    return merged
+
+
+def _followup_blob(item: dict[str, Any]) -> str:
+    return " ".join(
+        [
+            str(item.get("subject") or ""),
+            str(item.get("body_en") or ""),
+            str(item.get("body_zh") or ""),
+        ]
+    )
+
+
+def _followups_match_profile(draft: dict[str, Any], profile: dict[str, Any]) -> tuple[bool, str]:
+    follow_ups = list(draft.get("follow_ups") or [])
+    if len(follow_ups) < 3:
+        return False, "回退模板：模型跟进信不足 3 封"
+    product = product_label(profile).lower()
+    terms = [term for term in product_match_terms(profile) if len(term) >= 4]
+    mentioned_product = False
+    for item in follow_ups:
+        blob = _followup_blob(item)
+        hits = conflict_hits(blob, profile)
+        if hits:
+            return False, f"回退模板：跟进信命中档案待确认冲突词 {', '.join(hits)}"
+        lowered = blob.lower()
+        if (product and product in lowered) or any(term in lowered for term in terms):
+            mentioned_product = True
+    if not mentioned_product:
+        return False, "标注并回退模板：跟进信偏离当前产品档案"
+    return True, ""
+
+
+def _ensure_followups_match_profile(
+    draft: dict[str, Any],
+    lead: dict[str, Any],
+    profile: dict[str, Any],
+    research: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    ok, note = _followups_match_profile(draft, profile)
+    if ok:
+        return draft, ""
+    template = build_drafts(lead, profile, research)
+    repaired = dict(draft)
+    repaired["follow_ups"] = template["follow_ups"]
+    return repaired, note
+
+
+def collect_stats(
+    profile_id: int,
+    imported: dict[str, Any] | None = None,
+    isolated_failures: int = 0,
+    workflow_run_id: str | None = None,
+) -> dict[str, Any]:
+    leads = list_leads(profile_id)
+    if workflow_run_id:
+        leads = [lead for lead in leads if lead.get("workflow_run_id") == workflow_run_id]
+    contacts = []
+    for lead in leads:
+        contacts.extend([c for c in lead.get("contacts") or [] if c.get("email")])
+    mx_ok = [c for c in contacts if c.get("mx_status") == "ok"]
+    mx_ok_leads = 0
+    for lead in leads:
+        if any(c.get("email") and c.get("mx_status") == "ok" for c in lead.get("contacts") or []):
+            mx_ok_leads += 1
+    tiers = {"A": 0, "B": 0, "C": 0, "excluded": 0, "unrated": 0}
+    review_block = 0
+    review_flag = 0
+    review_pass = 0
+    failed = 0
+    needs_review = 0
+    for lead in leads:
+        tier = lead.get("tier") or "unrated"
+        tiers[tier] = tiers.get(tier, 0) + 1
+        if lead.get("pipeline_status") == "failed":
+            failed += 1
+        if lead.get("pipeline_status") == "needs_review":
+            needs_review += 1
+        drafts = [d for d in lead.get("drafts") or [] if int(d.get("round") or 0) == 0]
+        if drafts and drafts[0].get("review_result"):
+            decision = drafts[0]["review_result"].get("decision")
+            if decision == "block":
+                review_block += 1
+            elif decision == "flag":
+                review_flag += 1
+            elif decision == "pass":
+                review_pass += 1
+    kept = [lead for lead in leads if (lead.get("exclusion_flag") or "none") == "none"]
+    return {
+        "fetched": (imported or {}).get("input_count") or len(leads),
+        "created": (imported or {}).get("created"),
+        "duplicates": (imported or {}).get("duplicates") or 0,
+        "lead_count": len(leads),
+        "after_filter": len(kept),
+        "excluded": len(leads) - len(kept),
+        "emails_found": len(contacts),
+        "mx_ok": len(mx_ok),
+        "mx_ok_leads": mx_ok_leads,
+        "tiers": tiers,
+        "review_block": review_block,
+        "review_flag": review_flag,
+        "review_pass": review_pass,
+        "failed": failed,
+        "needs_review": needs_review,
+        "isolated_failures": isolated_failures,
+        "auto_send": False,
+        "workflow_run_id": workflow_run_id,
+        "scope": "run" if workflow_run_id else "all",
+    }
+
+
+def review_queue(profile_id: int | None = None) -> list[dict[str, Any]]:
+    items = []
+    for lead in list_leads(profile_id):
+        drafts = [d for d in lead.get("drafts") or [] if int(d.get("round") or 0) == 0]
+        if not drafts:
+            continue
+        draft = drafts[0]
+        if draft.get("status") not in {"needs_review", "draft", "approved", "rejected"}:
+            continue
+        if lead.get("pipeline_status") not in {"needs_review", "approved", "rejected", "completed"}:
+            if draft.get("status") != "needs_review":
+                continue
+        items.append(_review_item(lead, draft))
+    return items
+
+
+def _review_item(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
+    contacts = [c for c in lead.get("contacts") or [] if c.get("email")]
+    follow_ups = [d for d in lead.get("drafts") or [] if int(d.get("round") or 0) > 0]
+    return {
+        "lead_id": lead["id"],
+        "draft_id": draft["id"],
+        "company_name": lead.get("company_name"),
+        "website": lead.get("website"),
+        "country": lead.get("country"),
+        "summary": (lead.get("research") or {}).get("summary") or lead.get("website_excerpt"),
+        "research": lead.get("research"),
+        "match_reason": (lead.get("research") or {}).get("match_reason"),
+        "score": lead.get("score"),
+        "tier": lead.get("tier"),
+        "contacts": contacts,
+        "mx_status": contacts[0].get("mx_status") if contacts else "unchecked",
+        "verify_status": contacts[0].get("verify_status") if contacts else "not_found",
+        "verify_reason": (contacts[0].get("verify_reason") or contacts[0].get("reason")) if contacts else "未找到公开邮箱",
+        "email": contacts[0].get("email") if contacts else None,
+        "review_result": draft.get("review_result"),
+        "review_label": (draft.get("review_result") or {}).get("review_label") or "规则初审",
+        "requires_human_gate": True,
+        "status": draft.get("status"),
+        "pipeline_status": lead.get("pipeline_status"),
+        "fail_reason": lead.get("fail_reason"),
+        "subject": draft.get("subject"),
+        "body_en": draft.get("body_en"),
+        "body_zh": draft.get("body_zh"),
+        "follow_ups": follow_ups,
+        "website_title": lead.get("website_title"),
+        "website_excerpt": lead.get("website_excerpt"),
+    }
+
+
+def decide_draft(draft_id: int, action: str, edits: dict[str, Any] | None = None) -> dict[str, Any]:
+    draft = get_draft(draft_id)
+    if draft is None:
+        raise ValueError("草稿不存在")
+    edits = edits or {}
+    content_edits = {key: edits[key] for key in ("subject", "body_en", "body_zh") if key in edits and edits[key] is not None}
+    if content_edits:
+        draft = update_draft(
+            draft_id,
+            subject=content_edits.get("subject", draft.get("subject")),
+            body_en=content_edits.get("body_en", draft.get("body_en")),
+            body_zh=content_edits.get("body_zh", draft.get("body_zh")),
+        )
+    lead_id = int(draft["lead_id"])
+    lead = get_lead(lead_id)
+    profile = get_profile(int(lead["profile_id"])) if lead and lead.get("profile_id") else None
+    review = refresh_review(lead_id, profile)
+    draft = get_draft(draft_id) or draft
+    if action == "save":
+        return _review_item(get_lead(lead_id) or {}, draft)
+    jobs = _lead_stage_jobs(lead_id, ("review", "deliver"))
+    if action == "approve":
+        blocked = (review.get("decision") or review.get("review_status")) == "block"
+        confirmed = bool(edits.get("confirm_blocked"))
+        reason = str(edits.get("confirm_reason") or "").strip()
+        if blocked and not confirmed:
+            raise ValueError("该草稿初审为拦截，不能直接通过。请先改稿清除红线，或提交二次确认原因。")
+        if blocked and confirmed and not reason:
+            raise ValueError("二次确认通过被拦截草稿时必须填写确认原因。")
+        update_draft(draft_id, status="approved")
+        update_lead(lead_id, pipeline_status="approved", last_completed_stage="deliver", status="approved")
+        detail = {"action": "human_approve"}
+        if blocked:
+            detail = {"action": "human_approve_blocked", "confirm_reason": reason}
+            review = dict(review)
+            review["human_override"] = {"confirmed": True, "reason": reason}
+            update_draft(draft_id, review_result_json=review, check_result_json=review)
+        for job in jobs:
+            if job["status"] == "needs_review":
+                transition_job(job["id"], "approved", detail=detail)
+                transition_job(job["id"], "completed", detail=detail)
+    elif action == "reject":
+        update_draft(draft_id, status="rejected")
+        update_lead(lead_id, pipeline_status="rejected", last_completed_stage="deliver", status="rejected")
+        for job in jobs:
+            if job["status"] == "needs_review":
+                transition_job(job["id"], "rejected", detail={"action": "human_reject"})
+    else:
+        raise ValueError("未知审核动作")
+    lead = get_lead(lead_id)
+    fresh = get_draft(draft_id)
+    assert lead is not None and fresh is not None
+    return _review_item(lead, fresh)
+
+
+def _lead_stage_jobs(lead_id: int, stages: tuple[str, ...]) -> list[dict[str, Any]]:
+    placeholders = ",".join("?" for _ in stages)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM ai_jobs WHERE lead_id = ? AND step_stage IN ({placeholders}) ORDER BY id ASC",
+            (lead_id, *stages),
+        ).fetchall()
+    return [row_to_dict(r) or {} for r in rows]
+
+
+def export_review_csv(profile_id: int | None = None) -> str:
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(
+        [
+            "company_name",
+            "website",
+            "country",
+            "email",
+            "mx_status",
+            "verify_status",
+            "verify_reason",
+            "score",
+            "tier",
+            "review_decision",
+            "review_flags",
+            "subject",
+            "body_en",
+            "status",
+            "requires_human_gate",
+            "auto_send",
+        ]
+    )
+    for item in review_queue(profile_id):
+        flags = ",".join(flag.get("code", "") for flag in (item.get("review_result") or {}).get("flags") or [])
+        writer.writerow(
+            [
+                item.get("company_name"),
+                item.get("website"),
+                item.get("country"),
+                item.get("email") or "",
+                item.get("mx_status"),
+                item.get("verify_status"),
+                item.get("verify_reason"),
+                item.get("score"),
+                item.get("tier"),
+                (item.get("review_result") or {}).get("decision"),
+                flags,
+                item.get("subject"),
+                item.get("body_en"),
+                item.get("status"),
+                "true",
+                "false",
+            ]
+        )
+    return output.getvalue()
+
+
+def current_profile_id() -> int | None:
+    settings = get_public_settings()
+    value = settings.get("current_profile_id")
+    return int(value) if value else None

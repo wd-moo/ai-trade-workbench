@@ -1,0 +1,301 @@
+import { useEffect, useState } from "react";
+import { api } from "../api";
+import type { PromptTemplate, Settings, WebAiTarget } from "../types";
+
+export default function SettingsPage() {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [templates, setTemplates] = useState<PromptTemplate[]>([]);
+  const [activeCode, setActiveCode] = useState("P1");
+  const [apiKey, setApiKey] = useState("");
+  const [error, setError] = useState("");
+  const [ok, setOk] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function reload() {
+    const [st, tpls] = await Promise.all([api.getSettings(), api.listTemplates()]);
+    setSettings(st);
+    setTemplates(tpls.items);
+  }
+
+  useEffect(() => {
+    reload().catch((err: Error) => setError(err.message));
+  }, []);
+
+  if (!settings) {
+    return <div className="card">正在加载设置…</div>;
+  }
+
+  const currentTemplate = templates.find((t) => t.code === activeCode) || templates[0];
+
+  async function save(partial: Record<string, unknown> = {}) {
+    setBusy(true);
+    setError("");
+    setOk("");
+    try {
+      const payload: Record<string, unknown> = {
+        ai_mode: settings!.ai_mode,
+        web_ai_targets: settings!.web_ai_targets,
+        default_web_ai_id: settings!.default_web_ai_id,
+        api_base_url: settings!.api_base_url,
+        api_model: settings!.api_model,
+        api_provider: settings!.api_provider,
+        cli_name: settings!.cli_name,
+        cli_path: settings!.cli_path,
+        ...partial,
+      };
+      if (apiKey.trim()) payload.api_key = apiKey.trim();
+      const saved = await api.saveSettings(payload);
+      setSettings(saved);
+      setApiKey("");
+      setOk("设置已保存。API Key 仅保存在本机，界面以掩码显示。");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function updateTarget(id: string, patch: Partial<WebAiTarget>) {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        web_ai_targets: prev.web_ai_targets.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+      };
+    });
+  }
+
+  return (
+    <div>
+      <div className="page-head">
+        <div>
+          <h2>设置</h2>
+          <p>默认使用网页 AI 一键联动，无需填写 API Key。密钥只存在本机，备份不含 Key。</p>
+        </div>
+      </div>
+      {error || ok ? (
+        <div className="flash-bar">
+          {error ? <div className="error">{error}</div> : null}
+          {ok ? <div className="success">{ok}</div> : null}
+        </div>
+      ) : null}
+
+      <div className="card">
+        <h3>AI 默认模式</h3>
+        <div className="mode-switch">
+          <div
+            className={`mode-card ${settings.ai_mode === "A" ? "active" : ""}`}
+            onClick={() => setSettings({ ...settings, ai_mode: "A" })}
+          >
+            <h4>模式 A · 网页 AI 联动</h4>
+            <p>免 API Key。复制提示词，打开 DeepSeek / 通义 / ChatGPT / Gemini，再粘贴 JSON 回填。</p>
+          </div>
+          <div
+            className={`mode-card ${settings.ai_mode === "B" ? "active" : ""}`}
+            onClick={() => setSettings({ ...settings, ai_mode: "B" })}
+          >
+            <h4>模式 B · 兼容 API 直连</h4>
+            <p>自填 Base URL、模型名和 API Key。适合批量调用。Key 不进日志、不进备份。</p>
+          </div>
+          <div
+            className={`mode-card ${settings.ai_mode === "C" ? "active" : ""}`}
+            onClick={() => setSettings({ ...settings, ai_mode: "C" })}
+          >
+            <h4>模式 C · 本机 CLI（预留）</h4>
+            <p>{settings.mode_c_note}</p>
+          </div>
+        </div>
+        <div className="btn-row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => save()} disabled={busy}>
+            保存模式
+          </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3>网页 AI 快捷入口</h3>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>网址</th>
+              <th>默认</th>
+            </tr>
+          </thead>
+          <tbody>
+            {settings.web_ai_targets.map((target) => (
+              <tr key={target.id}>
+                <td>
+                  <input
+                    value={target.name}
+                    onChange={(e) => updateTarget(target.id, { name: e.target.value })}
+                  />
+                </td>
+                <td>
+                  <input
+                    value={target.url}
+                    placeholder={target.id === "custom" ? "https://" : ""}
+                    onChange={(e) => updateTarget(target.id, { url: e.target.value })}
+                  />
+                </td>
+                <td>
+                  <input
+                    type="radio"
+                    name="default-web-ai"
+                    checked={settings.default_web_ai_id === target.id}
+                    onChange={() => setSettings({ ...settings, default_web_ai_id: target.id })}
+                  />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <button className="primary" onClick={() => save()} disabled={busy}>
+          保存快捷入口
+        </button>
+      </div>
+
+      <div className="card">
+        <h3>OpenAI 兼容 API</h3>
+        <div className="grid-2">
+          <label className="field">
+            <span>Base URL</span>
+            <input
+              value={settings.api_base_url}
+              onChange={(e) => setSettings({ ...settings, api_base_url: e.target.value })}
+            />
+          </label>
+          <label className="field">
+            <span>模型名</span>
+            <input
+              value={settings.api_model}
+              onChange={(e) => setSettings({ ...settings, api_model: e.target.value })}
+            />
+          </label>
+          <label className="field">
+            <span>API Key {settings.api_key_set ? `（已保存 ${settings.api_key_masked}）` : "（未设置）"}</span>
+            <input
+              type="password"
+              value={apiKey}
+              placeholder={settings.api_key_set ? "留空表示不修改" : "仅保存在本机 data/settings.local.json"}
+              onChange={(e) => setApiKey(e.target.value)}
+            />
+          </label>
+        </div>
+        <div className="btn-row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => save()} disabled={busy}>
+            保存 API 配置
+          </button>
+          <button
+            onClick={() => save({ api_key: "" })}
+            disabled={busy || !settings.api_key_set}
+          >
+            清除本机 Key
+          </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3>模式 C 占位</h3>
+        <div className="grid-2">
+          <label className="field">
+            <span>CLI 名称</span>
+            <input
+              value={settings.cli_name || ""}
+              onChange={(e) => setSettings({ ...settings, cli_name: e.target.value })}
+              placeholder="例如 gemini / qwen"
+            />
+          </label>
+          <label className="field">
+            <span>CLI 路径</span>
+            <input
+              value={settings.cli_path || ""}
+              onChange={(e) => setSettings({ ...settings, cli_path: e.target.value })}
+              placeholder="本机可执行文件路径（M1 不调用）"
+            />
+          </label>
+        </div>
+        <p className="muted">M1 仅保留抽象 Provider 接口与设置位，不会实际调用本机 CLI。</p>
+        <button onClick={() => save()} disabled={busy}>
+          保存 CLI 占位
+        </button>
+      </div>
+
+      <div className="card">
+        <h3>提示词模板 P1–P6</h3>
+        <div className="btn-row" style={{ marginBottom: 10 }}>
+          {templates.map((tpl) => (
+            <button
+              key={tpl.code}
+              className={activeCode === tpl.code ? "primary" : ""}
+              onClick={() => setActiveCode(tpl.code)}
+            >
+              {tpl.code} {tpl.name}
+            </button>
+          ))}
+        </div>
+        {currentTemplate ? (
+          <>
+            <p className="muted">
+              {currentTemplate.purpose} 约束：{currentTemplate.constraints_text}
+            </p>
+            <textarea
+              className="prompt-box"
+              value={currentTemplate.body}
+              onChange={(e) =>
+                setTemplates((prev) =>
+                  prev.map((t) => (t.code === currentTemplate.code ? { ...t, body: e.target.value } : t)),
+                )
+              }
+            />
+            <div className="btn-row" style={{ marginTop: 8 }}>
+              <button
+                className="primary"
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await api.saveTemplate(currentTemplate.code, currentTemplate.body);
+                    setOk(`${currentTemplate.code} 已保存`);
+                  } catch (err) {
+                    setError((err as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                保存当前模板
+              </button>
+              <button
+                onClick={async () => {
+                  await api.resetTemplates();
+                  await reload();
+                  setOk("已恢复内置模板");
+                }}
+              >
+                恢复内置模板
+              </button>
+            </div>
+          </>
+        ) : null}
+      </div>
+
+      <div className="card">
+        <h3>一键备份</h3>
+        <p className="muted">导出 zip，包含本地数据库与公开设置。默认不含 API Key。</p>
+        <button
+          className="navy"
+          onClick={async () => {
+            try {
+              await api.exportBackup();
+              setOk("备份已开始下载");
+            } catch (err) {
+              setError((err as Error).message);
+            }
+          }}
+        >
+          导出备份 zip
+        </button>
+      </div>
+    </div>
+  );
+}

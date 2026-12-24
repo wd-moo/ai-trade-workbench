@@ -1,0 +1,27 @@
+{
+  "fetched": 41,
+  "created": 41,
+  "duplicates": 0,
+  "lead_count": 41,
+  "after_filter": 36,
+  "excluded": 5,
+  "emails_found": 31,
+  "mx_ok": 31,
+  "mx_ok_leads": 24,
+  "tiers": {
+    "A": 15,
+    "B": 10,
+    "C": 7,
+    "excluded": 5,
+    "unrated": 4
+  },
+  "review_block": 0,
+  "review_flag": 17,
+  "review_pass": 15,
+  "failed": 4,
+  "needs_review": 32,
+  "isolated_failures": 4,
+  "auto_send": false,
+  "workflow_run_id": "74c64b0ea8d8",
+  "scope": "run"
+}
