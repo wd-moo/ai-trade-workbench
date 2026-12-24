@@ -4,7 +4,11 @@ import { api } from "../api";
 import { safeHttpUrl } from "../safeUrl";
 import type { ReviewItem } from "../types";
 
-type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
+type Ctx = {
+  currentProfileId?: number | null;
+  profileEpoch?: number;
+  openCreateCategory?: () => void;
+};
 
 function decodeHtml(value?: string | null) {
   if (!value) return "";
@@ -27,11 +31,13 @@ export default function ReviewPage() {
   const [busy, setBusy] = useState(false);
   const [reviewLabel, setReviewLabel] = useState("规则初审");
   const [confirmReason, setConfirmReason] = useState("");
+  const [signatureHint, setSignatureHint] = useState("");
 
   async function load() {
     const data = await api.reviewQueue();
     setItems(data.items);
     setReviewLabel(data.review_label || data.items[0]?.review_label || "规则初审");
+    setSignatureHint(data.signature_hint || "");
     const first = data.items.find((item) => item.status === "needs_review") || data.items[0];
     if (first) select(first);
   }
@@ -94,6 +100,8 @@ export default function ReviewPage() {
       const data = await api.reviewQueue();
       setItems(data.items);
       setReviewLabel(data.review_label || "规则初审");
+      setSignatureHint(data.signature_hint || "");
+      setSignatureHint(data.signature_hint || "");
       const refreshed = data.items.find((item) => item.draft_id === active.draft_id);
       if (refreshed) select(refreshed, true);
     } catch (err) {
@@ -102,6 +110,7 @@ export default function ReviewPage() {
         const data = await api.reviewQueue();
         setItems(data.items);
         setReviewLabel(data.review_label || "规则初审");
+        setSignatureHint(data.signature_hint || "");
         const refreshed = data.items.find((item) => item.draft_id === active.draft_id);
         if (refreshed) {
           select(refreshed, true);
@@ -135,6 +144,7 @@ export default function ReviewPage() {
       </div>
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
+      {signatureHint ? <div className="soft-warn compact">{signatureHint}</div> : null}
       <div className="review-layout">
         <div className="card review-list">
           {items.map((item) => (
@@ -174,9 +184,16 @@ export default function ReviewPage() {
                 <p>{decodeHtml(active.match_reason || active.website_excerpt) || "—"}</p>
               </div>
               <div>
-                <span className="muted">邮箱 MX 校验</span>
+                <span className="muted">邮箱分层（未经 SMTP 验证）</span>
                 <p>
-                  {active.email || "无公开邮箱"}　{active.mx_status} / {active.verify_status}
+                  {active.email || "无公开邮箱"}　
+                  {active.deliverability_tier === "A_likely"
+                    ? "较可能可达"
+                    : active.deliverability_tier === "C_risky"
+                      ? "风险"
+                      : active.deliverability_tier === "invalid"
+                        ? "无效"
+                        : "存疑"}
                 </p>
                 <p className="muted">{active.verify_reason}</p>
               </div>

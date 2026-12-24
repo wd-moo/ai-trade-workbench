@@ -1,0 +1,75 @@
+{
+  "seed_version": "1.0",
+  "profile": {
+    "name": "不锈钢保温杯（示例）",
+    "company_name": "",
+    "website": "",
+    "marketplace_url": "",
+    "location": "",
+    "positioning": "示例品类档案，用于体验无公司信息也能搜索买家、导入线索和生成开发信草稿。公司名与官网可稍后补全。",
+    "product_lines": [
+      {
+        "name": "insulated tumbler",
+        "zh": "不锈钢保温杯",
+        "features": ["double-wall vacuum insulation"],
+        "source": "example_seed"
+      },
+      {
+        "name": "stainless steel water bottle",
+        "zh": "不锈钢水杯",
+        "features": [],
+        "source": "example_seed"
+      },
+      {
+        "name": "vacuum flask",
+        "zh": "真空保温瓶",
+        "features": [],
+        "source": "example_seed"
+      }
+    ],
+    "selling_points": [
+      {
+        "text": "OEM and ODM options for listed drinkware lines",
+        "status": "claimed",
+        "source": "example_seed"
+      }
+    ],
+    "certifications": [],
+    "moq": "",
+    "lead_time": "",
+    "price_range": "",
+    "trade_terms": "",
+    "target_markets": [
+      {"market": "United States", "priority": 1, "reason": "示例目标市场"},
+      {"market": "Germany", "priority": 2, "reason": "示例目标市场"}
+    ],
+    "buyer_types": ["importer", "distributor", "retailer"],
+    "keywords": {
+      "insulated tumbler": [
+        "insulated tumbler importer",
+        "insulated tumbler wholesaler"
+      ],
+      "stainless steel water bottle": [
+        "stainless steel water bottle distributor",
+        "stainless steel water bottle importer"
+      ],
+      "vacuum flask": [
+        "vacuum flask wholesaler",
+        "vacuum flask retailer"
+      ]
+    },
+    "hs_codes": [],
+    "exclusion_rules": {
+      "types": ["peer_factory", "freight_forwarder"],
+      "keywords": ["manufacturer", "factory", "freight", "forwarder"],
+      "self_names": []
+    },
+    "pending_fields": [
+      "示例档案：公司名与官网可留空，补全后开发信署名会更准确"
+    ],
+    "conflict_needles": [],
+    "supplier_country_tlds": [],
+    "b2c_only_action": "downgrade_c",
+    "sender_signature": ""
+  }
+}

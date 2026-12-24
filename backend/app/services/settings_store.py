@@ -80,6 +80,8 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
         "clearance",
     ],
     "current_profile_id": None,
+    "seed_baoyang_initialized": False,
+    "seed_tumbler_initialized": False,
 }
 
 
@@ -101,6 +103,7 @@ def _write_local_secrets(data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         path.chmod(0o600)
+        path.parent.chmod(0o700)
     except OSError:
         pass
 
@@ -138,9 +141,7 @@ def get_api_key_for_base_url(base_url: str) -> str:
     except ValueError:
         return ""
     if not bound:
-        secrets["api_key_binding"] = current
-        _write_local_secrets(secrets)
-        return key
+        return ""
     if bound != current:
         return ""
     return key
@@ -181,6 +182,26 @@ def set_hunter_key(hunter_key: str | None) -> None:
     _write_local_secrets(secrets)
 
 
+def bind_unbound_api_key() -> None:
+    """升级时把尚未绑定的旧 Key 固定到当时已保存的接口地址。"""
+    secrets = _read_local_secrets()
+    key = str(secrets.get("api_key") or "")
+    if not key or str(secrets.get("api_key_binding") or "").strip():
+        return
+    seed_default_settings()
+    saved_url = ""
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'api_base_url'").fetchone()
+    if row is not None:
+        saved_url = str(loads(row["value"], "") or "").strip()
+    bind_url = saved_url or str(DEFAULT_PUBLIC_SETTINGS["api_base_url"])
+    try:
+        secrets["api_key_binding"] = _url_binding(bind_url)
+    except ValueError:
+        secrets["api_key_binding"] = _url_binding(str(DEFAULT_PUBLIC_SETTINGS["api_base_url"]))
+    _write_local_secrets(secrets)
+
+
 def seed_default_settings() -> None:
     stamp = now_iso()
     with get_conn() as conn:
@@ -206,6 +227,9 @@ def get_public_settings() -> dict[str, Any]:
     result["hunter_key_set"] = bool(hunter_key)
     result["mode_c_available"] = False
     result["mode_c_note"] = "模式 C（本机官方 CLI 桥接）已预留接口与设置位，M1 尚未启用。"
+    from ..config import data_dir_ephemeral
+
+    result["data_dir_ephemeral"] = data_dir_ephemeral()
     return result
 
 

@@ -56,9 +56,9 @@ def build_drafts(lead: dict[str, Any], profile: dict[str, Any], research: dict[s
             "subject": f"Sample timing for {product}",
             "body_en": (
                 f"Hello, if useful I can outline sample timing for {product} from our public product information. "
-                "No price or contract terms are included here."
+                "Happy to share publicly listed product lines only."
             ),
-            "body_zh": "您好，如需要，我可以根据公开产品信息说明打样节奏。本草稿不含报价或合同承诺。",
+            "body_zh": "您好，如需要，我可以根据公开产品信息说明打样节奏。本草稿只提供已公开的产品信息。",
         },
         {
             "round": 3,

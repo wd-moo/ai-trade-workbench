@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import { safeHttpUrl } from "../safeUrl";
 import type {
   Certification,
   ExclusionRules,
@@ -17,6 +18,7 @@ type Ctx = {
   refreshDash?: () => void;
   currentProfileId?: number | null;
   profileEpoch?: number;
+  openCreateCategory?: () => void;
 };
 
 const emptyProfile = (): Partial<Profile> => ({
@@ -94,7 +96,7 @@ export default function ProfilesPage() {
     setError("");
     setOk("");
     try {
-      if (!draft.name?.trim()) throw new Error("请填写档案名");
+      if (!draft.name?.trim()) throw new Error("请填写品类 / 产品名称");
       const saved = current
         ? await api.updateProfile(current.id, draft)
         : await api.createProfile(draft);
@@ -175,7 +177,8 @@ export default function ProfilesPage() {
       await navigator.clipboard.writeText(result.prompt);
       const target =
         result.web_ai_targets.find((t) => t.id === webAiId) || result.selected_web_ai;
-      if (target?.url) window.open(target.url, "_blank", "noopener,noreferrer");
+      const openUrl = safeHttpUrl(target?.url);
+      if (openUrl) window.open(openUrl, "_blank", "noopener,noreferrer");
       setOk("提示词已复制。请在打开的网页 AI 中粘贴，再把返回的 JSON 贴回下方。");
     } catch (err) {
       setError((err as Error).message);
@@ -232,9 +235,12 @@ export default function ProfilesPage() {
       <div className="page-head">
         <div>
           <h2>产品建档与买家画像</h2>
-          <p>支持任意品类。宝洋泳池仅作为预置示例，导入后可继续编辑。</p>
+          <p>只需品类 / 产品名称即可保存。公司名、官网、市场和署名都可以稍后补全。宝洋泳池与保温杯是可编辑、可删除的示例。</p>
         </div>
         <div className="btn-row">
+          <button className="primary" onClick={() => ctx.openCreateCategory?.() || createBlank()}>
+            + 新建品类
+          </button>
           <button onClick={createBlank}>新建空白档案</button>
           <button className="navy" onClick={importSeed} disabled={busy}>
             一键导入宝洋泳池预置配置
@@ -252,12 +258,14 @@ export default function ProfilesPage() {
       {profiles.length === 0 && !draft.name ? (
         <div className="card empty">
           <h3>还没有产品档案</h3>
-          <p className="muted">可以导入宝洋预置示例，或新建任意品类的空白档案。</p>
+          <p className="muted">新建一个品类名称即可开始。示例档案可随时编辑或删除。</p>
           <div className="btn-row" style={{ justifyContent: "center" }}>
+            <button className="primary" onClick={() => ctx.openCreateCategory?.() || createBlank()}>
+              + 新建品类
+            </button>
             <button className="navy" onClick={importSeed}>
               导入宝洋预置
             </button>
-            <button onClick={createBlank}>新建空白档案</button>
           </div>
         </div>
       ) : (
@@ -270,7 +278,7 @@ export default function ProfilesPage() {
                 className={current?.id === item.id ? "active" : ""}
                 onClick={() => switchProfile(item.id)}
               >
-                {item.name}
+                <span>{item.name}</span>
                 {item.is_seed ? <span className="tag">预置</span> : null}
               </button>
             ))}
@@ -305,18 +313,18 @@ export default function ProfilesPage() {
               <h3>基本信息</h3>
               <div className="grid-2">
                 <label className="field">
-                  <span>档案名</span>
+                  <span>品类 / 产品名称</span>
                   <input value={draft.name || ""} onChange={(e) => patch("name", e.target.value)} />
                 </label>
                 <label className="field">
-                  <span>对外署名公司名</span>
+                  <span>对外署名公司名（选填）</span>
                   <input
                     value={draft.company_name || ""}
                     onChange={(e) => patch("company_name", e.target.value)}
                   />
                 </label>
                 <label className="field">
-                  <span>官网</span>
+                  <span>官网（选填）</span>
                   <input value={draft.website || ""} onChange={(e) => patch("website", e.target.value)} />
                 </label>
                 <label className="field">
@@ -331,7 +339,7 @@ export default function ProfilesPage() {
                   <input value={draft.location || ""} onChange={(e) => patch("location", e.target.value)} />
                 </label>
                 <label className="field">
-                  <span>邮件署名</span>
+                  <span>邮件署名（选填）</span>
                   <input
                     value={draft.sender_signature || ""}
                     onChange={(e) => patch("sender_signature", e.target.value)}
@@ -582,7 +590,7 @@ export default function ProfilesPage() {
                   <input value={draft.lead_time || ""} onChange={(e) => patch("lead_time", e.target.value)} />
                 </label>
                 <label className="field">
-                  <span>价格带</span>
+                  <span>价格带（选填）</span>
                   <input
                     value={draft.price_range || ""}
                     onChange={(e) => patch("price_range", e.target.value)}
@@ -602,7 +610,7 @@ export default function ProfilesPage() {
               <h3>买家画像</h3>
               <p className="muted">可由 sourcing 节点生成，也可手工修改后保存。HS 编码一律视为候选，需核实。</p>
               <label className="field">
-                <span>目标市场（每行：市场,优先级）</span>
+                <span>目标市场（选填，每行：市场,优先级）</span>
                 <textarea
                   value={(draft.target_markets || [])
                     .map((m) => `${m.market}${m.priority ? "," + m.priority : ""}`)
@@ -621,7 +629,7 @@ export default function ProfilesPage() {
                 />
               </label>
               <label className="field" style={{ marginTop: 10 }}>
-                <span>买家类型（每行一个）</span>
+                <span>买家类型（选填，每行一个）</span>
                 <textarea
                   value={(draft.buyer_types || []).join("\n")}
                   onChange={(e) =>
@@ -633,7 +641,7 @@ export default function ProfilesPage() {
                 />
               </label>
               <label className="field" style={{ marginTop: 10 }}>
-                <span>英文关键词（每行：产品线: kw1, kw2）</span>
+                <span>英文关键词（选填，每行：产品线: kw1, kw2；不填时用品类名称兜底）</span>
                 <textarea
                   value={keywordsText}
                   onChange={(e) => {

@@ -24,6 +24,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: "/profiles", label: "产品档案与买家画像", icon: "profile" },
       { to: "/pipeline", label: "获客流水线", icon: "pipeline" },
       { to: "/leads", label: "线索清洗与邮箱校验", icon: "leads" },
+      { to: "/peer-review", label: "疑似同行复核", icon: "leads" },
     ],
   },
   {
@@ -34,7 +35,11 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     id: "outreach",
     label: "开发信与跟进",
-    items: [{ to: "/review", label: "待确认开发信", icon: "outreach" }],
+    items: [
+      { to: "/review", label: "待确认开发信", icon: "outreach" },
+      { to: "/followups", label: "跟进排期工作台", icon: "followup" },
+      { to: "/suppression", label: "抑制名单", icon: "suppression" },
+    ],
   },
   {
     id: "crm",

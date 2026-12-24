@@ -26,6 +26,8 @@ from ..services.pipeline.runner import (
     resume_pipeline,
     review_queue,
     run_pipeline,
+    decide_peer_review,
+    peer_review_queue,
 )
 from ..services.pipeline.store import get_lead, list_leads
 from ..services.profiles import get_profile, list_profiles
@@ -63,6 +65,11 @@ class JobTransition(BaseModel):
     detail: dict[str, Any] | None = None
 
 
+class PeerReviewAction(BaseModel):
+    decision: str
+    reason: str | None = None
+
+
 def _profile_id(value: int | None) -> int:
     pid = value or current_profile_id()
     if not pid:
@@ -74,6 +81,29 @@ def _profile_id(value: int | None) -> int:
     if get_profile(int(pid)) is None:
         raise HTTPException(status_code=404, detail="档案不存在")
     return int(pid)
+
+
+def _optional_profile_id(value: int | None) -> int | None:
+    try:
+        return _profile_id(value)
+    except HTTPException as exc:
+        if exc.status_code == 400:
+            return None
+        raise
+
+
+EMPTY_STATS = {
+    "lead_count": 0,
+    "after_filter": 0,
+    "mx_ok": 0,
+    "needs_review": 0,
+    "failed": 0,
+    "review_block": 0,
+    "review_flag": 0,
+    "review_pass": 0,
+    "tiers": {"A": 0, "B": 0, "C": 0},
+    "auto_send": False,
+}
 
 
 def _rows_from_payload(payload: ImportRequest | RunRequest) -> list[dict[str, Any]]:
@@ -107,7 +137,26 @@ def _resolve_run_scope(profile_id: int, run_id: str | None) -> tuple[str | None,
 
 @router.get("/pipeline/overview")
 def api_pipeline_overview(profile_id: int | None = None, run_id: str | None = None) -> dict[str, Any]:
-    pid = _profile_id(profile_id)
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return {
+            "profile": None,
+            "stats": dict(EMPTY_STATS),
+            "runs": [],
+            "run_scope": "all",
+            "selected_run_id": None,
+            "leads": [],
+            "compliance": {
+                "auto_send": False,
+                "note": "MVP 阶段零自动发信。审核通过只表示草稿可导出，系统不会发送任何邮件。",
+            },
+            "settings": {
+                "ai_mode": get_public_settings().get("ai_mode") or "A",
+                "current_profile_id": None,
+            },
+            "review_label": "规则初审",
+            "needs_profile": True,
+        }
     profile = get_profile(pid)
     scoped_run_id, scope = _resolve_run_scope(pid, run_id)
     stats = collect_stats(pid, workflow_run_id=scoped_run_id)
@@ -144,6 +193,8 @@ def api_pipeline_overview(profile_id: int | None = None, run_id: str | None = No
             "current_profile_id": pid,
         },
         "review_label": "AI 模型初审" if llm_available() else "规则初审",
+        "needs_profile": False,
+        "completeness": (profile or {}).get("completeness"),
     }
 
 
@@ -219,12 +270,19 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
 
 @router.get("/leads")
 def api_leads(profile_id: int | None = None, run_id: str | None = None) -> dict[str, Any]:
-    pid = _profile_id(profile_id)
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return {"items": [], "stats": dict(EMPTY_STATS), "run_scope": "all", "needs_profile": True}
     scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")
     items = list_leads(pid)
     if scoped_run_id:
         items = [lead for lead in items if lead.get("workflow_run_id") == scoped_run_id]
-    return {"items": items, "stats": collect_stats(pid, workflow_run_id=scoped_run_id), "run_scope": scope}
+    return {
+        "items": items,
+        "stats": collect_stats(pid, workflow_run_id=scoped_run_id),
+        "run_scope": scope,
+        "needs_profile": False,
+    }
 
 
 @router.get("/leads/{lead_id}")
@@ -235,13 +293,59 @@ def api_lead_detail(lead_id: int) -> dict[str, Any]:
     return lead
 
 
+@router.get("/peer-review-queue")
+def api_peer_review_queue(profile_id: int | None = None) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    return {"items": peer_review_queue(pid), "auto_send": False}
+
+
+@router.post("/peer-review-queue/{lead_id}")
+def api_peer_review_decide(
+    lead_id: int,
+    payload: PeerReviewAction,
+    profile_id: int | None = None,
+) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    try:
+        return decide_peer_review(
+            lead_id,
+            payload.decision,
+            payload.reason or "",
+            profile_id=pid,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/review-queue")
 def api_review_queue(profile_id: int | None = None) -> dict[str, Any]:
-    pid = _profile_id(profile_id)
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return {
+            "items": [],
+            "auto_send": False,
+            "review_label": "规则初审",
+            "needs_profile": True,
+            "needs_signature_before_send": True,
+            "signature_hint": "请先新建品类。发信前请补全公司名或发件署名。",
+        }
+    profile = get_profile(pid) or {}
+    completeness = profile.get("completeness") or {}
     items = review_queue(pid)
     labels = {item.get("review_label") or "规则初审" for item in items}
     review_label = "AI 模型初审" if labels == {"AI 模型初审"} else "规则初审"
-    return {"items": items, "auto_send": False, "review_label": review_label}
+    needs_signature = bool(completeness.get("needs_signature_before_send"))
+    return {
+        "items": items,
+        "auto_send": False,
+        "review_label": review_label,
+        "needs_profile": False,
+        "completeness": completeness,
+        "needs_signature_before_send": needs_signature,
+        "signature_hint": "发信前请补全公司名或发件署名" if needs_signature else "",
+    }
 
 
 @router.get("/review-queue/export.csv")

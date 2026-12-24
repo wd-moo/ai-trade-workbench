@@ -1,10 +1,15 @@
 import { useEffect, useState } from "react";
 import { Link, useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import EmptyProfileGuide from "../components/EmptyProfileGuide";
 import { safeHttpUrl } from "../safeUrl";
 import type { PipelineOverview } from "../types";
 
-type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
+type Ctx = {
+  currentProfileId?: number | null;
+  profileEpoch?: number;
+  openCreateCategory?: () => void;
+};
 
 const STAGE_LABEL: Record<string, string> = {
   intake: "① 抓取",
@@ -91,13 +96,17 @@ export default function PipelinePage() {
   const stats = data?.stats;
   const latest = data?.runs?.[0];
 
+  if (data?.needs_profile || (!ctx.currentProfileId && data && !data.profile)) {
+    return <EmptyProfileGuide onCreate={() => ctx.openCreateCategory?.()} />;
+  }
+
   return (
     <div>
       <div className="page-head">
         <div>
           <h2>获客流水线</h2>
           <p>
-            当前档案：{data?.profile?.name || "未选择"}。80% 流程固化，关键词与排除规则随档案切换。全过程零自动发信。
+            当前品类：{data?.profile?.name || "未选择"}。80% 流程固化，关键词与排除规则随品类切换。全过程零自动发信。
           </p>
         </div>
         <div className="btn-row">
@@ -153,7 +162,9 @@ export default function PipelinePage() {
       <div className="card">
         <h3>当前企业配置与关键词</h3>
         <p>
-          档案 {data?.profile?.name || "未选择"}　官网 {data?.profile?.website || "—"}
+          品类 {data?.profile?.name || "未选择"}
+          {data?.profile?.company_name ? `　公司 ${data.profile.company_name}` : ""}
+          {data?.profile?.website ? `　官网 ${data.profile.website}` : ""}
         </p>
         <div>
           {Object.entries(data?.profile?.keywords || {}).slice(0, 6).map(([line, words]) => (
@@ -162,7 +173,7 @@ export default function PipelinePage() {
             </span>
           ))}
         </div>
-        <p className="muted">切换顶部「当前档案」即可更换企业与关键词，流水线步骤保持不变。</p>
+        <p className="muted">切换顶部「当前品类 / 档案」即可更换品类与关键词。缺少公司名或市场时仍可启动流水线。</p>
       </div>
 
       <div className="card">

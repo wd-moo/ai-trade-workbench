@@ -51,6 +51,19 @@ export interface ConflictItem {
   note?: string;
 }
 
+export interface CompletenessWarning {
+  field: string;
+  message: string;
+  affects?: string;
+}
+
+export interface Completeness {
+  ready: boolean;
+  missing: string[];
+  warnings: CompletenessWarning[];
+  needs_signature_before_send?: boolean;
+}
+
 export interface Profile {
   id: number;
   name: string;
@@ -79,6 +92,8 @@ export interface Profile {
   updated_at: string;
   conflict_items: ConflictItem[];
   pending_tags: string[];
+  completeness?: Completeness;
+  display_label?: string;
 }
 
 export interface WebAiTarget {
@@ -124,8 +139,14 @@ export interface Dashboard {
   current_profile: Profile | null;
   profile_count: number;
   follow_up_due_today: number;
+  follow_up_overdue?: number;
+  follow_up_due_on_today?: number;
+  follow_up_upcoming?: number;
   ai_mode: string;
+  data_dir_ephemeral?: boolean;
   compliance: { auto_send: boolean; note: string };
+  needs_profile?: boolean;
+  completeness?: Completeness | null;
 }
 
 export interface Contact {
@@ -136,6 +157,26 @@ export interface Contact {
   verify_reason?: string;
   syntax_ok?: number;
   is_generic?: number;
+  is_disposable?: number;
+  role_type?: string;
+  same_domain?: number;
+  email_source_url?: string;
+  deliverability_tier?: string;
+  smtp_checked?: number;
+}
+
+export interface LeadPage {
+  url?: string;
+  title?: string;
+  text?: string;
+  status?: string;
+}
+
+export interface RoleEvidence {
+  side?: string;
+  term?: string;
+  url?: string;
+  snippet?: string;
 }
 
 export interface ResearchCard {
@@ -173,6 +214,32 @@ export interface Lead {
   contacts?: Contact[];
   research?: ResearchCard | null;
   drafts?: Draft[];
+  site_status?: string;
+  source_type?: string;
+  business_role?: string;
+  role_confidence?: number;
+  role_reason?: string;
+  demand_hits?: RoleEvidence[];
+  supply_hits?: RoleEvidence[];
+  role_evidence?: RoleEvidence[];
+  pages?: LeadPage[];
+  peer_review_status?: string;
+  veto_reason?: string;
+}
+
+export interface PeerReviewItem {
+  lead_id: number;
+  company_name: string;
+  website: string;
+  business_role?: string;
+  role_confidence?: number;
+  role_reason?: string;
+  role_evidence?: RoleEvidence[];
+  demand_hits?: RoleEvidence[];
+  supply_hits?: RoleEvidence[];
+  pages?: LeadPage[];
+  tier?: string;
+  score?: number | null;
 }
 
 export interface PipelineStats {
@@ -210,6 +277,8 @@ export interface PipelineOverview {
   review_label?: string;
   run_scope?: string;
   selected_run_id?: string | null;
+  needs_profile?: boolean;
+  completeness?: Completeness | null;
 }
 
 export interface ReviewFlag {
@@ -232,6 +301,7 @@ export interface ReviewItem {
   mx_status?: string;
   verify_status?: string;
   verify_reason?: string;
+  deliverability_tier?: string;
   review_result?: {
     decision?: string;
     review_status?: string;
@@ -358,6 +428,88 @@ export interface SampleBoard {
   carriers: string[];
   payers: string[];
   statuses: { value: string; label: string }[];
+}
+
+export interface ProfileBrief {
+  id: number | null;
+  name: string;
+  company_name: string;
+  website: string;
+  sender_signature: string;
+  product: string;
+  signature_lines: string[];
+  company_name_pending?: boolean;
+  display_name?: string;
+}
+
+export interface SuppressionEntry {
+  id: number;
+  workspace_id: string;
+  match_type: string;
+  match_value: string;
+  reason: string;
+  note?: string | null;
+  source?: string;
+  created_at?: string;
+  profile_id?: number | null;
+  shared?: boolean;
+  scope_label?: string;
+}
+
+export interface FollowupTask {
+  id: number;
+  lead_id: number;
+  draft_id: number;
+  round: number;
+  offset_days: number;
+  due_date?: string;
+  status: string;
+  timing?: string;
+  company_name?: string;
+  website?: string;
+  email?: string | null;
+  subject?: string;
+  body_en?: string;
+  body_zh?: string;
+  review_result?: ReviewItem["review_result"];
+  workspace_id?: string;
+  workflow_run_id?: string;
+  job_id?: number;
+  role_id?: string;
+  step_stage?: string;
+  requires_human_gate?: boolean;
+  auto_send?: boolean;
+}
+
+export interface FirstTouchItem {
+  lead_id: number;
+  draft_id: number;
+  company_name: string;
+  website: string;
+  email?: string | null;
+  subject?: string;
+  body_en?: string;
+  status?: string;
+  profile?: ProfileBrief;
+}
+
+export interface SendBatch {
+  id: number;
+  batch_id: string;
+  channel_note?: string | null;
+  item_count: number;
+  sent_at: string;
+}
+
+export interface FollowupWorkbench {
+  profile: ProfileBrief;
+  pending_first_touch: FirstTouchItem[];
+  due_followups: FollowupTask[];
+  upcoming_followups: FollowupTask[];
+  batches: SendBatch[];
+  counts: { due_today: number; overdue: number; due_total: number; upcoming?: number };
+  follow_up_due_today: number;
+  follow_up_upcoming?: number;
   auto_send: boolean;
   compliance: { auto_send: boolean; note: string };
 }

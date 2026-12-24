@@ -204,6 +204,7 @@ def test_review_blocks_baoyang_redlines_and_promises():
     assert conflict_hits(blob, profile) == []
     assert "baoyangpools.com" in draft["body_en"]
     assert "Export Team" in draft["body_en"]
+    assert "[Your Name / Company]" not in draft["body_en"]
     assert "Linyi Baoyang" not in draft["body_en"]
     assert len(draft["follow_ups"]) == 3
     assert [item["offset_days"] for item in draft["follow_ups"]] == [3, 7, 14]
@@ -858,3 +859,127 @@ def test_mode_b_followups_keep_set_when_one_mentions_product(client, monkeypatch
     assert "Just checking whether our Inflatable swimming pool catalog would help." in blob
     assert "Happy to share publicly listed product lines only." in blob
     assert (lead.get("research") or {}).get("followup_check") == "跟进信与当前产品档案一致"
+
+
+def test_followups_air_or_water_alone_do_not_count_as_product(client, monkeypatch):
+    pid = _seed(client)
+    from app.services.pipeline import runner
+
+    client.put("/api/v1/settings", json={"ai_mode": "B", "api_key": "test-mode-b-key"})
+
+    def fake_complete(prompt: str):
+        if "独立初审" in prompt:
+            return {"decision": "pass", "flags": [], "summary": "模型认为草稿可人工确认"}
+        if "0-100" in prompt or "背调与" in prompt:
+            return {
+                "summary": "Wholesale distributor of inflatable pool products.",
+                "score": 80,
+                "tier": "A",
+                "match_reason": "模型背调",
+                "hook": {"text": "Blue Wave Wholesale Pools", "source_url": "https://bluewaveproducts.com/"},
+            }
+        return {
+            "subject": "Catalog question for Blue Wave",
+            "body_en": "Hello, may I share our public product catalog for your wholesale range?",
+            "body_zh": "您好",
+            "hook_text": "Blue Wave Wholesale Pools",
+            "hook_source_url": "https://bluewaveproducts.com/",
+            "follow_ups": [
+                {
+                    "round": 1,
+                    "offset_days": 3,
+                    "subject": "Shipping options",
+                    "body_en": "We can ship by air or water if that helps your schedule.",
+                    "body_zh": "可空运或水运",
+                },
+                {
+                    "round": 2,
+                    "offset_days": 7,
+                    "subject": "Checking in",
+                    "body_en": "Just checking whether air or water freight is easier.",
+                    "body_zh": "再次联系",
+                },
+                {
+                    "round": 3,
+                    "offset_days": 14,
+                    "subject": "Closing",
+                    "body_en": "I will close this loop for now.",
+                    "body_zh": "结束",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(runner, "complete_json", fake_complete)
+    monkeypatch.setattr(runner, "llm_available", lambda: True)
+    runner.run_pipeline(
+        pid,
+        rows=[{"company_name": "Blue Wave Products", "website": "https://bluewaveproducts.com/"}],
+        fetch_fn=fake_fetch,
+        check_mx=False,
+    )
+    lead = client.get("/api/v1/leads?run_id=all").json()["items"][0]
+    follow_ups = [item for item in lead["drafts"] if int(item.get("round") or 0) > 0]
+    blob = " ".join((item.get("subject") or "") + " " + (item.get("body_en") or "") for item in follow_ups)
+    assert "by air or water" not in blob.lower()
+    assert "Inflatable swimming pool" in blob
+    assert "偏离当前产品档案" in ((lead.get("research") or {}).get("followup_check") or "")
+
+
+def test_mode_b_followups_missing_round_do_not_fail_lead(client, monkeypatch):
+    pid = _seed(client)
+    from app.services.pipeline import runner
+
+    client.put("/api/v1/settings", json={"ai_mode": "B", "api_key": "test-mode-b-key"})
+
+    def fake_complete(prompt: str):
+        if "独立初审" in prompt:
+            return {"decision": "pass", "flags": [], "summary": "模型认为草稿可人工确认"}
+        if "0-100" in prompt or "背调与" in prompt:
+            return {
+                "summary": "Wholesale distributor of inflatable pool products.",
+                "score": 80,
+                "tier": "A",
+                "match_reason": "模型背调",
+                "hook": {"text": "Blue Wave Wholesale Pools", "source_url": "https://bluewaveproducts.com/"},
+            }
+        return {
+            "subject": "Catalog question for Blue Wave",
+            "body_en": "Hello, may I share our Inflatable swimming pool catalog?",
+            "body_zh": "您好",
+            "hook_text": "Blue Wave Wholesale Pools",
+            "hook_source_url": "https://bluewaveproducts.com/",
+            "follow_ups": [
+                {
+                    "offset_days": 3,
+                    "subject": "Inflatable swimming pool follow up",
+                    "body_en": "Just checking whether our Inflatable swimming pool catalog would help.",
+                    "body_zh": "跟进泳池",
+                },
+                {
+                    "subject": "Checking in",
+                    "body_en": "Happy to share publicly listed Inflatable swimming pool lines only.",
+                    "body_zh": "再次联系",
+                },
+                {
+                    "round": None,
+                    "subject": "Closing",
+                    "body_en": "I will close this Inflatable swimming pool loop for now.",
+                    "body_zh": "结束",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(runner, "complete_json", fake_complete)
+    monkeypatch.setattr(runner, "llm_available", lambda: True)
+    result = runner.run_pipeline(
+        pid,
+        rows=[{"company_name": "Blue Wave Products", "website": "https://bluewaveproducts.com/"}],
+        fetch_fn=fake_fetch,
+        check_mx=False,
+    )
+    assert result["stats"]["failed"] == 0
+    assert result["stats"]["needs_review"] == 1
+    lead = client.get("/api/v1/leads?run_id=all").json()["items"][0]
+    assert lead.get("pipeline_status") != "failed"
+    follow_ups = [item for item in lead["drafts"] if int(item.get("round") or 0) > 0]
+    assert sorted(int(item["round"]) for item in follow_ups) == [1, 2, 3]

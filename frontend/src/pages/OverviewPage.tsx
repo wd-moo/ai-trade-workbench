@@ -22,7 +22,7 @@ export default function OverviewPage() {
       {error ? <div className="error">{error}</div> : null}
       <div className="stat-grid">
         <div className="stat-card">
-          <span>当前产品档案</span>
+          <span>当前品类 / 档案</span>
           <strong>{dash?.current_profile?.name || "未选择"}</strong>
         </div>
         <div className="stat-card">
@@ -30,7 +30,7 @@ export default function OverviewPage() {
           <strong>{dash?.profile_count ?? 0}</strong>
         </div>
         <div className="stat-card">
-          <span>今日待跟进</span>
+          <span>今日应跟进（含逾期）</span>
           <strong>{dash?.follow_up_due_today ?? 0}</strong>
         </div>
         <div className="stat-card">
@@ -46,6 +46,9 @@ export default function OverviewPage() {
           </Link>
           <Link className="btn" to="/review">
             待确认开发信
+          </Link>
+          <Link className="btn" to="/followups">
+            跟进排期工作台
           </Link>
           <Link className="btn" to="/profiles">
             产品档案与买家画像

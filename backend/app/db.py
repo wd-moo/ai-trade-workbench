@@ -225,6 +225,9 @@ CORE_TABLES = [
     "ai_jobs",
     "job_events",
     "workflow_runs",
+    "suppression_entries",
+    "manual_send_batches",
+    "manual_send_records",
 ]
 
 WORKSPACE_TABLES = [
@@ -238,6 +241,9 @@ WORKSPACE_TABLES = [
     "ai_jobs",
     "import_batches",
     "activity_log",
+    "suppression_entries",
+    "manual_send_batches",
+    "manual_send_records",
 ]
 
 AI_JOB_COLUMNS = {
@@ -262,6 +268,17 @@ LEAD_COLUMNS = {
     "website_excerpt": "TEXT",
     "workflow_run_id": "TEXT",
     "last_completed_stage": "TEXT",
+    "site_status": "TEXT",
+    "source_type": "TEXT",
+    "business_role": "TEXT",
+    "role_confidence": "REAL",
+    "demand_hits_json": "TEXT",
+    "supply_hits_json": "TEXT",
+    "role_evidence_json": "TEXT",
+    "pages_json": "TEXT",
+    "peer_review_status": "TEXT",
+    "veto_reason": "TEXT",
+    "role_reason": "TEXT",
 }
 
 
@@ -303,6 +320,50 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_job_events_run ON job_events(workflow_run_id, id);
+
+        CREATE TABLE IF NOT EXISTS suppression_entries (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            match_type TEXT NOT NULL,
+            match_value TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            note TEXT,
+            source TEXT NOT NULL DEFAULT 'manual',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            profile_id INTEGER,
+            shared INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_suppression_workspace
+            ON suppression_entries(workspace_id, match_type, match_value);
+
+        CREATE TABLE IF NOT EXISTS manual_send_batches (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER,
+            batch_id TEXT NOT NULL UNIQUE,
+            channel_note TEXT,
+            item_count INTEGER NOT NULL DEFAULT 0,
+            sent_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_manual_send_batches_workspace
+            ON manual_send_batches(workspace_id, id);
+
+        CREATE TABLE IF NOT EXISTS manual_send_records (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            batch_id TEXT NOT NULL,
+            lead_id INTEGER NOT NULL,
+            draft_id INTEGER NOT NULL,
+            round INTEGER NOT NULL DEFAULT 0,
+            follow_up_task_id INTEGER,
+            sent_at TEXT NOT NULL,
+            channel_note TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_manual_send_records_batch
+            ON manual_send_records(batch_id, id);
         """
     )
     for table in WORKSPACE_TABLES:
@@ -409,16 +470,147 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _add_column(conn, "sample_followup_drafts", "confirm_reason", "TEXT")
+    _add_column(conn, "contacts", "is_disposable", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "contacts", "role_type", "TEXT")
+    _add_column(conn, "contacts", "same_domain", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "contacts", "email_source_url", "TEXT")
+    _add_column(conn, "contacts", "is_free_mail", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "contacts", "deliverability_tier", "TEXT")
+    _add_column(conn, "contacts", "smtp_checked", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "follow_up_tasks", "workflow_run_id", "TEXT")
+    _add_column(conn, "follow_up_tasks", "job_id", "INTEGER")
+    _add_column(conn, "follow_up_tasks", "sent_at", "TEXT")
+    _add_column(conn, "follow_up_tasks", "channel_note", "TEXT")
+    _add_column(conn, "follow_up_tasks", "skip_reason", "TEXT")
+    _add_column(conn, "follow_up_tasks", "paused_reason", "TEXT")
+    _add_column(conn, "email_drafts", "marked_sent_at", "TEXT")
+    _migrate_suppression_scope(conn)
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+    ).fetchone()
+    try:
+        current = int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        current = 0
+    if current < 5:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '5')"
+        )
+
+
+def _migrate_suppression_scope(conn: sqlite3.Connection) -> None:
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "suppression_entries" not in tables:
+        return
+    _add_column(conn, "suppression_entries", "profile_id", "INTEGER")
+    _add_column(conn, "suppression_entries", "shared", "INTEGER NOT NULL DEFAULT 0")
+    table_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='suppression_entries'"
+    ).fetchone()
+    sql_text = (table_sql["sql"] if table_sql else "") or ""
+    if "UNIQUE(workspace_id,match_type,match_value)" in sql_text.replace(" ", ""):
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS suppression_entries_v4 (
+                id INTEGER PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'default',
+                match_type TEXT NOT NULL,
+                match_value TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                note TEXT,
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                profile_id INTEGER,
+                shared INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO suppression_entries_v4 (
+                id, workspace_id, match_type, match_value, reason, note, source,
+                created_at, updated_at, profile_id, shared
+            )
+            SELECT id, workspace_id, match_type, match_value, reason, note, source,
+                   created_at, updated_at, profile_id, IFNULL(shared, 0)
+            FROM suppression_entries;
+            DROP TABLE suppression_entries;
+            ALTER TABLE suppression_entries_v4 RENAME TO suppression_entries;
+            """
+        )
     conn.execute(
-        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_suppression_scope
+        ON suppression_entries(workspace_id, IFNULL(profile_id, 0), match_type, match_value)
+        """
     )
+    _assign_legacy_suppression_profiles(conn)
+
+
+def _assign_legacy_suppression_profiles(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT id, match_type, match_value, profile_id, shared FROM suppression_entries"
+    ).fetchall()
+    for row in rows:
+        if row["profile_id"] is not None or int(row["shared"] or 0) == 1:
+            continue
+        profiles = _profiles_for_suppression(conn, row["match_type"], row["match_value"])
+        if len(profiles) == 1:
+            conn.execute(
+                "UPDATE suppression_entries SET profile_id = ?, shared = 0 WHERE id = ?",
+                (profiles[0], int(row["id"])),
+            )
+        else:
+            conn.execute(
+                "UPDATE suppression_entries SET profile_id = NULL, shared = 1 WHERE id = ?",
+                (int(row["id"]),),
+            )
+
+
+def _profiles_for_suppression(conn: sqlite3.Connection, match_type: str, match_value: str) -> list[int]:
+    value = (match_value or "").strip().lower()
+    found: set[int] = set()
+    if match_type == "email":
+        lead_rows = conn.execute(
+            """
+            SELECT DISTINCT l.profile_id
+            FROM contacts c
+            JOIN leads l ON l.id = c.lead_id
+            WHERE lower(IFNULL(c.email, '')) = ?
+            """,
+            (value,),
+        ).fetchall()
+        found.update(int(item["profile_id"]) for item in lead_rows if item["profile_id"] is not None)
+    else:
+        lead_rows = conn.execute(
+            "SELECT DISTINCT profile_id, domain, website FROM leads"
+        ).fetchall()
+        for item in lead_rows:
+            domain = (item["domain"] or "").strip().lower()
+            website = (item["website"] or "").strip().lower()
+            if domain == value or website.endswith(value) or f"://{value}" in website or f".{value}" in website:
+                if item["profile_id"] is not None:
+                    found.add(int(item["profile_id"]))
+        contact_rows = conn.execute(
+            """
+            SELECT DISTINCT l.profile_id, c.email
+            FROM contacts c
+            JOIN leads l ON l.id = c.lead_id
+            WHERE c.email IS NOT NULL
+            """
+        ).fetchall()
+        for item in contact_rows:
+            email = (item["email"] or "").strip().lower()
+            if email.endswith("@" + value) and item["profile_id"] is not None:
+                found.add(int(item["profile_id"]))
+    return sorted(found)
 
 
 def connect() -> sqlite3.Connection:
+    from .config import harden_data_permissions
+
     conn = sqlite3.connect(db_path(), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    harden_data_permissions()
     return conn
 
 
@@ -433,6 +625,9 @@ def get_conn() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+        from .config import harden_data_permissions
+
+        harden_data_permissions()
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -473,9 +668,13 @@ def init_db() -> None:
             "INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)",
             ("initialized_at", stamp),
         )
-    from .services.seed import backfill_missing_seed_conflict_needles
+    from .services.seed import (
+        backfill_missing_seed_conflict_needles,
+        backfill_missing_seed_supplier_country_tlds,
+    )
 
     backfill_missing_seed_conflict_needles()
+    backfill_missing_seed_supplier_country_tlds()
 
 
 def list_tables(conn: sqlite3.Connection | None = None) -> list[str]:

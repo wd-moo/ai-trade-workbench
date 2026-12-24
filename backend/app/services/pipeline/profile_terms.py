@@ -53,6 +53,19 @@ STOPWORDS = {
     "lines",
 }
 
+GENERIC_PRODUCT_WORDS = {
+    "air",
+    "water",
+    "sea",
+    "land",
+    "shipping",
+    "freight",
+    "sample",
+    "samples",
+    "catalog",
+    "catalogue",
+}
+
 GENERIC_BUYER_WORDS = (
     "wholesale",
     "wholesaler",
@@ -78,6 +91,9 @@ def website_host(website: str | None) -> str:
     return host
 
 
+SIGNATURE_PLACEHOLDER = "[Your Name / Company]"
+
+
 def product_label(profile: dict[str, Any]) -> str:
     for line in profile.get("product_lines") or []:
         if isinstance(line, dict) and line.get("name"):
@@ -89,14 +105,35 @@ def product_label(profile: dict[str, Any]) -> str:
         for key in keywords:
             if str(key).strip():
                 return str(key).strip()
+    name = str(profile.get("name") or "").strip()
+    if name:
+        return name
     return "our products"
 
 
+def _usable_identity(value: Any, profile: dict[str, Any]) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if _signature_blocked(text, profile):
+        return ""
+    return text
+
+
 def signature_lines(profile: dict[str, Any]) -> list[str]:
-    signature = str(profile.get("sender_signature") or "").strip()
-    if signature and _signature_blocked(signature, profile):
-        signature = ""
-    lines = [signature or "Export Team"]
+    """署名优先级：发件署名 → 可用公司名 → 冲突主体用 Export Team → 无公司用占位。"""
+    signature = _usable_identity(profile.get("sender_signature"), profile)
+    if not signature:
+        company_raw = str(profile.get("company_name") or "").strip()
+        usable_company = _usable_identity(company_raw, profile)
+        if usable_company:
+            signature = usable_company
+        elif company_raw:
+            # 公司名存在但被冲突词挡住（如宝洋）：沿用 main 的中性署名
+            signature = "Export Team"
+        else:
+            signature = SIGNATURE_PLACEHOLDER
+    lines = [signature]
     host = website_host(profile.get("website"))
     if host:
         lines.append(host)
@@ -104,6 +141,17 @@ def signature_lines(profile: dict[str, Any]) -> list[str]:
 
 
 def product_match_terms(profile: dict[str, Any]) -> list[str]:
+    """评分用品类词。保持 e60be4c 口径，不排除 air/water 等泛词。"""
+    return _product_terms(profile, drop_generic_product_words=False)
+
+
+def followup_product_match_terms(profile: dict[str, Any]) -> list[str]:
+    """跟进信是否点到当前产品。排除 air/water 等泛词，避免运输方式误判为产品。"""
+    terms = _product_terms(profile, drop_generic_product_words=True)
+    return [term for term in terms if len(term) >= 4 and term.lower() not in GENERIC_PRODUCT_WORDS]
+
+
+def _product_terms(profile: dict[str, Any], *, drop_generic_product_words: bool) -> list[str]:
     chunks: list[str] = []
     for line in profile.get("product_lines") or []:
         if isinstance(line, dict):
@@ -119,11 +167,20 @@ def product_match_terms(profile: dict[str, Any]) -> list[str]:
                 chunks.extend(str(v) for v in values)
             elif values:
                 chunks.append(str(values))
-    terms = _unique_terms(chunks, drop_buyer_words=True)
+    name = str(profile.get("name") or "").strip()
+    if name:
+        chunks.append(name)
+    terms = _unique_terms(
+        chunks,
+        drop_buyer_words=True,
+        drop_generic_product_words=drop_generic_product_words,
+    )
     for line in profile.get("product_lines") or []:
-        name = str(line.get("name") if isinstance(line, dict) else line).strip().lower()
-        if len(name) >= 3 and name not in terms:
-            terms.append(name)
+        line_name = str(line.get("name") if isinstance(line, dict) else line).strip().lower()
+        if len(line_name) >= 3 and line_name not in terms:
+            terms.append(line_name)
+    if name and name.lower() not in terms and len(name) >= 2:
+        terms.append(name.lower())
     return terms
 
 
@@ -139,7 +196,7 @@ def buyer_match_terms(profile: dict[str, Any]) -> list[str]:
         for values in keywords.values():
             if isinstance(values, list):
                 chunks.extend(str(v) for v in values)
-    return _unique_terms(chunks, drop_buyer_words=False)
+    return _unique_terms(chunks, drop_buyer_words=False, drop_generic_product_words=False)
 
 
 def conflict_needles(profile: dict[str, Any] | None) -> list[str]:
@@ -179,7 +236,12 @@ def _signature_blocked(signature: str, profile: dict[str, Any]) -> bool:
     return False
 
 
-def _unique_terms(chunks: list[str], *, drop_buyer_words: bool) -> list[str]:
+def _unique_terms(
+    chunks: list[str],
+    *,
+    drop_buyer_words: bool,
+    drop_generic_product_words: bool = False,
+) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()
     buyer = set(GENERIC_BUYER_WORDS)
@@ -188,6 +250,8 @@ def _unique_terms(chunks: list[str], *, drop_buyer_words: bool) -> list[str]:
             if token in STOPWORDS:
                 continue
             if drop_buyer_words and token in buyer:
+                continue
+            if drop_generic_product_words and token in GENERIC_PRODUCT_WORDS:
                 continue
             if token not in seen:
                 seen.add(token)
