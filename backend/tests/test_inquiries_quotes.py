@@ -530,3 +530,41 @@ def test_calculate_api_day2_and_sample_text(client):
     sample = sample_inquiry_text({"product_lines": [{"name": "Vacuum bottle"}], "moq": "1000"})
     assert "Vacuum bottle" in sample
     assert "100% OA" in sample
+
+
+def _approved_draft(client):
+    draft = _ready_draft(client)
+    body = {"confirm_blocked": True, "confirm_reason": "试样特批"} if draft["review_result"]["decision"] == "block" else {}
+    ok = client.post(f"/api/v1/inquiries/quotes/{draft['id']}/approve", json=body)
+    assert ok.status_code == 200, ok.text
+    return draft["id"]
+
+
+def test_approved_draft_approve_with_plain_edits_rejected(client):
+    did = _approved_draft(client)
+    before = client.get(f"/api/v1/inquiries/quotes/{did}").json()
+    for edit in ({"notes": "改后备注"}, {"reply_subject": "New subject"}, {"moq": "99999 pcs"}, {"reply_body_zh": "改后中文正文"}):
+        r = client.post(f"/api/v1/inquiries/quotes/{did}/approve", json=edit)
+        assert r.status_code == 400, r.text
+    after = client.get(f"/api/v1/inquiries/quotes/{did}").json()
+    assert after["status"] == "approved"
+    for key in ("reply_subject", "reply_body_en", "reply_body_zh", "quote", "review_result"):
+        assert after[key] == before[key]
+
+
+def test_approved_draft_approve_with_low_price_confirm_rejected_exports_unchanged(client):
+    did = _approved_draft(client)
+    before = client.get(f"/api/v1/inquiries/quotes/{did}").json()
+    r = client.post(
+        f"/api/v1/inquiries/quotes/{did}/approve",
+        json={"unit_price_usd": 0.1, "confirm_blocked": True, "confirm_reason": "特批", "notes": "SNEAKY-NOTE"},
+    )
+    assert r.status_code == 400, r.text
+    after = client.get(f"/api/v1/inquiries/quotes/{did}").json()
+    assert after["status"] == "approved"
+    assert after["quote"] == before["quote"]
+    html = client.get(f"/api/v1/inquiries/quotes/{did}/export.html")
+    csv = client.get(f"/api/v1/inquiries/quotes/{did}/export.csv")
+    assert html.status_code == 200 and csv.status_code == 200
+    assert "SNEAKY-NOTE" not in html.text and "SNEAKY-NOTE" not in csv.text
+    assert "0.1," not in csv.text and float(after["quote"]["unit_price_usd"]) != 0.1

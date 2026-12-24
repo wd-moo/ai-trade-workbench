@@ -304,6 +304,28 @@ def decide_quote(draft_id: int, action: str, payload: dict[str, Any] | None = No
         "unit_price_usd",
     }
     has_edits = any(key in payload and payload[key] is not None for key in content_keys)
+    if action == "approve" and draft.get("status") == "approved" and has_edits:
+        stored_quote = draft.get("quote") or {}
+
+        def _differs(key: str) -> bool:
+            value = payload.get(key)
+            if value is None:
+                return False
+            if key in {"reply_subject", "reply_body_en", "reply_body_zh"}:
+                return str(value) != str(draft.get(key) or "")
+            current = stored_quote.get(key)
+            if key == "unit_price_usd":
+                try:
+                    return abs(float(value) - float(current)) > 1e-9
+                except (TypeError, ValueError):
+                    return True
+            if key == "incoterm":
+                return str(value).upper() != str(current or "").upper()
+            return str(value) != str(current if current is not None else "")
+
+        if any(_differs(key) for key in content_keys):
+            raise ValueError("已通过的草稿不能在通过接口中直接改稿。请先保存改稿退回待审核后再重新审核。")
+        has_edits = False
     preview = preview_draft_edits(draft, payload) if has_edits else None
     review = (preview or {}).get("review") or draft.get("review_result") or {}
     jobs = _jobs_for_run(draft.get("workflow_run_id") or "")
