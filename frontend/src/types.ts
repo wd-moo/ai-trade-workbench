@@ -249,6 +249,119 @@ export interface ReviewItem {
   follow_ups?: Draft[];
 }
 
+export interface CrmCustomer {
+  id: number;
+  profile_id: number;
+  lead_id?: number | null;
+  company_name: string;
+  domain?: string;
+  website?: string;
+  country?: string;
+  tier?: string;
+  email?: string;
+  mx_status?: string;
+  stage: string;
+  expected_amount_usd?: number | null;
+  next_action?: string;
+  next_action_due?: string;
+  notes?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CrmFunnel {
+  total: number;
+  counts: Record<string, number>;
+  amounts: Record<string, number>;
+  stages: { stage: string; label: string; count: number; amount_usd: number }[];
+  conversions: { from: string; to: string; from_label: string; to_label: string; rate: number }[];
+  won_rate: number;
+  expected_amount_usd: number;
+  overdue: { id: number; company_name: string; stage: string; next_action?: string; next_action_due?: string }[];
+  overdue_count: number;
+  auto_send: boolean;
+}
+
+export interface CrmOverview {
+  profile: Profile | null;
+  customers: CrmCustomer[];
+  funnel: CrmFunnel;
+  compliance: { auto_send: boolean; note: string };
+}
+
+export interface CrmActivity {
+  id: number | string;
+  activity_type: string;
+  title?: string;
+  content?: string;
+  created_at?: string;
+}
+
+export interface CrmCustomerDetail {
+  customer: CrmCustomer;
+  activities: CrmActivity[];
+  timeline: CrmActivity[];
+  samples: SampleOrder[];
+  followup_drafts: SampleFollowupDraft[];
+  outreach_drafts: { id: number; round?: number; subject?: string; status?: string }[];
+  auto_send: boolean;
+}
+
+export interface SampleOrder {
+  id: number;
+  customer_id: number;
+  company_name?: string;
+  customer_email?: string;
+  sample_name: string;
+  spec?: string;
+  quantity?: number;
+  sample_fee_payer?: string;
+  freight_payer?: string;
+  carrier?: string;
+  tracking_no?: string;
+  shipped_at?: string;
+  delivered_at?: string;
+  status: string;
+  status_label?: string;
+  notes?: string;
+  followup_drafts?: SampleFollowupDraft[];
+  product_mismatch_warning?: string | null;
+}
+
+export interface SampleFollowupDraft {
+  id: number;
+  customer_id: number;
+  sample_order_id: number;
+  job_id?: number | null;
+  company_name?: string;
+  email?: string;
+  offset_days: number;
+  due_date?: string;
+  subject?: string;
+  body_en?: string;
+  body_zh?: string;
+  status?: string;
+  confirm_reason?: string;
+  requires_human_gate?: boolean;
+  review_label?: string;
+  review_result?: {
+    decision?: string;
+    summary?: string;
+    flags?: ReviewFlag[];
+    review_label?: string;
+  } | null;
+}
+
+export interface SampleBoard {
+  items: SampleOrder[];
+  drafts: SampleFollowupDraft[];
+  carriers: string[];
+  payers: string[];
+  statuses: { value: string; label: string }[];
+  auto_send: boolean;
+  compliance: { auto_send: boolean; note: string };
+}
+
 export interface PrepareResult {
   job_id: number;
   node: string;

@@ -37,6 +37,14 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [{ to: "/review", label: "待确认开发信", icon: "outreach" }],
   },
   {
+    id: "crm",
+    label: "客户与样品跟单",
+    items: [
+      { to: "/crm", label: "客户漏斗 CRM", icon: "crm" },
+      { to: "/samples", label: "样品寄送与回访", icon: "samples" },
+    ],
+  },
+  {
     id: "system",
     label: "系统",
     items: [{ to: "/settings", label: "设置", icon: "settings" }],

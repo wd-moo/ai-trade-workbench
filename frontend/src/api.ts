@@ -126,6 +126,74 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+  crmOverview: () => request<import("./types").CrmOverview>("/api/v1/crm/overview"),
+  importCrmLeads: () =>
+    request<{ created: number; skipped: number; ineligible: number; auto_send: boolean }>(
+      "/api/v1/crm/import-leads",
+      { method: "POST" },
+    ),
+  createCrmCustomer: (payload: Record<string, unknown>) =>
+    request<import("./types").CrmCustomer>("/api/v1/crm/customers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getCrmCustomer: (id: number) => request<import("./types").CrmCustomerDetail>(`/api/v1/crm/customers/${id}`),
+  patchCrmCustomer: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").CrmCustomer>(`/api/v1/crm/customers/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  changeCrmStage: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").CrmCustomer>(`/api/v1/crm/customers/${id}/stage`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  addCrmNote: (id: number, content: string) =>
+    request<import("./types").CrmActivity>(`/api/v1/crm/customers/${id}/notes`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
+  listSamples: () => request<import("./types").SampleBoard>("/api/v1/crm/samples"),
+  createSample: (payload: Record<string, unknown>) =>
+    request<import("./types").SampleOrder>("/api/v1/crm/samples", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  patchSample: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").SampleOrder>(`/api/v1/crm/samples/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  setSampleStatus: (id: number, status: string) =>
+    request<import("./types").SampleOrder>(`/api/v1/crm/samples/${id}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    }),
+  saveSampleDraft: (draftId: number, payload: Record<string, unknown>) =>
+    request<import("./types").SampleFollowupDraft>(`/api/v1/crm/sample-drafts/${draftId}/save`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  approveSampleDraft: (draftId: number, payload: Record<string, unknown>) =>
+    request<import("./types").SampleFollowupDraft>(`/api/v1/crm/sample-drafts/${draftId}/approve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rejectSampleDraft: (draftId: number) =>
+    request<import("./types").SampleFollowupDraft>(`/api/v1/crm/sample-drafts/${draftId}/reject`, {
+      method: "POST",
+    }),
+  exportSampleDraftsCsv: async (scope: "approved" | "all" = "approved") => {
+    const response = await fetch(`/api/v1/crm/sample-drafts/export.csv?scope=${scope}`);
+    if (!response.ok) throw new Error("回访草稿 CSV 导出失败");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = scope === "all" ? "haiyu-sample-followups-all.csv" : "haiyu-sample-followups.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  },
   exportBackup: async () => {
     const response = await fetch("/api/v1/backup/export");
     if (!response.ok) throw new Error("备份导出失败");

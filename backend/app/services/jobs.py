@@ -145,6 +145,97 @@ def transition_job(
     return updated
 
 
+def update_job_review(
+    job_id: int,
+    *,
+    review_result: Any = None,
+    artifacts: Any = None,
+    detail: Any = None,
+) -> dict[str, Any]:
+    job = get_contract_job(job_id)
+    if job is None:
+        raise JobStateError(f"任务不存在：{job_id}")
+    stamp = now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE ai_jobs SET
+                artifacts = COALESCE(?, artifacts),
+                review_result = COALESCE(?, review_result),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                dumps(artifacts) if artifacts is not None else None,
+                dumps(review_result) if review_result is not None else None,
+                stamp,
+                job_id,
+            ),
+        )
+    record_event(
+        job_id,
+        job["status"],
+        job["status"],
+        "review_updated",
+        workflow_run_id=job.get("workflow_run_id"),
+        lead_id=job.get("lead_id"),
+        detail=detail,
+        workspace_id=job.get("workspace_id") or "default",
+    )
+    updated = get_contract_job(job_id)
+    assert updated is not None
+    return updated
+
+
+def reopen_job_for_review(
+    job_id: int,
+    *,
+    review_result: Any = None,
+    artifacts: Any = None,
+    detail: Any = None,
+) -> dict[str, Any]:
+    job = get_contract_job(job_id)
+    if job is None:
+        raise JobStateError(f"任务不存在：{job_id}")
+    current = job["status"]
+    stamp = now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE ai_jobs SET
+                status = 'needs_review',
+                artifacts = COALESCE(?, artifacts),
+                review_result = COALESCE(?, review_result),
+                requires_human_gate = 1,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                dumps(artifacts) if artifacts is not None else None,
+                dumps(review_result) if review_result is not None else None,
+                stamp,
+                job_id,
+            ),
+        )
+        conn.execute(
+            "UPDATE ai_jobs SET step_stage = COALESCE(step_stage, 'review') WHERE id = ?",
+            (job_id,),
+        )
+    record_event(
+        job_id,
+        current,
+        "needs_review",
+        "reopened_for_review",
+        workflow_run_id=job.get("workflow_run_id"),
+        lead_id=job.get("lead_id"),
+        detail=detail or {"requires_human_gate": True, "auto_send": False},
+        workspace_id=job.get("workspace_id") or "default",
+    )
+    updated = get_contract_job(job_id)
+    assert updated is not None
+    return updated
+
+
 def record_event(
     job_id: int | None,
     from_status: str | None,

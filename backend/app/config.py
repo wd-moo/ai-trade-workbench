@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 APP_NAME = "海鱼外贸数字员工工作台"
@@ -21,9 +22,9 @@ BAOYANG_SEED_PATH = SEED_DIR / "baoyang.json"
 def _writable_dir(path: Path) -> bool:
     try:
         path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".write_probe"
+        probe = path / f".write_probe.{os.getpid()}.{threading.get_ident()}"
         probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        probe.unlink(missing_ok=True)
         return True
     except OSError:
         return False

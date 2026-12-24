@@ -45,6 +45,19 @@ const paths: Record<string, ReactNode> = {
       <path d="M3 8l9 6 9-6" />
     </>
   ),
+  crm: (
+    <>
+      <path d="M4 19V9l4-3 4 3 4-3 4 3v10" />
+      <path d="M8 19v-5h8v5" />
+    </>
+  ),
+  samples: (
+    <>
+      <path d="M4 8l8-4 8 4-8 4-8-4z" />
+      <path d="M4 8v8l8 4 8-4V8" />
+      <path d="M12 12v8" />
+    </>
+  ),
   settings: (
     <>
       <circle cx="12" cy="12" r="3" />

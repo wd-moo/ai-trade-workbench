@@ -320,6 +320,95 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "research_cards", "followup_check", "TEXT")
     _add_column(conn, "contacts", "verify_reason", "TEXT")
     _add_column(conn, "contacts", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS crm_customers (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            lead_id INTEGER,
+            company_name TEXT NOT NULL,
+            domain TEXT,
+            website TEXT,
+            country TEXT,
+            tier TEXT,
+            email TEXT,
+            mx_status TEXT,
+            stage TEXT NOT NULL DEFAULT 'lead',
+            expected_amount_usd REAL,
+            next_action TEXT,
+            next_action_due TEXT,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_customers_domain
+            ON crm_customers(workspace_id, profile_id, domain)
+            WHERE domain IS NOT NULL AND domain != '';
+        CREATE INDEX IF NOT EXISTS idx_crm_customers_scope
+            ON crm_customers(workspace_id, profile_id, stage);
+
+        CREATE TABLE IF NOT EXISTS crm_activities (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            activity_type TEXT NOT NULL,
+            title TEXT,
+            content TEXT,
+            related_type TEXT,
+            related_id INTEGER,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_activities_customer
+            ON crm_activities(customer_id, id);
+
+        CREATE TABLE IF NOT EXISTS sample_orders (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            sample_name TEXT NOT NULL,
+            spec TEXT,
+            quantity INTEGER NOT NULL DEFAULT 1,
+            sample_fee_payer TEXT,
+            freight_payer TEXT,
+            carrier TEXT,
+            tracking_no TEXT,
+            shipped_at TEXT,
+            delivered_at TEXT,
+            status TEXT NOT NULL DEFAULT 'preparing',
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sample_orders_scope
+            ON sample_orders(workspace_id, profile_id, status);
+
+        CREATE TABLE IF NOT EXISTS sample_followup_drafts (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            sample_order_id INTEGER NOT NULL,
+            job_id INTEGER,
+            offset_days INTEGER NOT NULL,
+            due_date TEXT,
+            subject TEXT,
+            body_en TEXT,
+            body_zh TEXT,
+            review_result_json TEXT,
+            requires_human_gate INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'needs_review',
+            confirm_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sample_followup_offset
+            ON sample_followup_drafts(sample_order_id, offset_days);
+        """
+    )
+    _add_column(conn, "sample_followup_drafts", "confirm_reason", "TEXT")
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
     )
