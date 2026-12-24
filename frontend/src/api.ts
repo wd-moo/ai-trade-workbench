@@ -126,6 +126,62 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+  inquiryOverview: () => request<import("./types").InquiryOverview>("/api/v1/inquiries/overview"),
+  saveInquirySettings: (settings: Record<string, unknown>) =>
+    request<Record<string, unknown>>("/api/v1/inquiries/settings", {
+      method: "PUT",
+      body: JSON.stringify({ settings }),
+    }),
+  parseInquiry: (text: string) =>
+    request<import("./types").InquiryParseResult>("/api/v1/inquiries/parse", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  calculateInquiryCost: (inputs: Record<string, unknown>) =>
+    request<import("./types").CostCalcResult>("/api/v1/inquiries/cost/calculate", {
+      method: "POST",
+      body: JSON.stringify({ inputs }),
+    }),
+  specExampleInputs: () =>
+    request<{ inputs: Record<string, unknown> }>("/api/v1/inquiries/cost/spec-example"),
+  generateQuote: (payload: Record<string, unknown>) =>
+    request<import("./types").QuoteGenerateResult>("/api/v1/inquiries/quotes/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  saveQuoteDraft: (draftId: number, payload: Record<string, unknown>) =>
+    request<import("./types").QuoteDraft>(`/api/v1/inquiries/quotes/${draftId}/save`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  approveQuoteDraft: (draftId: number, payload: Record<string, unknown>) =>
+    request<import("./types").QuoteDraft>(`/api/v1/inquiries/quotes/${draftId}/approve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rejectQuoteDraft: (draftId: number) =>
+    request<import("./types").QuoteDraft>(`/api/v1/inquiries/quotes/${draftId}/reject`, { method: "POST" }),
+  exportQuoteCsv: async (draftId: number, internal = false) => {
+    const suffix = internal ? "?internal=true" : "";
+    const response = await fetch(`/api/v1/inquiries/quotes/${draftId}/export.csv${suffix}`);
+    if (!response.ok) {
+      let message = "报价 CSV 导出失败";
+      try {
+        const data = await response.json();
+        if (typeof data.detail === "string") message = data.detail;
+      } catch {
+        /* ignore */
+      }
+      throw new Error(message);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `quotation-${draftId}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
   exportBackup: async () => {
     const response = await fetch("/api/v1/backup/export");
     if (!response.ok) throw new Error("备份导出失败");

@@ -74,7 +74,7 @@ export default function Layout() {
     await api.activateProfile(id);
     await refreshDash();
     setProfileEpoch((value) => value + 1);
-    if (location.pathname !== "/profiles") navigate("/profiles");
+    if (location.pathname === "/profiles") navigate("/profiles");
   }
 
   function toggleGroup(id: string) {

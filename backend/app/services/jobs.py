@@ -145,6 +145,51 @@ def transition_job(
     return updated
 
 
+def reopen_job_for_review(
+    job_id: int,
+    *,
+    review_result: Any = None,
+    artifacts: Any = None,
+    detail: Any = None,
+) -> dict[str, Any]:
+    """改稿后把已完成或已驳回的审核任务退回 needs_review，并记事件。"""
+    job = get_contract_job(job_id)
+    if job is None:
+        raise JobStateError(f"任务不存在：{job_id}")
+    current = job["status"]
+    stamp = now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE ai_jobs SET
+                status = 'needs_review',
+                artifacts = COALESCE(?, artifacts),
+                review_result = COALESCE(?, review_result),
+                requires_human_gate = 1,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                dumps(artifacts) if artifacts is not None else None,
+                dumps(review_result) if review_result is not None else None,
+                stamp,
+                job_id,
+            ),
+        )
+    record_event(
+        job_id,
+        current,
+        "needs_review",
+        "reopened_for_review",
+        workflow_run_id=job.get("workflow_run_id"),
+        lead_id=job.get("lead_id"),
+        detail=detail or {"reason": "draft_edited"},
+    )
+    updated = get_contract_job(job_id)
+    assert updated is not None
+    return updated
+
+
 def record_event(
     job_id: int | None,
     from_status: str | None,
