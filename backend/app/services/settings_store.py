@@ -55,6 +55,10 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
     "api_model": "deepseek-chat",
     "cli_name": "",
     "cli_path": "",
+    "local_cli_provider": "gemini",
+    "local_cli_model": "",
+    "local_cli_timeout_sec": 60,
+    "local_cli_custom_paths": {},
     "follow_up_schedule_days": [3, 7, 14],
     "generic_email_prefixes": [
         "info",

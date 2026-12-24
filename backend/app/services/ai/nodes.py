@@ -13,7 +13,7 @@ from ...timeutil import now_iso
 from ..profiles import apply_sourcing_result, get_profile
 from ..settings_store import get_public_settings
 from .json_extract import JsonExtractError, extract_json
-from .providers import build_provider
+from .providers import build_provider, normalize_mode
 from .schemas import AI_NODES, HS_STATUS, NODE_SCHEMAS
 from .templates import FILTERING_PROMPT_SUFFIX, get_template_for_node
 
@@ -205,7 +205,7 @@ def _profile_for_prompt(profile: dict[str, Any] | None) -> dict[str, Any]:
 def prepare_node(node: str, body: dict[str, Any]) -> dict[str, Any]:
     node = ensure_node(node)
     settings = get_public_settings()
-    mode = (body.get("mode") or settings.get("ai_mode") or "A").upper()
+    mode = normalize_mode(body.get("mode") or settings.get("ai_mode") or "A")
     profile_id = body.get("profile_id") or settings.get("current_profile_id")
     lead_id = body.get("lead_id")
     variant = body.get("variant")
@@ -371,7 +371,7 @@ def _enforce_hs_candidates(parsed: dict[str, Any]) -> None:
 def execute_node(node: str, body: dict[str, Any]) -> dict[str, Any]:
     node = ensure_node(node)
     settings = get_public_settings()
-    mode = (body.get("mode") or settings.get("ai_mode") or "B").upper()
+    mode = normalize_mode(body.get("mode") or settings.get("ai_mode") or "B")
     if mode == "A":
         raise NodeError("模式 A 请使用 prepare + 粘贴回填 apply，无需 execute")
     prepared = prepare_node(node, {**body, "mode": mode})

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.haiyu.workbench</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__REPO_DIR__/deploy/macmini/start-macmini.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO_DIR__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:__HOME__/.local/bin:__HOME__/.npm-global/bin:__HOME__/.volta/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>HAIYU_BIND_HOST</key>
+    <string>127.0.0.1</string>
+    <key>HAIYU_PORT</key>
+    <string>8000</string>
+    <key>HAIYU_DATA_DIR</key>
+    <string>__HOME__/haiyu-data</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/haiyu-workbench.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/haiyu-workbench.err.log</string>
+</dict>
+</plist>

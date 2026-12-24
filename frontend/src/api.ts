@@ -62,6 +62,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  listLocalClis: () =>
+    request<{ items: import("./types").LocalCliInfo[] }>("/api/v1/settings/local-clis"),
+  testLocalCli: (cli: string, model?: string) =>
+    request<import("./types").LocalCliTestResult>("/api/v1/settings/local-clis/test", {
+      method: "POST",
+      body: JSON.stringify({ cli, model }),
+    }),
   listTemplates: () =>
     request<{ items: import("./types").PromptTemplate[] }>("/api/v1/prompt-templates"),
   saveTemplate: (code: string, body: string) =>

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from ..services.ai.local_cli import CLI_IDS, clamp_timeout, discover_local_clis, probe_cli, sanitize_custom_paths
+from ..services.ai.providers import normalize_mode
 from ..services.ai.templates import get_template, list_templates, seed_prompt_templates, update_template
 from ..services.backup import build_backup_zip
 from ..services.pipeline.safe_url import UnsafeURL, assert_optional_http_url, normalize_llm_base_url
@@ -27,6 +30,10 @@ class SettingsUpdate(BaseModel):
     hunter_key: str | None = None
     cli_name: str | None = None
     cli_path: str | None = None
+    local_cli_provider: str | None = None
+    local_cli_model: str | None = None
+    local_cli_timeout_sec: int | None = None
+    local_cli_custom_paths: dict[str, str] | None = None
     follow_up_schedule_days: list[int] | None = None
     generic_email_prefixes: list[str] | None = None
     exclusion_keywords: list[str] | None = None
@@ -46,10 +53,23 @@ def api_get_settings() -> dict[str, Any]:
 @router.put("/settings")
 def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     data = payload.model_dump(exclude_unset=True)
-    if data.get("ai_mode") and data["ai_mode"].upper() not in {"A", "B", "C"}:
-        raise HTTPException(status_code=400, detail="ai_mode 只能是 A / B / C")
+    if data.get("ai_mode") and normalize_mode(data["ai_mode"]) not in {"A", "B", "C", "local_cli"}:
+        raise HTTPException(status_code=400, detail="ai_mode 只能是 A / B / C / local_cli")
     if data.get("ai_mode"):
-        data["ai_mode"] = data["ai_mode"].upper()
+        data["ai_mode"] = normalize_mode(data["ai_mode"])
+    if "local_cli_provider" in data and data["local_cli_provider"] not in CLI_IDS:
+        raise HTTPException(status_code=400, detail="local_cli_provider 不受支持")
+    if "local_cli_timeout_sec" in data:
+        data["local_cli_timeout_sec"] = clamp_timeout(data["local_cli_timeout_sec"])
+    if "local_cli_model" in data:
+        data["local_cli_model"] = (data["local_cli_model"] or "").strip()
+        if data["local_cli_model"] and not re.fullmatch(r"[A-Za-z0-9._:/\-]{1,100}", data["local_cli_model"]):
+            raise HTTPException(status_code=400, detail="模型名含有非法字符")
+    if "local_cli_custom_paths" in data:
+        try:
+            data["local_cli_custom_paths"] = sanitize_custom_paths(data["local_cli_custom_paths"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 空字符串表示不改 Key；显式传入才更新。前端用 "__UNCHANGED__" 表示未改。
     if data.get("api_key") == "__UNCHANGED__":
         data.pop("api_key")
@@ -69,6 +89,30 @@ def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     except (UnsafeURL, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return update_public_settings(data)
+
+
+class LocalCliTest(BaseModel):
+    cli: str
+    model: str | None = None
+
+
+@router.get("/settings/local-clis")
+def api_local_clis() -> dict[str, Any]:
+    custom = get_public_settings().get("local_cli_custom_paths") or {}
+    return {"items": discover_local_clis(custom)}
+
+
+@router.post("/settings/local-clis/test")
+def api_test_local_cli(payload: LocalCliTest) -> dict[str, Any]:
+    if payload.cli not in CLI_IDS:
+        raise HTTPException(status_code=400, detail="不支持的 CLI")
+    st = get_public_settings()
+    return probe_cli(
+        payload.cli,
+        model=payload.model if payload.model is not None else st.get("local_cli_model"),
+        timeout_sec=st.get("local_cli_timeout_sec"),
+        custom_paths=st.get("local_cli_custom_paths") or {},
+    )
 
 
 @router.get("/prompt-templates")

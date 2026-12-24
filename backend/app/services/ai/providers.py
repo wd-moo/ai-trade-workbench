@@ -94,7 +94,7 @@ class OpenAICompatProvider(LLMProvider):
         return str(content)
 
 
-class LocalCliProvider(LLMProvider):
+class LocalCliPlaceholderProvider(LLMProvider):
     """模式 C：本机官方 CLI 桥接占位，M1 不执行。"""
 
     mode = "C"
@@ -109,9 +109,40 @@ class LocalCliProvider(LLMProvider):
         )
 
 
+def normalize_mode(mode: str | None) -> str:
+    text = str(mode or "").strip()
+    return "local_cli" if text.lower() == "local_cli" else text.upper()
+
+
+class LocalCliProvider(LLMProvider):
+    """local_cli 模式：调用本机已登录的官方 AI CLI（订阅优先）。"""
+
+    mode = "local_cli"
+
+    def __init__(self, cli_id: str, model: str = "", timeout_sec: int = 60, custom_paths: dict | None = None) -> None:
+        self.cli_id = cli_id
+        self.model = model
+        self.timeout_sec = timeout_sec
+        self.custom_paths = custom_paths or {}
+
+    def complete(self, prompt: str) -> str:
+        from .local_cli import LocalCliError, run_cli
+
+        try:
+            return run_cli(
+                self.cli_id,
+                prompt + "\n\nReply with a single JSON object only.",
+                model=self.model,
+                timeout_sec=self.timeout_sec,
+                custom_paths=self.custom_paths,
+            )
+        except LocalCliError as exc:
+            raise RuntimeError(f"本机 CLI 调用失败：{exc}") from exc
+
+
 def build_provider(mode: str | None = None) -> LLMProvider:
     settings = get_public_settings()
-    selected = (mode or settings.get("ai_mode") or "A").upper()
+    selected = normalize_mode(mode or settings.get("ai_mode") or "A")
     if selected == "A":
         return WebPasteProvider()
     if selected == "B":
@@ -125,8 +156,15 @@ def build_provider(mode: str | None = None) -> LLMProvider:
                 raise RuntimeError("更换 Base URL 后请重新填写 API Key")
             raise RuntimeError("模式 B 需要先在设置页填写 API Key")
         return OpenAICompatProvider(base_url=assert_llm_base_url(base_url), model=model, api_key=api_key)
-    if selected == "C":
+    if selected == "local_cli":
         return LocalCliProvider(
+            cli_id=str(settings.get("local_cli_provider") or "gemini"),
+            model=str(settings.get("local_cli_model") or ""),
+            timeout_sec=settings.get("local_cli_timeout_sec") or 60,
+            custom_paths=settings.get("local_cli_custom_paths") or {},
+        )
+    if selected == "C":
+        return LocalCliPlaceholderProvider(
             cli_name=settings.get("cli_name"),
             cli_path=settings.get("cli_path"),
         )

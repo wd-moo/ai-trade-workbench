@@ -104,7 +104,7 @@ export interface WebAiTarget {
 }
 
 export interface Settings {
-  ai_mode: "A" | "B" | "C";
+  ai_mode: "A" | "B" | "C" | "local_cli";
   web_ai_targets: WebAiTarget[];
   default_web_ai_id: string;
   api_provider: string;
@@ -116,6 +116,10 @@ export interface Settings {
   hunter_key_set: boolean;
   cli_name: string;
   cli_path: string;
+  local_cli_provider: string;
+  local_cli_model: string;
+  local_cli_timeout_sec: number;
+  local_cli_custom_paths: Record<string, string>;
   follow_up_schedule_days: number[];
   current_profile_id: number | null;
   mode_c_available: boolean;
@@ -526,4 +530,23 @@ export interface PrepareResult {
   selected_web_ai: WebAiTarget | null;
   profile_id: number | null;
   hint: string;
+}
+
+export interface LocalCliInfo {
+  id: string;
+  name: string;
+  command: string;
+  found: boolean;
+  path: string;
+  version: string;
+  source: string;
+  notes: string;
+}
+
+export interface LocalCliTestResult {
+  ok: boolean;
+  cli: string;
+  elapsed_ms: number;
+  output: string;
+  error: string;
 }
