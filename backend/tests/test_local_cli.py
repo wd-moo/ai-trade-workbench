@@ -40,9 +40,10 @@ def fakebin(tmp_path, monkeypatch):
     return d
 
 
-def test_discover_five_clis(fakebin):
+def test_discover_four_clis(fakebin):
     items = lc.discover_local_clis()
-    assert [i["id"] for i in items] == ["gemini", "codex", "claude", "agy", "grok"]
+    assert [i["id"] for i in items] == ["gemini", "codex", "claude", "grok"]
+    assert "agy" not in lc.CLI_SPECS
     for i in items:
         assert i["found"] and i["path"].startswith(str(fakebin))
         assert i["version"] == f"{i['id']} 1.2.3"
@@ -86,11 +87,11 @@ def test_custom_path_blocks_system_dirs_and_symlinks(fakebin, tmp_path):
         with pytest.raises(ValueError) as e:
             lc.validate_custom_path("gemini", target)
         assert str(e.value) == "自定义 CLI 路径无效或不在允许目录内"
-    link = fakebin / "agy"
+    link = fakebin / "grok"
     link.unlink()
     link.symlink_to("/bin/sh")
     with pytest.raises(ValueError, match="无效"):
-        lc.validate_custom_path("agy", str(link))
+        lc.validate_custom_path("grok", str(link))
     # 指向可信前缀内 js 入口的 npm 风格符号链接允许
     lib = fakebin.parent / "lib" / "gemini.js"
     lib.parent.mkdir()
@@ -146,9 +147,17 @@ def test_codex_args(fakebin, tmp_path):
 
 def test_prompt_and_model_injection(fakebin, tmp_path):
     log = tmp_path / "a.log"
-    make_exec(fakebin / "agy", f'printf "%s\\n" "$@" > "{log}"\necho OUT\n')
-    lc.run_cli("agy", "--help")
-    assert "--print=--help" in log.read_text().splitlines()
+    make_exec(fakebin / "grok", f'printf "%s\\n" "$@" > "{log}"\necho OUT\n')
+    lc.run_cli("grok", "--help")
+    lines = log.read_text().splitlines()
+    assert "--single=--help" in lines and "--help" not in lines
+    assert lines[lines.index("--tools") + 1] == ""
+    make_exec(fakebin / "gemini", f'printf "%s\\n" "$@" > "{log}"\necho OUT\n')
+    lc.run_cli("gemini", "x")
+    assert "--sandbox" in log.read_text().splitlines()
+    make_exec(fakebin / "claude", f'printf "%s\\n" "$@" > "{log}"\ncat >/dev/null\necho OUT\n')
+    lc.run_cli("claude", "x")
+    assert "--strict-mcp-config" in log.read_text().splitlines()
     make_exec(fakebin / "claude", f'printf "%s\\n" "$@" > "{log}"\ncat > "{log}.in"\necho OUT\n')
     lc.run_cli("claude", "--help")
     assert "--help" not in log.read_text().splitlines()
@@ -211,7 +220,7 @@ def test_run_cli_timeout_nonzero_and_errors(fakebin):
     with pytest.raises(lc.LocalCliError, match="空输出"):
         lc.run_cli("claude", "x")
     with pytest.raises(lc.LocalCliError):
-        lc.run_cli("agy", "x", model="bad model; rm")
+        lc.run_cli("grok", "x", model="bad model; rm")
     with pytest.raises(lc.LocalCliError):
         lc.run_cli("nonexistent", "x")
 
@@ -229,7 +238,7 @@ def test_api_scan_and_probe(client, fakebin):
     r = client.get("/api/v1/settings/local-clis")
     assert r.status_code == 200
     items = r.json()["items"]
-    assert len(items) == 5
+    assert len(items) == 4
     assert set(items[0]) >= {"id", "name", "command", "found", "path", "version", "source", "notes"}
     ok = client.post("/api/v1/settings/local-clis/test", json={"cli": "gemini"}).json()
     assert ok["ok"] is True and "OK" in ok["output"] and ok["elapsed_ms"] >= 0
@@ -237,6 +246,7 @@ def test_api_scan_and_probe(client, fakebin):
     bad = client.post("/api/v1/settings/local-clis/test", json={"cli": "codex"})
     assert bad.status_code == 200 and bad.json()["ok"] is False and bad.json()["error"]
     assert client.post("/api/v1/settings/local-clis/test", json={"cli": "rm"}).status_code == 400
+    assert client.post("/api/v1/settings/local-clis/test", json={"cli": "agy"}).status_code == 400
 
 
 def test_settings_persist_and_validate(client, fakebin, tmp_path):

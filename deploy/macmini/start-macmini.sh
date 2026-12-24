@@ -16,6 +16,15 @@ HOST="${HAIYU_BIND_HOST:-127.0.0.1}"
 PORT="${HAIYU_PORT:-8000}"
 DATA_DIR="${HAIYU_DATA_DIR:-$HOME/haiyu-data}"
 
+case "$HOST" in
+  127.0.0.1|localhost|::1) ;;
+  *)
+    echo "拒绝启动：HAIYU_BIND_HOST=$HOST。本机模式接口无鉴权，严禁绑定 0.0.0.0/局域网/公网地址。" >&2
+    echo "请保持 127.0.0.1，并通过 SSH 端口转发（ssh -L 8000:127.0.0.1:8000）或带鉴权的本机反向代理访问本机 127.0.0.1:$PORT。" >&2
+    exit 1
+    ;;
+esac
+
 PYBIN="$(command -v python3 || true)"
 if [ -z "$PYBIN" ] || ! "$PYBIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
   echo "需要 Python 3.11+（可执行：brew install python@3.12）" >&2
@@ -53,15 +62,6 @@ chmod 700 "$DATA_DIR"
 export WORKBENCH_DATA_DIR="$DATA_DIR"
 export WORKBENCH_NO_BROWSER=1
 export PYTHONPATH="$ROOT/backend"
-
-case "$HOST" in
-  127.0.0.1|localhost|::1) ;;
-  *)
-    echo "拒绝启动：HAIYU_BIND_HOST=$HOST。本机模式接口无鉴权，严禁绑定 0.0.0.0/局域网/公网地址。" >&2
-    echo "请保持 127.0.0.1，并通过 Tailscale Serve 或 SSH 端口转发访问本机 127.0.0.1:$PORT。" >&2
-    exit 1
-    ;;
-esac
 
 echo "海鱼工作台启动：http://$HOST:$PORT  数据目录：$DATA_DIR"
 exec python -m uvicorn app.main:app --app-dir "$ROOT/backend" --host "$HOST" --port "$PORT" --log-level info

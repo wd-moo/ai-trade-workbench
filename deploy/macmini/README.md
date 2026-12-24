@@ -23,16 +23,16 @@ launchctl kickstart -k gui/$(id -u)/com.haiyu.workbench
 > LaunchAgent 在用户登录后运行；如需无人登录也启动，请开启自动登录。
 
 ## 3. Tailscale 远程访问
-推荐保持绑定 `127.0.0.1`，用 Tailscale Serve 转发（仅你的 tailnet 可访问）：
+服务仅监听 `127.0.0.1`（接口无鉴权，`HAIYU_BIND_HOST` 只允许 127.0.0.1 / localhost / ::1）。如需远程访问，请通过 SSH 端口转发：
 ```bash
-tailscale serve --bg 8000
+ssh -L 8000:127.0.0.1:8000 <user>@<mac-mini>
 ```
-或把 plist 中 `HAIYU_BIND_HOST` 改为 Mac mini 的 Tailscale IP（`tailscale ip -4`）。不要绑定 `0.0.0.0`，不要使用 Funnel 暴露公网。
+或使用带鉴权的本机反向代理。不要绑定 `0.0.0.0` / Tailscale IP，不要使用 Funnel 暴露公网。
 
 ## 4. 本机 CLI 登录检查
 用运行服务的同一用户在终端分别确认已登录：
 ```bash
-gemini --version; codex --version; claude --version; agy --version; grok --version
+gemini --version; codex --version; claude --version; grok --version
 ```
 首次请各自交互登录一次订阅账号。随后打开「设置 → 本机 AI CLI」点击「重新扫描」与「连通测试」，并切换到「本机 CLI 订阅模式」。若扫描不到，检查 plist 的 `PATH` 或在设置中指定绝对路径。
 

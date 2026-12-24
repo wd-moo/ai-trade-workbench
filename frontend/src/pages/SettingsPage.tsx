@@ -110,7 +110,7 @@ export default function SettingsPage() {
       <div className="card">
         <h3>本机 AI CLI（推荐 · 优先本地订阅）</h3>
         <p className="muted">
-          自动发现本机已登录的 Gemini / Codex / Claude Code / Antigravity / Grok CLI，直接使用你的订阅额度，无需 API Key。
+          自动发现本机已登录的 Gemini / Codex / Claude Code / Grok CLI，直接使用你的订阅额度，无需 API Key。（Antigravity CLI 因当前版本缺少只读/禁工具参数暂未开放）
           仍需人工审核，系统不会自动发信。
         </p>
         <div className="btn-row" style={{ marginBottom: 10 }}>
@@ -200,7 +200,7 @@ export default function SettingsPage() {
             onClick={() => setSettings({ ...settings, ai_mode: "local_cli" })}
           >
             <h4>本机 CLI 订阅模式</h4>
-            <p>使用本机已登录的 Gemini / Codex / Claude / Antigravity / Grok CLI，优先本地订阅。</p>
+            <p>使用本机已登录的 Gemini / Codex / Claude / Grok CLI，优先本地订阅。（Antigravity CLI 暂未开放）</p>
           </div>
           <div
             className={`mode-card ${settings.ai_mode === "C" ? "active" : ""}`}

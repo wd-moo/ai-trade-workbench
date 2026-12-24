@@ -1,4 +1,4 @@
-"""本机 AI CLI 自动发现与安全调用（gemini / codex / claude / agy / grok）。
+"""本机 AI CLI 自动发现与安全调用（gemini / codex / claude / grok）。
 
 安全约束：永不 shell=True；参数列表传参；独立空临时目录作 cwd；输出字节上限；严格超时。
 """
@@ -43,18 +43,16 @@ class CliSpec:
 
 # 适配器映射：新增/调整 CLI 参数只需改这里。
 CLI_SPECS: dict[str, CliSpec] = {
-    "gemini": CliSpec("gemini", "Gemini CLI", "gemini", ("--approval-mode=default",),
+    "gemini": CliSpec("gemini", "Gemini CLI", "gemini", ("--approval-mode=default", "--sandbox"),
                       prompt_mode="eq", prompt_flag="--prompt", notes="Google 账号登录订阅"),
     "codex": CliSpec("codex", "Codex CLI", "codex",
                      ("exec", "--skip-git-repo-check", "-s", "read-only"), model_flag=("-m",),
                      prompt_mode="stdin", tail_args=("-",), notes="ChatGPT 订阅登录"),
     "claude": CliSpec("claude", "Claude Code CLI", "claude",
-                      ("-p", "--tools", "", "--no-session-persistence"),
+                      ("-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence"),
                       prompt_mode="stdin", notes="Claude 订阅登录"),
-    "agy": CliSpec("agy", "Antigravity CLI", "agy", ("--mode", "plan", "--sandbox"),
-                   prompt_mode="eq", prompt_flag="--print", notes="Antigravity 订阅登录"),
-    "grok": CliSpec("grok", "Grok CLI", "grok", (),
-                    prompt_mode="eq", prompt_flag="--prompt", notes="xAI 账号登录"),
+    "grok": CliSpec("grok", "Grok CLI", "grok", ("--tools", ""),
+                    prompt_mode="eq", prompt_flag="--single", notes="xAI 账号登录"),
 }
 CLI_IDS = tuple(CLI_SPECS)
 
