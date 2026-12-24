@@ -1,0 +1,277 @@
+"""外贸客户漏斗 CRM 与样品寄送/回访 API。系统不提供任何发信接口。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+from ..services.crm.customers import (
+    add_note,
+    advance_stage,
+    change_stage,
+    create_manual_customer,
+    customer_detail,
+    import_eligible_leads,
+    overview,
+    patch_customer,
+)
+from ..services.crm.samples import (
+    apply_draft_action,
+    create_sample,
+    export_followup_csv,
+    list_sample_board,
+    mark_sample_status,
+    patch_sample,
+    review_queue,
+)
+from ..services.pipeline.runner import current_profile_id
+from ..services.profiles import get_profile, list_profiles
+from ..services.settings_store import update_public_settings
+
+router = APIRouter(prefix="/api/v1/crm", tags=["crm"])
+
+
+class CustomerCreate(BaseModel):
+    company_name: str
+    website: str | None = None
+    domain: str | None = None
+    country: str | None = None
+    tier: str | None = None
+    email: str | None = None
+    stage: str | None = None
+    expected_amount_usd: float | None = None
+    next_action: str | None = None
+    next_action_due: str | None = None
+    notes: str | None = None
+    profile_id: int | None = None
+
+
+class CustomerPatch(BaseModel):
+    company_name: str | None = None
+    website: str | None = None
+    country: str | None = None
+    tier: str | None = None
+    email: str | None = None
+    stage: str | None = None
+    expected_amount_usd: float | None = None
+    next_action: str | None = None
+    next_action_due: str | None = None
+    notes: str | None = None
+
+
+class StageChange(BaseModel):
+    stage: str | None = None
+    advance: bool = False
+    next_action: str | None = None
+    next_action_due: str | None = None
+    expected_amount_usd: float | None = None
+
+
+class NoteCreate(BaseModel):
+    content: str
+
+
+class SampleCreate(BaseModel):
+    customer_id: int
+    sample_name: str
+    spec: str | None = None
+    quantity: int = 1
+    sample_fee_payer: str | None = None
+    freight_payer: str | None = None
+    carrier: str | None = None
+    tracking_no: str | None = None
+    shipped_at: str | None = None
+    status: str | None = None
+    notes: str | None = None
+    profile_id: int | None = None
+
+
+class SamplePatch(BaseModel):
+    customer_id: int | None = None
+    sample_name: str | None = None
+    spec: str | None = None
+    quantity: int | None = None
+    sample_fee_payer: str | None = None
+    freight_payer: str | None = None
+    carrier: str | None = None
+    tracking_no: str | None = None
+    shipped_at: str | None = None
+    status: str | None = None
+    notes: str | None = None
+
+
+class SampleStatus(BaseModel):
+    status: str
+
+
+class DraftAction(BaseModel):
+    subject: str | None = None
+    body_en: str | None = None
+    body_zh: str | None = None
+    confirm_blocked: bool | None = None
+    confirm_reason: str | None = None
+
+
+def _profile_id(value: int | None = None) -> int:
+    pid = value or current_profile_id()
+    if not pid:
+        profiles = list_profiles()
+        if not profiles:
+            raise HTTPException(status_code=400, detail="请先创建或导入产品档案")
+        pid = int(profiles[0]["id"])
+        update_public_settings({"current_profile_id": pid})
+    if get_profile(int(pid)) is None:
+        raise HTTPException(status_code=404, detail="档案不存在")
+    return int(pid)
+
+
+def _current_write_profile_id(explicit: int | None = None) -> int:
+    current = _profile_id(None)
+    if explicit is not None and int(explicit) != int(current):
+        raise HTTPException(status_code=400, detail="profile_id 与当前档案不一致")
+    return current
+
+
+@router.get("/overview")
+def api_crm_overview(profile_id: int | None = None) -> dict[str, Any]:
+    return overview(_profile_id(profile_id))
+
+
+@router.post("/import-leads")
+def api_import_leads(profile_id: int | None = None) -> dict[str, Any]:
+    return import_eligible_leads(_profile_id(profile_id))
+
+
+@router.get("/customers")
+def api_list_customers(profile_id: int | None = None) -> dict[str, Any]:
+    data = overview(_profile_id(profile_id))
+    return {"items": data["customers"], "funnel": data["funnel"], "auto_send": False}
+
+
+@router.post("/customers")
+def api_create_customer(payload: CustomerCreate) -> dict[str, Any]:
+    try:
+        return create_manual_customer(_current_write_profile_id(payload.profile_id), payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/customers/{customer_id}")
+def api_customer_detail(customer_id: int, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return customer_detail(customer_id, _profile_id(profile_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch("/customers/{customer_id}")
+def api_patch_customer(customer_id: int, payload: CustomerPatch, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return patch_customer(customer_id, _profile_id(profile_id), payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/customers/{customer_id}/stage")
+def api_change_stage(customer_id: int, payload: StageChange, profile_id: int | None = None) -> dict[str, Any]:
+    pid = _profile_id(profile_id)
+    try:
+        if payload.advance:
+            return advance_stage(customer_id, pid)
+        if not payload.stage:
+            raise ValueError("请指定目标阶段")
+        return change_stage(
+            customer_id,
+            payload.stage,
+            profile_id=pid,
+            next_action=payload.next_action,
+            next_action_due=payload.next_action_due,
+            expected_amount_usd=payload.expected_amount_usd,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/customers/{customer_id}/notes")
+def api_add_note(customer_id: int, payload: NoteCreate, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return add_note(customer_id, _profile_id(profile_id), payload.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/samples")
+def api_list_samples(profile_id: int | None = None) -> dict[str, Any]:
+    return list_sample_board(_profile_id(profile_id))
+
+
+@router.post("/samples")
+def api_create_sample(payload: SampleCreate) -> dict[str, Any]:
+    try:
+        return create_sample(_current_write_profile_id(payload.profile_id), payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/samples/{sample_id}")
+def api_patch_sample(sample_id: int, payload: SamplePatch, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return patch_sample(sample_id, _profile_id(profile_id), payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/samples/{sample_id}/status")
+def api_sample_status(sample_id: int, payload: SampleStatus, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return mark_sample_status(sample_id, _profile_id(profile_id), payload.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/sample-drafts")
+def api_sample_drafts(profile_id: int | None = None) -> dict[str, Any]:
+    return review_queue(_profile_id(profile_id))
+
+
+@router.get("/sample-drafts/export.csv")
+def api_export_sample_drafts(profile_id: int | None = None, scope: str = "approved") -> Response:
+    if scope not in {"approved", "all"}:
+        raise HTTPException(status_code=400, detail="导出范围仅支持 approved 或 all")
+    content = export_followup_csv(_profile_id(profile_id), scope=scope)
+    filename = "haiyu-sample-followups.csv" if scope == "approved" else "haiyu-sample-followups-all.csv"
+    return Response(
+        content=content.encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/sample-drafts/{draft_id}/save")
+def api_save_sample_draft(draft_id: int, payload: DraftAction, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return apply_draft_action(draft_id, _profile_id(profile_id), "save", payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/sample-drafts/{draft_id}/approve")
+def api_approve_sample_draft(
+    draft_id: int, payload: DraftAction | None = None, profile_id: int | None = None
+) -> dict[str, Any]:
+    try:
+        edits = payload.model_dump(exclude_unset=True) if payload else None
+        return apply_draft_action(draft_id, _profile_id(profile_id), "approve", edits)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/sample-drafts/{draft_id}/reject")
+def api_reject_sample_draft(draft_id: int, profile_id: int | None = None) -> dict[str, Any]:
+    try:
+        return apply_draft_action(draft_id, _profile_id(profile_id), "reject")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

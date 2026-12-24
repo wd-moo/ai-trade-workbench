@@ -57,6 +57,32 @@ const paths: Record<string, ReactNode> = {
       <path d="M8 8h8M8 12h8M8 16h5" />
     </>
   ),
+  crm: (
+    <>
+      <path d="M4 19V9l4-3 4 3 4-3 4 3v10" />
+      <path d="M8 19v-5h8v5" />
+    </>
+  ),
+  samples: (
+    <>
+      <path d="M4 8l8-4 8 4-8 4-8-4z" />
+      <path d="M4 8v8l8 4 8-4V8" />
+      <path d="M12 12v8" />
+    </>
+  ),
+  followup: (
+    <>
+      <rect x="4" y="5" width="16" height="15" rx="1.5" />
+      <path d="M8 3v4M16 3v4M4 10h16" />
+      <path d="M8 14h3M13 14h3M8 17h8" />
+    </>
+  ),
+  suppression: (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="M7 7l10 10" />
+    </>
+  ),
   settings: (
     <>
       <circle cx="12" cy="12" r="3" />

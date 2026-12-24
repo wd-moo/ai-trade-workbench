@@ -101,8 +101,22 @@ export const api = {
     }),
   loadTrial: () => request<{ ok: boolean }>("/api/v1/pipeline/load-trial", { method: "POST" }),
   listLeads: () => request<{ items: import("./types").Lead[] }>("/api/v1/leads"),
+  getLead: (id: number) => request<import("./types").Lead>(`/api/v1/leads/${id}`),
+  peerReviewQueue: () =>
+    request<{ items: import("./types").PeerReviewItem[]; auto_send: boolean }>("/api/v1/peer-review-queue"),
+  decidePeerReview: (leadId: number, payload: { decision: string; reason?: string }) =>
+    request<import("./types").Lead>(`/api/v1/peer-review-queue/${leadId}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   reviewQueue: () =>
-    request<{ items: import("./types").ReviewItem[]; auto_send: boolean; review_label?: string }>("/api/v1/review-queue"),
+    request<{
+      items: import("./types").ReviewItem[];
+      auto_send: boolean;
+      review_label?: string;
+      signature_hint?: string;
+      needs_signature_before_send?: boolean;
+    }>("/api/v1/review-queue"),
   saveDraft: (draftId: number, payload: Record<string, unknown>) =>
     request<import("./types").ReviewItem>(`/api/v1/review-queue/${draftId}/save`, {
       method: "POST",
@@ -126,6 +140,130 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+  crmOverview: () => request<import("./types").CrmOverview>("/api/v1/crm/overview"),
+  importCrmLeads: () =>
+    request<{ created: number; skipped: number; ineligible: number; auto_send: boolean }>(
+      "/api/v1/crm/import-leads",
+      { method: "POST" },
+    ),
+  createCrmCustomer: (payload: Record<string, unknown>) =>
+    request<import("./types").CrmCustomer>("/api/v1/crm/customers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getCrmCustomer: (id: number) => request<import("./types").CrmCustomerDetail>(`/api/v1/crm/customers/${id}`),
+  patchCrmCustomer: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").CrmCustomer>(`/api/v1/crm/customers/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  changeCrmStage: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").CrmCustomer>(`/api/v1/crm/customers/${id}/stage`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  addCrmNote: (id: number, content: string) =>
+    request<import("./types").CrmActivity>(`/api/v1/crm/customers/${id}/notes`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
+  listSamples: () => request<import("./types").SampleBoard>("/api/v1/crm/samples"),
+  createSample: (payload: Record<string, unknown>) =>
+    request<import("./types").SampleOrder>("/api/v1/crm/samples", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  patchSample: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").SampleOrder>(`/api/v1/crm/samples/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  setSampleStatus: (id: number, status: string) =>
+    request<import("./types").SampleOrder>(`/api/v1/crm/samples/${id}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    }),
+  saveSampleDraft: (draftId: number, payload: Record<string, unknown>) =>
+    request<import("./types").SampleFollowupDraft>(`/api/v1/crm/sample-drafts/${draftId}/save`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  approveSampleDraft: (draftId: number, payload: Record<string, unknown>) =>
+    request<import("./types").SampleFollowupDraft>(`/api/v1/crm/sample-drafts/${draftId}/approve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rejectSampleDraft: (draftId: number) =>
+    request<import("./types").SampleFollowupDraft>(`/api/v1/crm/sample-drafts/${draftId}/reject`, {
+      method: "POST",
+    }),
+  exportSampleDraftsCsv: async (scope: "approved" | "all" = "approved") => {
+    const response = await fetch(`/api/v1/crm/sample-drafts/export.csv?scope=${scope}`);
+    if (!response.ok) throw new Error("回访草稿 CSV 导出失败");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = scope === "all" ? "haiyu-sample-followups-all.csv" : "haiyu-sample-followups.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  followupWorkbench: () => request<import("./types").FollowupWorkbench>("/api/v1/followups/workbench"),
+  markFirstSent: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; workbench: import("./types").FollowupWorkbench; auto_send: boolean }>(
+      "/api/v1/followups/mark-first-sent",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  saveFollowup: (taskId: number, payload: Record<string, unknown>) =>
+    request<import("./types").FollowupTask>(`/api/v1/followups/tasks/${taskId}/save`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  markFollowupSent: (taskId: number, payload: Record<string, unknown>) =>
+    request<{ ok: boolean; auto_send: boolean }>(`/api/v1/followups/tasks/${taskId}/mark-sent`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  skipFollowup: (taskId: number, reason?: string) =>
+    request<{ ok: boolean }>(`/api/v1/followups/tasks/${taskId}/skip`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  markReplied: (leadId: number, addSuppression = true) =>
+    request<{ ok: boolean }>(`/api/v1/followups/leads/${leadId}/mark-replied`, {
+      method: "POST",
+      body: JSON.stringify({ add_suppression: addSuppression }),
+    }),
+  exportDueFollowupsCsv: async () => {
+    const response = await fetch("/api/v1/followups/due.csv");
+    if (!response.ok) throw new Error("待跟进 CSV 导出失败");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "haiyu-followups-due.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  listSuppression: (query?: string) =>
+    request<{ items: import("./types").SuppressionEntry[]; reasons: { id: string; label: string }[] }>(
+      query ? `/api/v1/suppression?q=${encodeURIComponent(query)}` : "/api/v1/suppression",
+    ),
+  addSuppression: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; item: import("./types").SuppressionEntry }>("/api/v1/suppression", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importSuppressionCsv: (csvText: string) =>
+    request<{ ok: boolean; created: number; updated: number; errors: string[] }>("/api/v1/suppression/import", {
+      method: "POST",
+      body: JSON.stringify({ csv_text: csvText }),
+    }),
+  removeSuppression: (id: number, confirmShared = false) =>
+    request<{ ok: boolean }>(
+      `/api/v1/suppression/${id}${confirmShared ? "?confirm_shared=true" : ""}`,
+      { method: "DELETE" },
+    ),
   inquiryOverview: () => request<import("./types").InquiryOverview>("/api/v1/inquiries/overview"),
   saveInquirySettings: (settings: Record<string, unknown>) =>
     request<Record<string, unknown>>("/api/v1/inquiries/settings", {

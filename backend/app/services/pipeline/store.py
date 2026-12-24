@@ -33,6 +33,10 @@ def serialize_lead(data: dict[str, Any]) -> dict[str, Any]:
     item["contacts"] = list_contacts(int(item["id"])) if item.get("id") else []
     item["research"] = get_research(int(item["id"])) if item.get("id") else None
     item["drafts"] = list_drafts(int(item["id"])) if item.get("id") else []
+    item["pages"] = loads(item.get("pages_json"), [])
+    item["demand_hits"] = loads(item.get("demand_hits_json"), [])
+    item["supply_hits"] = loads(item.get("supply_hits_json"), [])
+    item["role_evidence"] = loads(item.get("role_evidence_json"), [])
     return item
 
 
@@ -130,13 +134,42 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "workflow_run_id",
         "last_completed_stage",
         "cross_verified",
+        "site_status",
+        "source_type",
+        "business_role",
+        "role_confidence",
+        "demand_hits_json",
+        "supply_hits_json",
+        "role_evidence_json",
+        "pages_json",
+        "peer_review_status",
+        "veto_reason",
+        "role_reason",
+    }
+    json_fields = {
+        "demand_hits_json",
+        "supply_hits_json",
+        "role_evidence_json",
+        "pages_json",
+        "demand_hits",
+        "supply_hits",
+        "role_evidence",
+        "pages",
     }
     sets = []
     values: list[Any] = []
     for key, value in fields.items():
-        if key not in allowed:
+        mapped = {
+            "demand_hits": "demand_hits_json",
+            "supply_hits": "supply_hits_json",
+            "role_evidence": "role_evidence_json",
+            "pages": "pages_json",
+        }.get(key, key)
+        if mapped not in allowed:
             continue
-        sets.append(f"{key} = ?")
+        if mapped in json_fields or key in json_fields:
+            value = dumps(value if value is not None else [])
+        sets.append(f"{mapped} = ?")
         values.append(value)
     if not sets:
         lead = get_lead(lead_id)
@@ -169,8 +202,10 @@ def replace_contacts(lead_id: int, contacts: list[dict[str, Any]]) -> list[dict[
                 """
                 INSERT INTO contacts (
                     lead_id, full_name, title, email, is_generic, syntax_ok, mx_status,
-                    verify_status, verify_reason, verified_at, created_at, workspace_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default')
+                    verify_status, verify_reason, verified_at, created_at, workspace_id,
+                    is_disposable, role_type, same_domain, email_source_url, is_free_mail,
+                    deliverability_tier, smtp_checked
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lead_id,
@@ -184,6 +219,13 @@ def replace_contacts(lead_id: int, contacts: list[dict[str, Any]]) -> list[dict[
                     item.get("reason") or item.get("verify_reason") or "",
                     stamp,
                     stamp,
+                    int(item.get("is_disposable") or 0),
+                    item.get("role_type") or "",
+                    int(item.get("same_domain") or 0),
+                    item.get("email_source_url") or "",
+                    int(item.get("is_free_mail") or 0),
+                    item.get("deliverability_tier") or "",
+                    int(item.get("smtp_checked") or 0),
                 ),
             )
     return list_contacts(lead_id)

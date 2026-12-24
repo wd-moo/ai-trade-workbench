@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from pathlib import Path
 
 APP_NAME = "海鱼外贸数字员工工作台"
@@ -18,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SEED_DIR = REPO_ROOT / "seed"
 FRONTEND_DIST = REPO_ROOT / "frontend" / "dist"
 BAOYANG_SEED_PATH = SEED_DIR / "baoyang.json"
+TUMBLER_SEED_PATH = SEED_DIR / "tumbler.json"
 
 logger = logging.getLogger(__name__)
 _DATA_DIR_EPHEMERAL = False
@@ -31,9 +33,9 @@ def published_host() -> bool:
 def _writable_dir(path: Path) -> bool:
     try:
         path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".write_probe"
+        probe = path / f".write_probe.{uuid.uuid4().hex}"
         probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        probe.unlink(missing_ok=True)
         return True
     except OSError:
         return False

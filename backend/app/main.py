@@ -10,7 +10,8 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import ai_nodes, dashboard, inquiries, pipeline, profiles, settings
+
+from .api import ai_nodes, crm, dashboard, followups, inquiries, pipeline, profiles, settings
 from .bootstrap import bootstrap
 from .config import APP_NAME, APP_VERSION, FRONTEND_DIST
 from .identity import published_host, require_request_viewer
@@ -44,6 +45,8 @@ app.include_router(settings.router)
 app.include_router(ai_nodes.router)
 app.include_router(pipeline.router)
 app.include_router(inquiries.router)
+app.include_router(crm.router)
+app.include_router(followups.router)
 
 
 @app.middleware("http")

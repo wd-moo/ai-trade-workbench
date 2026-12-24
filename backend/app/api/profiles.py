@@ -14,7 +14,7 @@ from ..services.profiles import (
     list_profiles,
     update_profile,
 )
-from ..services.seed import import_baoyang_seed
+from ..services.seed import import_baoyang_seed, import_tumbler_seed
 from ..services.settings_store import get_public_settings, update_public_settings
 
 router = APIRouter(prefix="/api/v1/profiles", tags=["profiles"])
@@ -43,6 +43,11 @@ class ProfilePayload(BaseModel):
     sender_signature: str | None = None
     extra: dict[str, Any] | None = None
     is_seed: int | None = None
+    supplier_country_tlds: list[Any] | None = None
+    b2c_only_action: str | None = None
+    demand_terms: list[Any] | None = None
+    supply_terms: list[Any] | None = None
+    role_lexicon_langs: list[Any] | None = None
 
 
 class SeedImportRequest(BaseModel):
@@ -71,6 +76,15 @@ def api_import_baoyang(body: SeedImportRequest | None = None) -> dict[str, Any]:
     overwrite = True if body is None else body.overwrite
     try:
         return import_baoyang_seed(overwrite=overwrite)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/import-seed/tumbler")
+def api_import_tumbler(body: SeedImportRequest | None = None) -> dict[str, Any]:
+    overwrite = True if body is None else body.overwrite
+    try:
+        return import_tumbler_seed(overwrite=overwrite)
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

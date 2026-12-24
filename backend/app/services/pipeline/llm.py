@@ -49,14 +49,22 @@ def review_prompt(lead: dict[str, Any], draft: dict[str, Any], research: dict[st
 
 
 def outreach_prompt(lead: dict[str, Any], profile: dict[str, Any], research: dict[str, Any]) -> str:
+    from .profile_terms import SIGNATURE_PLACEHOLDER, signature_lines
+
+    buyer_bits = [str(lead.get("company_name") or "").strip(), str(lead.get("website") or "").strip()]
+    buyer = " ".join(bit for bit in buyer_bits if bit) or "未命名买家"
+    signature = " / ".join(signature_lines(profile)) or SIGNATURE_PLACEHOLDER
+    product_lines = profile.get("product_lines") or []
+    product_fallback = str(profile.get("name") or "").strip()
     return (
         "写一封不超过 80 词的英文首触开发信，并给出第 3/7/14 天跟进草稿。"
         "禁止写入当前档案待确认冲突信息、未核实认证、报价、交期承诺或合同条款。"
-        "署名使用档案 sender_signature 与官网域名；未配置署名时用 Export Team。不要编造买家事实。\n"
-        f"买家：{lead.get('company_name')} {lead.get('website')}\n"
+        "署名使用档案 sender_signature、公司名与官网域名；都未配置时用 "
+        f"{SIGNATURE_PLACEHOLDER}。不要编造买家事实。\n"
+        f"买家：{buyer}\n"
         f"背调：{json.dumps(research, ensure_ascii=False)}\n"
-        f"产品：{json.dumps(profile.get('product_lines') or [], ensure_ascii=False)}\n"
-        f"署名：{profile.get('sender_signature') or 'Export Team'} {profile.get('website') or ''}\n"
-        f"可用卖点：OEM/ODM 与公开产品线。档案名：{profile.get('name')}\n"
+        f"产品：{json.dumps(product_lines or ([product_fallback] if product_fallback else []), ensure_ascii=False)}\n"
+        f"署名：{signature}\n"
+        f"可用卖点：OEM/ODM 与公开产品线。档案名：{profile.get('name') or product_fallback or '未命名品类'}\n"
         "返回 JSON：subject, body_en, body_zh, hook_text, hook_source_url, follow_ups。"
     )

@@ -58,7 +58,15 @@ def empty_profile_payload() -> dict[str, Any]:
         "exclusion_rules": {"types": [], "keywords": [], "self_names": []},
         "pending_fields": [],
         "sender_signature": "",
-        "extra": {},
+        "extra": {
+            "supplier_country_tlds": [],
+            "b2c_only_action": "downgrade_c",
+        },
+        "supplier_country_tlds": [],
+        "b2c_only_action": "downgrade_c",
+        "demand_terms": [],
+        "supply_terms": [],
+        "role_lexicon_langs": [],
         "is_seed": 0,
     }
 
@@ -69,9 +77,126 @@ def serialize_profile(row: dict[str, Any]) -> dict[str, Any]:
         default: Any = {} if api_key in {"keywords", "exclusion_rules", "extra"} else []
         data[api_key] = loads(data.pop(db_key, None), default)
     data["is_seed"] = int(data.get("is_seed") or 0)
+    extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+    data["extra"] = extra
+    if "supplier_country_tlds" in extra:
+        data["supplier_country_tlds"] = list(extra.get("supplier_country_tlds") or [])
+    else:
+        data["supplier_country_tlds"] = []
+    data["b2c_only_action"] = extra.get("b2c_only_action") or "downgrade_c"
+    data["demand_terms"] = list(extra.get("demand_terms") or [])
+    data["supply_terms"] = list(extra.get("supply_terms") or [])
+    data["role_lexicon_langs"] = list(extra.get("role_lexicon_langs") or [])
     data["conflict_items"] = collect_conflict_items(data)
     data["pending_tags"] = collect_pending_tags(data)
+    data["completeness"] = profile_completeness(data)
+    data["display_label"] = profile_display_label(data)
     return data
+
+
+def profile_display_label(profile: dict[str, Any]) -> str:
+    name = str(profile.get("name") or "").strip() or "未命名品类"
+    company = str(profile.get("company_name") or "").strip()
+    if company:
+        return f"{name} · {company}"
+    return name
+
+
+def _has_english_keywords(profile: dict[str, Any]) -> bool:
+    keywords = profile.get("keywords") or {}
+    if isinstance(keywords, dict):
+        for key, values in keywords.items():
+            if str(key).strip():
+                return True
+            if isinstance(values, list) and any(str(item).strip() for item in values):
+                return True
+            if values and not isinstance(values, list) and str(values).strip():
+                return True
+    for line in profile.get("product_lines") or []:
+        name = str(line.get("name") if isinstance(line, dict) else line).strip()
+        if name and any(ch.isascii() and ch.isalpha() for ch in name):
+            return True
+    return False
+
+
+def profile_completeness(profile: dict[str, Any] | None) -> dict[str, Any]:
+    if not profile:
+        return {
+            "ready": False,
+            "missing": ["profile"],
+            "warnings": [
+                {
+                    "field": "profile",
+                    "message": "还没有当前品类。新建一个品类名称后即可开始找客。",
+                    "affects": "全部步骤",
+                }
+            ],
+            "needs_signature_before_send": True,
+        }
+    missing: list[str] = []
+    warnings: list[dict[str, str]] = []
+    if not _has_english_keywords(profile):
+        missing.append("keywords")
+        warnings.append(
+            {
+                "field": "keywords",
+                "message": "未填产品英文关键词，找客搜索和匹配会先用品类名称兜底，精准度可能下降。",
+                "affects": "找客 / 评分",
+            }
+        )
+    if not (profile.get("target_markets") or []):
+        missing.append("target_markets")
+        warnings.append(
+            {
+                "field": "target_markets",
+                "message": "未填目标市场，公开搜索不会自动带上国家词，但仍可导入线索并继续清洗。",
+                "affects": "找客",
+            }
+        )
+    if not (profile.get("buyer_types") or []):
+        missing.append("buyer_types")
+        warnings.append(
+            {
+                "field": "buyer_types",
+                "message": "未填买家类型，规则评分会使用通用批发/进口商信号。",
+                "affects": "评分分级",
+            }
+        )
+    company = str(profile.get("company_name") or "").strip()
+    signature = str(profile.get("sender_signature") or "").strip()
+    if not company:
+        missing.append("company_name")
+        warnings.append(
+            {
+                "field": "company_name",
+                "message": "未填公司名，找客和草稿生成仍可继续；发信前建议补全对外主体。",
+                "affects": "开发信署名",
+            }
+        )
+    if not signature and not company:
+        missing.append("sender_signature")
+        warnings.append(
+            {
+                "field": "sender_signature",
+                "message": "发信前请补全公司名或发件署名。当前草稿会使用中性占位署名。",
+                "affects": "开发信审核",
+            }
+        )
+    elif not signature:
+        missing.append("sender_signature")
+        warnings.append(
+            {
+                "field": "sender_signature",
+                "message": "未填发件署名，草稿会暂用公司名；发信前建议补全署名。",
+                "affects": "开发信审核",
+            }
+        )
+    return {
+        "ready": not missing,
+        "missing": missing,
+        "warnings": warnings,
+        "needs_signature_before_send": not company and not signature,
+    }
 
 
 def collect_conflict_items(profile: dict[str, Any]) -> list[dict[str, Any]]:
@@ -157,12 +282,30 @@ def _normalize_profile_urls(data: dict[str, Any]) -> None:
         data["marketplace_url"] = assert_optional_http_url(str(data.get("marketplace_url")))
 
 
+def _sync_cleaning_fields(data: dict[str, Any], incoming: dict[str, Any] | None = None) -> None:
+    extra = dict(data.get("extra") or {})
+    source = incoming if incoming is not None else data
+    if "supplier_country_tlds" in source:
+        extra["supplier_country_tlds"] = list(source.get("supplier_country_tlds") or [])
+    elif "supplier_country_tlds" not in extra:
+        extra["supplier_country_tlds"] = []
+    if source.get("b2c_only_action"):
+        extra["b2c_only_action"] = source.get("b2c_only_action")
+    elif "b2c_only_action" not in extra:
+        extra["b2c_only_action"] = "downgrade_c"
+    for key in ("demand_terms", "supply_terms", "role_lexicon_langs", "supplier_country_signals"):
+        if key in source and source.get(key) is not None:
+            extra[key] = source.get(key)
+    data["extra"] = extra
+
+
 def create_profile(payload: dict[str, Any]) -> dict[str, Any]:
     data = empty_profile_payload()
     data.update({k: v for k, v in payload.items() if v is not None})
     if not str(data.get("name") or "").strip():
         raise ValueError("档案名不能为空")
     _normalize_profile_urls(data)
+    _sync_cleaning_fields(data, payload)
     stamp = now_iso()
     with get_conn() as conn:
         cur = conn.execute(
@@ -198,6 +341,7 @@ def update_profile(profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     if not str(merged.get("name") or "").strip():
         raise ValueError("档案名不能为空")
     _normalize_profile_urls(merged)
+    _sync_cleaning_fields(merged, payload)
     stamp = now_iso()
     with get_conn() as conn:
         conn.execute(
@@ -219,6 +363,12 @@ def update_profile(profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_profile(profile_id: int) -> None:
+    current = get_profile(profile_id)
+    if current is None:
+        raise KeyError(profile_id)
+    from .seed import mark_seed_initialized_for_profile
+
+    mark_seed_initialized_for_profile(current)
     with get_conn() as conn:
         cur = conn.execute("DELETE FROM product_profiles WHERE id = ?", (profile_id,))
         if cur.rowcount == 0:

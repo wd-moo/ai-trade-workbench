@@ -4,7 +4,11 @@ import { api } from "../api";
 import { safeHttpUrl } from "../safeUrl";
 import type { Lead } from "../types";
 
-type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
+type Ctx = {
+  currentProfileId?: number | null;
+  profileEpoch?: number;
+  openCreateCategory?: () => void;
+};
 
 export default function ResearchPage() {
   const ctx = useOutletContext<Ctx>();

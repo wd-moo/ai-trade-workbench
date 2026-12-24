@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .outreach import conflict_hits
@@ -30,6 +31,43 @@ PROMISE_WORDS = (
     "最低价",
     "报价承诺",
 )
+
+_SENTENCE_SPLIT = re.compile(r"[.?!;。？！；\n]+")
+_NEGATION_BEFORE = re.compile(
+    r"(?:\bno\b|\bnot\b|\bwithout\b|\bnever\b|不含|没有|不会|不涉及|不包括|未包含)"
+    r"(?:\s+(?:a|an|the|any|or|and|price|our|your)){0,5}\s*$",
+    re.I,
+)
+
+
+def promise_hits(text: str) -> list[str]:
+    """命中承诺红线。否定只在同一句内、且确实修饰该承诺词时才放行。"""
+    blob = text or ""
+    hits: list[str] = []
+    for word in PROMISE_WORDS:
+        if _has_positive_promise(blob, word):
+            hits.append(word)
+    return hits
+
+
+def _has_positive_promise(text: str, word: str) -> bool:
+    needle = word.lower()
+    for sentence in _SENTENCE_SPLIT.split(text or ""):
+        lowered = sentence.lower()
+        start = 0
+        while True:
+            idx = lowered.find(needle, start)
+            if idx < 0:
+                break
+            if not _negated_in_sentence(sentence, idx):
+                return True
+            start = idx + max(len(needle), 1)
+    return False
+
+
+def _negated_in_sentence(sentence: str, idx: int) -> bool:
+    before = sentence[:idx]
+    return bool(_NEGATION_BEFORE.search(before))
 
 
 def review_draft(
@@ -85,14 +123,13 @@ def review_draft(
                 "detail": research.get("match_reason") or "",
             }
         )
-    lowered = body.lower()
-    promise_hits = [word for word in PROMISE_WORDS if word in lowered]
-    if promise_hits:
+    found_promises = promise_hits(body)
+    if found_promises:
         flags.append(
             {
                 "code": "promise_redline",
                 "label": "出现报价/交期/合同类敏感承诺",
-                "detail": "、".join(promise_hits),
+                "detail": "、".join(found_promises),
             }
         )
     if not contact or contact.get("verify_status") in {None, "not_found", "do_not_send"}:
