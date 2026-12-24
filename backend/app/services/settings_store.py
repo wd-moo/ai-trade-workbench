@@ -80,6 +80,8 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
         "clearance",
     ],
     "current_profile_id": None,
+    "seed_baoyang_initialized": False,
+    "seed_tumbler_initialized": False,
 }
 
 

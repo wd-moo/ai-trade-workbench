@@ -1,0 +1,10 @@
+Source: https://github.com/disposable/disposable-email-domains
+License: MIT (see LICENSE)
+
+This directory vendors the regular (non-strict) disposable domain list.
+Upstream currently publishes that regular list as `domains.txt`.
+`disposable_email_blocklist.conf` is a copy of that regular list, kept under
+the filename named in the approved cleaning plan.
+
+Do not use `domains_strict.txt` / the strict list: it includes ordinary free
+mail providers such as outlook.com and hotmail.com.

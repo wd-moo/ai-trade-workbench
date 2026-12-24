@@ -204,6 +204,7 @@ def test_review_blocks_baoyang_redlines_and_promises():
     assert conflict_hits(blob, profile) == []
     assert "baoyangpools.com" in draft["body_en"]
     assert "Export Team" in draft["body_en"]
+    assert "[Your Name / Company]" not in draft["body_en"]
     assert "Linyi Baoyang" not in draft["body_en"]
     assert len(draft["follow_ups"]) == 3
     assert [item["offset_days"] for item in draft["follow_ups"]] == [3, 7, 14]

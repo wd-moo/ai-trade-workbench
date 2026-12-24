@@ -101,8 +101,22 @@ export const api = {
     }),
   loadTrial: () => request<{ ok: boolean }>("/api/v1/pipeline/load-trial", { method: "POST" }),
   listLeads: () => request<{ items: import("./types").Lead[] }>("/api/v1/leads"),
+  getLead: (id: number) => request<import("./types").Lead>(`/api/v1/leads/${id}`),
+  peerReviewQueue: () =>
+    request<{ items: import("./types").PeerReviewItem[]; auto_send: boolean }>("/api/v1/peer-review-queue"),
+  decidePeerReview: (leadId: number, payload: { decision: string; reason?: string }) =>
+    request<import("./types").Lead>(`/api/v1/peer-review-queue/${leadId}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   reviewQueue: () =>
-    request<{ items: import("./types").ReviewItem[]; auto_send: boolean; review_label?: string }>("/api/v1/review-queue"),
+    request<{
+      items: import("./types").ReviewItem[];
+      auto_send: boolean;
+      review_label?: string;
+      signature_hint?: string;
+      needs_signature_before_send?: boolean;
+    }>("/api/v1/review-queue"),
   saveDraft: (draftId: number, payload: Record<string, unknown>) =>
     request<import("./types").ReviewItem>(`/api/v1/review-queue/${draftId}/save`, {
       method: "POST",
@@ -126,6 +140,62 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+  followupWorkbench: () => request<import("./types").FollowupWorkbench>("/api/v1/followups/workbench"),
+  markFirstSent: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; workbench: import("./types").FollowupWorkbench; auto_send: boolean }>(
+      "/api/v1/followups/mark-first-sent",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  saveFollowup: (taskId: number, payload: Record<string, unknown>) =>
+    request<import("./types").FollowupTask>(`/api/v1/followups/tasks/${taskId}/save`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  markFollowupSent: (taskId: number, payload: Record<string, unknown>) =>
+    request<{ ok: boolean; auto_send: boolean }>(`/api/v1/followups/tasks/${taskId}/mark-sent`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  skipFollowup: (taskId: number, reason?: string) =>
+    request<{ ok: boolean }>(`/api/v1/followups/tasks/${taskId}/skip`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  markReplied: (leadId: number, addSuppression = true) =>
+    request<{ ok: boolean }>(`/api/v1/followups/leads/${leadId}/mark-replied`, {
+      method: "POST",
+      body: JSON.stringify({ add_suppression: addSuppression }),
+    }),
+  exportDueFollowupsCsv: async () => {
+    const response = await fetch("/api/v1/followups/due.csv");
+    if (!response.ok) throw new Error("待跟进 CSV 导出失败");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "haiyu-followups-due.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  listSuppression: (query?: string) =>
+    request<{ items: import("./types").SuppressionEntry[]; reasons: { id: string; label: string }[] }>(
+      query ? `/api/v1/suppression?q=${encodeURIComponent(query)}` : "/api/v1/suppression",
+    ),
+  addSuppression: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; item: import("./types").SuppressionEntry }>("/api/v1/suppression", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importSuppressionCsv: (csvText: string) =>
+    request<{ ok: boolean; created: number; updated: number; errors: string[] }>("/api/v1/suppression/import", {
+      method: "POST",
+      body: JSON.stringify({ csv_text: csvText }),
+    }),
+  removeSuppression: (id: number, confirmShared = false) =>
+    request<{ ok: boolean }>(
+      `/api/v1/suppression/${id}${confirmShared ? "?confirm_shared=true" : ""}`,
+      { method: "DELETE" },
+    ),
   exportBackup: async () => {
     const response = await fetch("/api/v1/backup/export");
     if (!response.ok) throw new Error("备份导出失败");

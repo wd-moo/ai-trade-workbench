@@ -166,6 +166,7 @@ def assemble_prompt(node: str, profile: dict[str, Any] | None, payload: dict[str
     prompt += (
         "\n\n请只返回符合 Schema 的 JSON。"
         "若信息不足，用空数组或「未查到」，不要编造。"
+        "产品档案允许只提供品类/产品名称；公司名、官网、目标市场、买家类型缺失时仍请基于品类给出可用结果。"
         "本系统不会自动发送任何邮件或消息。\n"
     )
     return prompt, schema, template
@@ -321,6 +322,12 @@ def apply_node(node: str, body: dict[str, Any]) -> dict[str, Any]:
         profile = apply_sourcing_result(int(profile_id), parsed)
         applied["writeback"] = "product_profiles"
         applied["profile"] = profile
+    elif node in {"research", "scoring"} and (body.get("lead_id") or (job or {}).get("lead_id")):
+        from ..pipeline.runner import apply_research_backfill
+
+        lead_id = int(body.get("lead_id") or (job or {}).get("lead_id"))
+        applied["lead"] = apply_research_backfill(lead_id, parsed if isinstance(parsed, dict) else {})
+        applied["writeback"] = "leads"
     else:
         # M1 骨架：校验通过后记入任务结果，业务表写回留给 M2/M3
         applied["writeback"] = "ai_jobs"

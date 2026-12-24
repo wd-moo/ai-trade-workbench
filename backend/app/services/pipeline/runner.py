@@ -13,13 +13,16 @@ from ...timeutil import now_iso
 from ..jobs import create_contract_job, transition_job
 from ..profiles import get_profile
 from ..settings_store import get_public_settings
+from .crawl import crawl_site
 from .emails import verify_email
-from .fetch import candidate_pages, fetch_url
+from .fetch import fetch_url
 from .safe_url import normalize_public_website
 from .filters import classify_lead
+from .roles import classify_role
+from .veto import apply_final_veto, collect_veto
 from .llm import complete_json, llm_available, outreach_prompt, research_prompt, review_prompt
 from .outreach import build_drafts, conflict_hits
-from .profile_terms import GENERIC_PRODUCT_WORDS, product_label, product_match_terms
+from .profile_terms import followup_product_match_terms, product_label
 from .review import review_draft
 from .scoring import research_and_score
 from .search import search_public_web
@@ -37,7 +40,7 @@ from .store import (
     update_draft,
     update_lead,
 )
-from .textutil import extract_page, normalize_domain, normalize_name
+from .textutil import normalize_domain, normalize_name
 
 logger = logging.getLogger(__name__)
 
@@ -199,9 +202,22 @@ def intake_from_keywords(profile: dict[str, Any], limit_per_keyword: int = 4) ->
     queries: list[str] = []
     for values in keywords.values():
         if isinstance(values, list):
-            queries.extend(str(v) for v in values[:2])
+            queries.extend(str(v) for v in values[:2] if str(v).strip())
+        elif values and str(values).strip():
+            queries.append(str(values).strip())
         if len(queries) >= 6:
             break
+    if not queries:
+        for line in profile.get("product_lines") or []:
+            name = str(line.get("name") if isinstance(line, dict) else line).strip()
+            if name:
+                queries.append(name)
+            if len(queries) >= 6:
+                break
+    if not queries:
+        fallback = str(profile.get("name") or "").strip()
+        if fallback:
+            queries.append(fallback)
     markets = profile.get("target_markets") or []
     market_names = []
     for item in markets[:3]:
@@ -372,16 +388,6 @@ def process_lead(
             raise
         stage = "plan"
 
-    if lead.get("exclusion_flag") not in (None, "", "none"):
-        update_lead(
-            lead_id,
-            pipeline_status="completed",
-            last_completed_stage="plan",
-            status="excluded",
-            tier="excluded",
-        )
-        return get_lead(lead_id) or lead
-
     if stage == "plan":
         exec_job = _stage_job(
             profile["id"],
@@ -401,6 +407,24 @@ def process_lead(
             transition_job(exec_job["id"], "failed", error_message=str(exc))
             raise
         stage = "execute"
+
+    lead = get_lead(lead_id) or lead
+    if lead.get("status") == "suppressed" or lead.get("pipeline_status") == "suppressed":
+        return get_lead(lead_id) or lead
+
+    if collect_veto(lead, profile):
+        veto = collect_veto(lead, profile) or {}
+        update_lead(
+            lead_id,
+            pipeline_status="completed",
+            last_completed_stage="execute",
+            status="excluded",
+            tier="excluded",
+            exclusion_flag=veto.get("flag") or lead.get("exclusion_flag"),
+            exclusion_reason=veto.get("reason") or lead.get("exclusion_reason"),
+            veto_reason=veto.get("reason") or "",
+        )
+        return get_lead(lead_id) or lead
 
     if stage == "execute":
         review_job = _stage_job(
@@ -504,10 +528,22 @@ def _latest_job_id(run_id: str, lead_id: int | None, stage: str | None = None) -
 
 def _run_plan(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, check_mx: bool) -> dict[str, Any]:
     page = _fetch_public_pages(lead, fetch)
-    classified = classify_lead({**lead, **page}, profile)
+    classified = classify_lead({**lead, **page, "html": page.get("html"), "pages": page.get("pages")}, profile)
+    role = classify_role({**lead, **page}, profile, page.get("pages") or [])
+    flag = classified["flag"]
+    reason = classified["reason"]
+    peer_review_status = ""
+    if role["business_role"] == "peer_confirmed" and flag in {"none", ""}:
+        flag = "peer_confirmed"
+        reason = role.get("role_reason") or "确认同行"
+    elif role["business_role"] == "peer_suspected" and flag in {"none", "", "b2c_only"}:
+        peer_review_status = "pending"
+        if flag in {"none", ""}:
+            reason = role.get("role_reason") or "疑似同行，待人工复核"
     contacts = []
     lead_domain = normalize_domain(lead.get("website") or lead.get("domain") or "")
     extracted = list(page.get("emails") or [])
+    sources = page.get("email_sources") or {}
     same_domain = [
         email
         for email in extracted
@@ -516,13 +552,24 @@ def _run_plan(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, che
     free_mail = {"gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "qq.com", "163.com", "126.com"}
     chosen = same_domain or [email for email in extracted if email.split("@")[-1].lower() not in free_mail]
     for email in chosen:
-        verified = verify_email(email, check_mx=check_mx)
+        verified = verify_email(
+            email,
+            check_mx=check_mx,
+            website=lead.get("website") or "",
+            source_url=sources.get(email) or page.get("url") or lead.get("website") or "",
+        )
         email_domain = email.split("@", 1)[-1].lower()
         if lead_domain and email_domain != lead_domain and not email_domain.endswith("." + lead_domain):
             verified["verify_status"] = "caution"
             verified["reason"] = (verified.get("reason") or "") + "；邮箱域名与官网不一致，需人工核对"
         contacts.append(verified)
-    contacts.sort(key=lambda item: 0 if lead_domain and str(item.get("email") or "").endswith("@" + lead_domain) else 1)
+    contacts.sort(
+        key=lambda item: (
+            0 if item.get("role_type") == "purchasing" else 1,
+            0 if lead_domain and str(item.get("email") or "").endswith("@" + lead_domain) else 1,
+            0 if item.get("role_type") == "personal" else 1,
+        )
+    )
     if not contacts:
         contacts = [
             {
@@ -535,28 +582,42 @@ def _run_plan(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, che
             }
         ]
     replace_contacts(int(lead["id"]), contacts)
+    role_fields = {
+        "site_status": classified.get("site_status") or ("dead" if not page.get("ok") else "alive"),
+        "source_type": classified.get("source_type") or "company",
+        "business_role": role.get("business_role"),
+        "role_confidence": role.get("role_confidence"),
+        "demand_hits": role.get("demand_hits") or [],
+        "supply_hits": role.get("supply_hits") or [],
+        "role_evidence": role.get("role_evidence") or [],
+        "pages": page.get("pages") or [],
+        "peer_review_status": peer_review_status,
+        "role_reason": role.get("role_reason") or "",
+    }
     if not page.get("ok"):
         update_lead(
             int(lead["id"]),
             website_title=page.get("title") or "",
             website_excerpt=page.get("excerpt") or "",
-            exclusion_flag=classified["flag"],
-            exclusion_reason=classified["reason"],
+            exclusion_flag=classified["flag"] if classified.get("flag") not in {None, "", "none"} else "dead_site",
+            exclusion_reason=classified["reason"] or (page.get("error") or "官网抓取失败"),
             last_completed_stage="intake",
             pipeline_status="failed",
             fail_reason=(page.get("error") or "官网抓取失败").splitlines()[0][:300],
             status="failed",
+            **role_fields,
         )
         raise RuntimeError((page.get("error") or "官网抓取失败").splitlines()[0][:300])
     return update_lead(
         int(lead["id"]),
         website_title=page.get("title") or "",
         website_excerpt=page.get("excerpt") or "",
-        exclusion_flag=classified["flag"],
-        exclusion_reason=classified["reason"],
+        exclusion_flag=flag,
+        exclusion_reason=reason,
         last_completed_stage="plan",
         pipeline_status="running",
         fail_reason=None,
+        **role_fields,
     )
 
 
@@ -568,7 +629,13 @@ def _run_execute(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn) 
         "description": lead.get("website_excerpt") or "",
         "text": lead.get("website_excerpt") or "",
         "emails": [],
+        "pages": lead.get("pages") or [],
     }
+    if lead.get("pages"):
+        merged_text = " ".join(str(item.get("text") or "") for item in lead.get("pages") or [])
+        if merged_text:
+            page["text"] = merged_text[:8000]
+            page["excerpt"] = page.get("excerpt") or merged_text[:800]
     if not page["excerpt"] and lead.get("website"):
         fetched = _fetch_public_pages(lead, fetch)
         page.update(fetched)
@@ -576,6 +643,16 @@ def _run_execute(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn) 
             int(lead["id"]),
             website_title=page.get("title") or lead.get("website_title"),
             website_excerpt=page.get("excerpt") or lead.get("website_excerpt"),
+            pages=page.get("pages") or lead.get("pages") or [],
+        )
+    from ..followups.suppression import apply_suppression_for_lead
+
+    if apply_suppression_for_lead(int(lead["id"])):
+        return update_lead(
+            int(lead["id"]),
+            last_completed_stage="execute",
+            pipeline_status="suppressed",
+            status="suppressed",
         )
     research = research_and_score(lead, profile, page)
     generated_by = "rules"
@@ -587,6 +664,21 @@ def _run_execute(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn) 
         except Exception as exc:
             logger.warning("背调模型失败，回退规则引擎 lead=%s err=%s", lead.get("id"), exc)
             research["match_reason"] = (research.get("match_reason") or "") + f" 模型失败已回退规则引擎：{exc}"
+    research = apply_final_veto(lead, research, profile)
+    if research.get("tier") == "excluded":
+        save_research(int(lead["id"]), research, generated_by)
+        return update_lead(
+            int(lead["id"]),
+            exclusion_flag=research.get("veto_flag") or lead.get("exclusion_flag") or "none",
+            exclusion_reason=research.get("veto_reason") or lead.get("exclusion_reason") or "",
+            veto_reason=research.get("veto_reason") or "",
+            score=research.get("score"),
+            tier="excluded",
+            tier_auto="excluded",
+            last_completed_stage="execute",
+            pipeline_status="completed",
+            status="excluded",
+        )
     save_research(int(lead["id"]), research, generated_by)
     draft = build_drafts(lead, profile, research)
     if llm_available():
@@ -750,29 +842,43 @@ def _run_review(lead_id: int, profile: dict[str, Any] | None = None) -> dict[str
 def _fetch_public_pages(lead: dict[str, Any], fetch: FetchFn) -> dict[str, Any]:
     website = lead.get("website") or ""
     if not website:
-        return {"ok": False, "error": "缺少官网 URL", "emails": [], "title": "", "excerpt": ""}
-    emails: list[str] = []
-    last_error = ""
-    merged = {"ok": False, "error": "", "emails": [], "title": "", "excerpt": "", "url": website, "description": "", "text": ""}
-    for url in candidate_pages(website)[:3]:
-        try:
-            raw = fetch(url)
-            page = extract_page(raw.get("html") or "", raw.get("url") or url)
-            if not merged["ok"]:
-                merged.update(page)
-                merged["ok"] = True
-            for email in page.get("emails") or []:
-                if email not in emails:
-                    emails.append(email)
-            if emails and merged.get("excerpt"):
-                break
-        except Exception as exc:
-            last_error = str(exc)[:300]
-            continue
-    merged["emails"] = emails
-    if not merged["ok"]:
-        merged["error"] = last_error or "官网抓取失败"
-    return merged
+        return {"ok": False, "error": "缺少官网 URL", "emails": [], "title": "", "excerpt": "", "pages": []}
+    delay = 0.0 if fetch is not fetch_url else None
+    return crawl_site(website, fetch=fetch, delay_seconds=delay)
+
+
+def apply_research_backfill(lead_id: int, model: dict[str, Any]) -> dict[str, Any]:
+    """模式 A 回填：合并模型结果后再执行一票否决。"""
+    lead = get_lead(lead_id)
+    if lead is None:
+        raise ValueError("线索不存在")
+    profile = get_profile(int(lead["profile_id"])) if lead.get("profile_id") else {}
+    page = {
+        "url": lead.get("website"),
+        "title": lead.get("website_title") or "",
+        "excerpt": lead.get("website_excerpt") or "",
+        "description": lead.get("website_excerpt") or "",
+        "text": lead.get("website_excerpt") or "",
+    }
+    base = lead.get("research") or research_and_score(lead, profile or {}, page)
+    merged = _merge_research(dict(base), model, page)
+    merged = apply_final_veto(lead, merged, profile or {})
+    save_research(lead_id, merged, "web_ai")
+    fields = {
+        "score": merged.get("score"),
+        "tier": merged.get("tier") or "C",
+        "tier_auto": merged.get("tier") or "C",
+    }
+    if merged.get("tier") == "excluded":
+        fields.update(
+            {
+                "status": "excluded",
+                "exclusion_flag": merged.get("veto_flag") or lead.get("exclusion_flag"),
+                "exclusion_reason": merged.get("veto_reason") or lead.get("exclusion_reason"),
+                "veto_reason": merged.get("veto_reason") or "",
+            }
+        )
+    return update_lead(lead_id, **fields)
 
 
 def _merge_research(base: dict[str, Any], model: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
@@ -850,11 +956,7 @@ def _followups_match_profile(draft: dict[str, Any], profile: dict[str, Any]) -> 
     if len(follow_ups) < 3:
         return False, "回退模板：模型跟进信不足 3 封"
     product = product_label(profile).lower()
-    terms = [
-        term
-        for term in product_match_terms(profile)
-        if len(term) >= 4 and term.lower() not in GENERIC_PRODUCT_WORDS
-    ]
+    terms = followup_product_match_terms(profile)
     mentioned_product = False
     for item in follow_ups:
         blob = _followup_blob(item)
@@ -948,8 +1050,13 @@ def collect_stats(
 
 
 def review_queue(profile_id: int | None = None) -> list[dict[str, Any]]:
+    from ..followups.suppression import scan_profile
+
+    scan_profile(profile_id)
     items = []
     for lead in list_leads(profile_id):
+        if lead.get("status") == "suppressed" or lead.get("pipeline_status") == "suppressed":
+            continue
         drafts = [d for d in lead.get("drafts") or [] if int(d.get("round") or 0) == 0]
         if not drafts:
             continue
@@ -994,6 +1101,11 @@ def _review_item(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
         "follow_ups": follow_ups,
         "website_title": lead.get("website_title"),
         "website_excerpt": lead.get("website_excerpt"),
+        "business_role": lead.get("business_role"),
+        "role_evidence": lead.get("role_evidence") or [],
+        "deliverability_tier": contacts[0].get("deliverability_tier") if contacts else None,
+        "role_type": contacts[0].get("role_type") if contacts else None,
+        "smtp_checked": False,
     }
 
 
@@ -1012,6 +1124,15 @@ def decide_draft(draft_id: int, action: str, edits: dict[str, Any] | None = None
         )
     lead_id = int(draft["lead_id"])
     lead = get_lead(lead_id)
+    from ..followups.suppression import apply_suppression_for_lead
+
+    if lead:
+        apply_suppression_for_lead(lead)
+        lead = get_lead(lead_id) or lead
+        if action in {"approve", "save"} and (
+            lead.get("status") == "suppressed" or lead.get("pipeline_status") == "suppressed"
+        ):
+            raise ValueError("该线索命中抑制名单，已标为 suppressed，不能继续生成或通过开发信。")
     profile = get_profile(int(lead["profile_id"])) if lead and lead.get("profile_id") else None
     review = refresh_review(lead_id, profile)
     draft = get_draft(draft_id) or draft
@@ -1108,6 +1229,71 @@ def export_review_csv(profile_id: int | None = None) -> str:
             ]
         )
     return output.getvalue()
+
+
+def peer_review_queue(profile_id: int | None = None) -> list[dict[str, Any]]:
+    items = []
+    for lead in list_leads(profile_id):
+        if lead.get("business_role") != "peer_suspected":
+            continue
+        if (lead.get("peer_review_status") or "pending") != "pending":
+            continue
+        items.append(
+            {
+                "lead_id": lead["id"],
+                "company_name": lead.get("company_name"),
+                "website": lead.get("website"),
+                "business_role": lead.get("business_role"),
+                "role_confidence": lead.get("role_confidence"),
+                "role_reason": lead.get("role_reason"),
+                "role_evidence": lead.get("role_evidence") or [],
+                "demand_hits": lead.get("demand_hits") or [],
+                "supply_hits": lead.get("supply_hits") or [],
+                "pages": lead.get("pages") or [],
+                "tier": lead.get("tier"),
+                "score": lead.get("score"),
+            }
+        )
+    return items
+
+
+def decide_peer_review(
+    lead_id: int,
+    decision: str,
+    reason: str = "",
+    profile_id: int | None = None,
+) -> dict[str, Any]:
+    lead = get_lead(lead_id)
+    if lead is None:
+        raise LookupError("线索不存在")
+    if profile_id is not None and int(lead.get("profile_id") or 0) != int(profile_id):
+        raise LookupError("线索不属于当前档案")
+    if lead.get("business_role") != "peer_suspected":
+        raise ValueError("该线索不在疑似同行复核队列")
+    action = (decision or "").strip().lower()
+    if action in {"peer", "confirm_peer", "exclude"}:
+        return update_lead(
+            lead_id,
+            business_role="peer_confirmed",
+            peer_review_status="confirmed_peer",
+            role_reason=reason or "人工确认为同行",
+            exclusion_flag="peer_confirmed",
+            exclusion_reason=reason or "人工确认为同行",
+            veto_reason=reason or "人工确认为同行",
+            tier="excluded",
+            status="excluded",
+            pipeline_status="completed",
+        )
+    if action in {"buyer", "confirm_buyer", "keep"}:
+        return update_lead(
+            lead_id,
+            business_role="buyer",
+            peer_review_status="confirmed_buyer",
+            role_reason=reason or "人工确认为买家，放行继续",
+            exclusion_flag="none",
+            exclusion_reason=reason or "人工确认为买家，放行继续",
+        )
+    raise ValueError("复核动作只能是确认同行或确认买家")
 
 
 def current_profile_id() -> int | None:
