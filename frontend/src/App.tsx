@@ -2,6 +2,7 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import Layout from "./components/Layout";
 import CrmPipelinePage from "./pages/CrmPipelinePage";
 import LeadsPage from "./pages/LeadsPage";
+import InquiryQuotePage from "./pages/InquiryQuotePage";
 import PeerReviewPage from "./pages/PeerReviewPage";
 import OverviewPage from "./pages/OverviewPage";
 import PipelinePage from "./pages/PipelinePage";
@@ -32,6 +33,8 @@ export default function App() {
         <Route path="/followups" element={<FollowupsPage />} />
         <Route path="/suppression" element={<SuppressionPage />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/inquiries" element={<InquiryQuotePage />} />
+        <Route path="/quotes" element={<InquiryQuotePage />} />
       </Route>
     </Routes>
   );

@@ -157,6 +157,10 @@ def build_provider(mode: str | None = None) -> LLMProvider:
             raise RuntimeError("模式 B 需要先在设置页填写 API Key")
         return OpenAICompatProvider(base_url=assert_llm_base_url(base_url), model=model, api_key=api_key)
     if selected == "local_cli":
+        from .local_cli import local_cli_disabled
+
+        if local_cli_disabled():
+            raise RuntimeError("发布环境已禁用 local_cli 模式")
         return LocalCliProvider(
             cli_id=str(settings.get("local_cli_provider") or "gemini"),
             model=str(settings.get("local_cli_model") or ""),

@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from ..services.ai.local_cli import CLI_IDS, clamp_timeout, discover_local_clis, probe_cli, sanitize_custom_paths
+from ..services.ai.local_cli import CLI_IDS, clamp_timeout, local_cli_disabled, discover_local_clis, probe_cli, sanitize_custom_paths
 from ..services.ai.providers import normalize_mode
 from ..services.ai.templates import get_template, list_templates, seed_prompt_templates, update_template
 from ..services.backup import build_backup_zip
@@ -53,6 +53,10 @@ def api_get_settings() -> dict[str, Any]:
 @router.put("/settings")
 def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     data = payload.model_dump(exclude_unset=True)
+    if local_cli_disabled() and (
+        normalize_mode(data.get("ai_mode")) == "local_cli" or data.get("local_cli_custom_paths")
+    ):
+        raise HTTPException(status_code=400, detail="发布环境已禁用 local_cli 模式")
     if data.get("ai_mode") and normalize_mode(data["ai_mode"]) not in {"A", "B", "C", "local_cli"}:
         raise HTTPException(status_code=400, detail="ai_mode 只能是 A / B / C / local_cli")
     if data.get("ai_mode"):
@@ -63,7 +67,7 @@ def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
         data["local_cli_timeout_sec"] = clamp_timeout(data["local_cli_timeout_sec"])
     if "local_cli_model" in data:
         data["local_cli_model"] = (data["local_cli_model"] or "").strip()
-        if data["local_cli_model"] and not re.fullmatch(r"[A-Za-z0-9._:/\-]{1,100}", data["local_cli_model"]):
+        if data["local_cli_model"] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/\-]{0,99}", data["local_cli_model"]):
             raise HTTPException(status_code=400, detail="模型名含有非法字符")
     if "local_cli_custom_paths" in data:
         try:
@@ -98,12 +102,16 @@ class LocalCliTest(BaseModel):
 
 @router.get("/settings/local-clis")
 def api_local_clis() -> dict[str, Any]:
+    if local_cli_disabled():
+        raise HTTPException(status_code=400, detail="发布环境已禁用 local_cli 模式")
     custom = get_public_settings().get("local_cli_custom_paths") or {}
     return {"items": discover_local_clis(custom)}
 
 
 @router.post("/settings/local-clis/test")
 def api_test_local_cli(payload: LocalCliTest) -> dict[str, Any]:
+    if local_cli_disabled():
+        raise HTTPException(status_code=400, detail="发布环境已禁用 local_cli 模式")
     if payload.cli not in CLI_IDS:
         raise HTTPException(status_code=400, detail="不支持的 CLI")
     st = get_public_settings()

@@ -54,9 +54,14 @@ export WORKBENCH_DATA_DIR="$DATA_DIR"
 export WORKBENCH_NO_BROWSER=1
 export PYTHONPATH="$ROOT/backend"
 
-if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ]; then
-  echo "警告：服务绑定到 $HOST，请仅在局域网/Tailscale 内使用，且不要暴露公网。" >&2
-fi
+case "$HOST" in
+  127.0.0.1|localhost|::1) ;;
+  *)
+    echo "拒绝启动：HAIYU_BIND_HOST=$HOST。本机模式接口无鉴权，严禁绑定 0.0.0.0/局域网/公网地址。" >&2
+    echo "请保持 127.0.0.1，并通过 Tailscale Serve 或 SSH 端口转发访问本机 127.0.0.1:$PORT。" >&2
+    exit 1
+    ;;
+esac
 
 echo "海鱼工作台启动：http://$HOST:$PORT  数据目录：$DATA_DIR"
 exec python -m uvicorn app.main:app --app-dir "$ROOT/backend" --host "$HOST" --port "$PORT" --log-level info

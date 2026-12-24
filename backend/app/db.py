@@ -291,6 +291,21 @@ def _add_column(conn: sqlite3.Connection, table: str, name: str, decl: str) -> N
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
+def _raise_schema_version(conn: sqlite3.Connection, target: int) -> None:
+    row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+    current = 0
+    if row is not None:
+        try:
+            current = int(str(row["value"]).strip() or 0)
+        except ValueError:
+            current = 0
+    if current < target:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+            (str(target),),
+        )
+
+
 def migrate_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -320,6 +335,50 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_job_events_run ON job_events(workflow_run_id, id);
+
+        CREATE TABLE IF NOT EXISTS profile_quote_settings (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            settings_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(workspace_id, profile_id)
+        );
+        CREATE TABLE IF NOT EXISTS inquiries (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            workflow_run_id TEXT,
+            raw_text TEXT NOT NULL,
+            parsed_json TEXT,
+            risk_json TEXT,
+            parse_engine TEXT,
+            parse_label TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_inquiries_profile ON inquiries(profile_id, id);
+        CREATE TABLE IF NOT EXISTS quote_drafts (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER NOT NULL,
+            inquiry_id INTEGER,
+            workflow_run_id TEXT,
+            calc_json TEXT,
+            quote_json TEXT,
+            reply_subject TEXT,
+            reply_body_en TEXT,
+            reply_body_zh TEXT,
+            review_result_json TEXT,
+            status TEXT NOT NULL DEFAULT 'needs_review',
+            requires_human_gate INTEGER NOT NULL DEFAULT 1,
+            confirm_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_quote_drafts_profile ON quote_drafts(profile_id, id);
 
         CREATE TABLE IF NOT EXISTS suppression_entries (
             id INTEGER PRIMARY KEY,
@@ -488,14 +547,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
-    try:
-        current = int(row[0]) if row else 0
-    except (TypeError, ValueError):
-        current = 0
-    if current < 5:
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '5')"
-        )
+    _raise_schema_version(conn, 6)
 
 
 def _migrate_suppression_scope(conn: sqlite3.Connection) -> None:

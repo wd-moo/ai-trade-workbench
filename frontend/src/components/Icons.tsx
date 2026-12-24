@@ -45,6 +45,18 @@ const paths: Record<string, ReactNode> = {
       <path d="M3 8l9 6 9-6" />
     </>
   ),
+  inquiry: (
+    <>
+      <path d="M4 5h16v10H8l-4 4z" />
+      <path d="M8 9h8M8 12h5" />
+    </>
+  ),
+  quote: (
+    <>
+      <rect x="5" y="3" width="14" height="18" rx="1.5" />
+      <path d="M8 8h8M8 12h8M8 16h5" />
+    </>
+  ),
   crm: (
     <>
       <path d="M4 19V9l4-3 4 3 4-3 4 3v10" />

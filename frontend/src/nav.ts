@@ -50,6 +50,14 @@ export const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
+    id: "inquiry",
+    label: "询盘与报价",
+    items: [
+      { to: "/inquiries", label: "询盘解读与报价", icon: "inquiry" },
+      { to: "/quotes", label: "报价审核台", icon: "quote" },
+    ],
+  },
+  {
     id: "system",
     label: "系统",
     items: [{ to: "/settings", label: "设置", icon: "settings" }],

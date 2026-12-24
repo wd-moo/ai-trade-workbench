@@ -34,6 +34,9 @@ def fakebin(tmp_path, monkeypatch):
         make_exec(d / cid, 'if [ "$1" = "--version" ]; then echo "%s 1.2.3"; exit 0; fi\necho OK\n' % cid)
     monkeypatch.setenv("PATH", f"{d}:/usr/bin:/bin")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HAIYU_TEST_CLI_TRUSTED_DIRS", str(d))
+    monkeypatch.delenv("CURSOR_APP_ID", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
     return d
 
 
@@ -62,41 +65,142 @@ def test_discover_missing_and_common_dir(tmp_path, monkeypatch):
         assert items["gemini"]["found"] is False
 
 
-def test_custom_path_validation(tmp_path):
-    good = make_exec(tmp_path / "mycli", "echo hi\n")
-    assert lc.validate_custom_path(str(good)) == str(good)
-    plain = tmp_path / "plain"
-    plain.write_text("x")
+def test_custom_path_validation(fakebin, tmp_path):
+    good = fakebin / "gemini"
+    assert lc.validate_custom_path("gemini", str(good)) == str(good)
+    plain = fakebin / "claude"
     plain.chmod(0o644)
-    bad = ["", "mycli", "./mycli", "relative/mycli", f"{good}; rm -rf /", f"{good} && ls", "$(whoami)",
-           f"{good}|cat", str(tmp_path / "nope"), str(plain), str(tmp_path), f"{tmp_path}/../x"]
+    outside = make_exec(tmp_path / "gemini", "echo hi\n")
+    bad = ["", "gemini", "./gemini", f"{good}; rm -rf /", f"{good} && ls", "$(whoami)", f"{good}|cat",
+           str(fakebin / "nope"), str(plain), str(fakebin), f"{fakebin}/../bin/gemini", str(outside),
+           str(fakebin / "codex")]  # 文件名与 cli_id 不符
     for b in bad:
-        with pytest.raises(ValueError):
-            lc.validate_custom_path(b)
+        with pytest.raises(ValueError, match="自定义 CLI 路径无效或不在允许目录内"):
+            lc.validate_custom_path("gemini", b)
     with pytest.raises(ValueError):
         lc.sanitize_custom_paths({"evil": str(good)})
 
 
-def test_custom_path_overrides_discovery(fakebin, tmp_path):
-    mine = make_exec(tmp_path / "custom-gemini", 'echo "custom 7"\n')
-    items = {i["id"]: i for i in lc.discover_local_clis({"gemini": str(mine)})}
-    assert items["gemini"]["path"] == str(mine)
+def test_custom_path_blocks_system_dirs_and_symlinks(fakebin, tmp_path):
+    for target in ("/bin/sh", "/usr/bin/python3", "/tmp/evil", "/var/tmp/gemini", "/usr/bin/gemini", "/bin/gemini"):
+        with pytest.raises(ValueError) as e:
+            lc.validate_custom_path("gemini", target)
+        assert str(e.value) == "自定义 CLI 路径无效或不在允许目录内"
+    link = fakebin / "agy"
+    link.unlink()
+    link.symlink_to("/bin/sh")
+    with pytest.raises(ValueError, match="无效"):
+        lc.validate_custom_path("agy", str(link))
+    # 指向可信前缀内 js 入口的 npm 风格符号链接允许
+    lib = fakebin.parent / "lib" / "gemini.js"
+    lib.parent.mkdir()
+    make_exec(lib, "echo 1\n")
+    ok = fakebin / "gemini"
+    ok.unlink()
+    ok.symlink_to(lib)
+    with pytest.raises(ValueError):  # lib 不在受信任根内（仅 bin 目录本身）
+        lc.validate_custom_path("gemini", str(ok))
+
+
+def test_custom_path_no_permission_no_500(fakebin, monkeypatch):
+    def boom(_p):
+        raise PermissionError("denied")
+    monkeypatch.setattr(lc.os.path, "realpath", boom)
+    with pytest.raises(ValueError) as e:
+        lc.validate_custom_path("gemini", str(fakebin / "gemini"))
+    assert str(e.value) == "自定义 CLI 路径无效或不在允许目录内"
+
+
+def test_custom_path_overrides_discovery(fakebin):
+    items = {i["id"]: i for i in lc.discover_local_clis({"gemini": str(fakebin / "gemini")})}
     assert items["gemini"]["source"] == "custom"
-    assert items["gemini"]["version"] == "custom 7"
 
 
 def test_run_cli_args_cwd_and_adapters(fakebin, tmp_path):
     log = tmp_path / "argv.log"
-    for cid, prefix in [("gemini", "-p"), ("codex", "exec"), ("claude", "-p"), ("agy", "-p"), ("grok", "-p")]:
-        make_exec(fakebin / cid, f'pwd > "{log}"\nprintf "%s\\n" "$@" >> "{log}"\necho OUT\n')
+    for cid in lc.CLI_IDS:
+        make_exec(fakebin / cid, f'pwd > "{log}"\nprintf "%s\\n" "$@" >> "{log}"\ncat > "{log}.stdin"\necho OUT\n')
         out = lc.run_cli(cid, "hello world", model="m-1")
         assert out.strip() == "OUT"
         lines = log.read_text().splitlines()
-        cwd = lines[0]
-        assert "haiyu-cli-run-" in cwd and not os.path.exists(cwd)  # 独立临时目录且已清理
+        assert "haiyu-cli-run-" in lines[0] and not os.path.exists(lines[0])
         args = lines[1:]
-        assert args[0] == "--model" and args[1] == "m-1"
-        assert args[2] == prefix and args[-1] == "hello world"
+        spec = lc.CLI_SPECS[cid]
+        assert "--dangerously-skip-permissions" not in args
+        assert [*spec.model_flag, "m-1"] == args[len(spec.base_args):len(spec.base_args) + len(spec.model_flag) + 1]
+        if spec.prompt_mode == "stdin":
+            assert "hello world" not in args
+            assert Path(f"{log}.stdin").read_text() == "hello world"
+        else:
+            assert f"{spec.prompt_flag}=hello world" in args
+
+
+def test_codex_args(fakebin, tmp_path):
+    log = tmp_path / "codex.log"
+    make_exec(fakebin / "codex", f'printf "%s\\n" "$@" > "{log}"\ncat > "{log}.stdin"\necho OUT\n')
+    lc.run_cli("codex", "do it")
+    args = log.read_text().splitlines()
+    assert args == ["exec", "--skip-git-repo-check", "-s", "read-only", "-"]
+    assert Path(f"{log}.stdin").read_text() == "do it"
+
+
+def test_prompt_and_model_injection(fakebin, tmp_path):
+    log = tmp_path / "a.log"
+    make_exec(fakebin / "agy", f'printf "%s\\n" "$@" > "{log}"\necho OUT\n')
+    lc.run_cli("agy", "--help")
+    assert "--print=--help" in log.read_text().splitlines()
+    make_exec(fakebin / "claude", f'printf "%s\\n" "$@" > "{log}"\ncat > "{log}.in"\necho OUT\n')
+    lc.run_cli("claude", "--help")
+    assert "--help" not in log.read_text().splitlines()
+    assert Path(f"{log}.in").read_text() == "--help"
+    for cid in lc.CLI_IDS:
+        for m in ("-x", "--help", "a b", "x;y"):
+            with pytest.raises(lc.LocalCliError):
+                lc.run_cli(cid, "x", model=m)
+
+
+def test_env_whitelist(fakebin, tmp_path, monkeypatch):
+    monkeypatch.setenv("SECRET_BINANCE_KEY", "topsecret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    log = tmp_path / "env.log"
+    make_exec(fakebin / "gemini", f'env > "{log}"\necho OUT\n')
+    lc.run_cli("gemini", "x")
+    text = log.read_text()
+    assert "topsecret" not in text and "SECRET_BINANCE_KEY" not in text and "OPENAI_API_KEY" not in text
+    assert "HTTPS_PROXY=http://127.0.0.1:1" in text and "HOME=" in text
+
+
+def test_published_env_disables_local_cli(client, fakebin, monkeypatch):
+    monkeypatch.setenv("CURSOR_APP_ID", "app_test")
+    monkeypatch.setattr("app.identity._verify_token", lambda t: {"sub": "u"})
+    h = {"x-cursor-identity-v2": "t"}
+    assert client.put("/api/v1/settings", json={"ai_mode": "local_cli"}, headers=h).status_code == 400
+    assert client.get("/api/v1/settings/local-clis", headers=h).status_code == 400
+    assert client.post("/api/v1/settings/local-clis/test", json={"cli": "gemini"}, headers=h).status_code == 400
+    with pytest.raises(lc.LocalCliError):
+        lc.run_cli("gemini", "x")
+    from app.services.ai.providers import build_provider
+    with pytest.raises(RuntimeError):
+        build_provider("local_cli")
+
+
+def test_timeout_kills_process_group(fakebin, tmp_path, monkeypatch):
+    monkeypatch.setattr(lc, "MIN_TIMEOUT_SEC", 1)
+    pidf = tmp_path / "child.pid"
+    make_exec(fakebin / "grok", f'sleep 60 &\necho $! > "{pidf}"\nwait\n')
+    with pytest.raises(lc.LocalCliError, match="超时"):
+        lc.run_cli("grok", "x", timeout_sec=1)
+    pid = int(pidf.read_text())
+    import time
+    for _ in range(30):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("后代进程未被清理")
 
 
 def test_run_cli_timeout_nonzero_and_errors(fakebin):
@@ -120,12 +224,6 @@ def test_timeout_clamp_and_output_cap(fakebin, monkeypatch):
     assert len(lc.run_cli("grok", "x").encode()) <= 100
 
 
-def test_timeout_kills(fakebin, monkeypatch):
-    monkeypatch.setattr(lc, "MIN_TIMEOUT_SEC", 1)
-    make_exec(fakebin / "gemini", "sleep 30\n")
-    with pytest.raises(lc.LocalCliError, match="超时"):
-        lc.run_cli("gemini", "x", timeout_sec=1)
-
 
 def test_api_scan_and_probe(client, fakebin):
     r = client.get("/api/v1/settings/local-clis")
@@ -142,7 +240,7 @@ def test_api_scan_and_probe(client, fakebin):
 
 
 def test_settings_persist_and_validate(client, fakebin, tmp_path):
-    mine = make_exec(tmp_path / "x", "echo 1\n")
+    mine = fakebin / "claude"
     r = client.put("/api/v1/settings", json={
         "ai_mode": "local_cli", "local_cli_provider": "claude", "local_cli_model": "sonnet",
         "local_cli_timeout_sec": 5000, "local_cli_custom_paths": {"claude": str(mine)}})

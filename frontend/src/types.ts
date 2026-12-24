@@ -518,6 +518,119 @@ export interface FollowupWorkbench {
   compliance: { auto_send: boolean; note: string };
 }
 
+export interface InquiryRisk {
+  code: string;
+  label: string;
+  detail?: string;
+}
+
+export interface InquiryParsed {
+  buyer_company?: string;
+  buyer_country?: string;
+  buyer_email?: string;
+  product?: string;
+  specs?: string;
+  quantity?: number | null;
+  target_price_usd?: number | null;
+  incoterm?: string;
+  lead_time?: string;
+  certifications?: string;
+  packaging?: string;
+  payment_terms?: string;
+  risks?: InquiryRisk[];
+  missing_fields?: string[];
+  parse_engine?: string;
+  parse_label?: string;
+  moq_check?: { moq?: number | null; quantity?: number | null; below_moq?: boolean; detail?: string };
+}
+
+export interface InquiryRecord {
+  id: number;
+  raw_text: string;
+  parsed?: InquiryParsed;
+  risks?: InquiryRisk[];
+  parse_label?: string;
+  workflow_run_id?: string;
+  status?: string;
+}
+
+export interface CostCalcResult {
+  quoted_usd: Record<string, number>;
+  breakeven_usd: Record<string, number>;
+  order_amount_usd: Record<string, number>;
+  quote_term: string;
+  quoted_unit_usd: number;
+  cost_base_cny: Record<string, number>;
+  order: {
+    revenue_cny: number;
+    revenue_usd: number;
+    cost_cny: number;
+    profit_cny: number;
+    profit_usd: number;
+    sales_margin: number;
+    markup_rate: number;
+  };
+  reverse?: {
+    target_price_usd: number;
+    sales_margin: number;
+    markup_rate: number;
+    profit_cny: number;
+  } | null;
+  min_margin_rate: number;
+  below_margin_floor: boolean;
+  below_breakeven: boolean;
+  warnings: string[];
+  inputs?: Record<string, unknown>;
+}
+
+export interface QuoteDraft {
+  id: number;
+  inquiry_id?: number | null;
+  workflow_run_id?: string | null;
+  calc?: CostCalcResult;
+  quote?: Record<string, unknown>;
+  reply_subject?: string;
+  reply_body_en?: string;
+  reply_body_zh?: string;
+  review_result?: {
+    decision?: string;
+    summary?: string;
+    flags?: ReviewFlag[];
+    review_label?: string;
+    blocked?: boolean;
+  };
+  review_label?: string;
+  status?: string;
+  requires_human_gate?: boolean;
+  auto_send?: boolean;
+}
+
+export interface InquiryOverview {
+  profile: Profile | null;
+  settings: Record<string, unknown>;
+  sample_inquiry: string;
+  inquiries: InquiryRecord[];
+  drafts: QuoteDraft[];
+  latest_draft: QuoteDraft | null;
+  auto_send: boolean;
+  review_label?: string;
+}
+
+export interface InquiryParseResult {
+  inquiry: InquiryRecord;
+  parsed: InquiryParsed;
+  workflow_run_id: string;
+  auto_send: boolean;
+}
+
+export interface QuoteGenerateResult {
+  draft: QuoteDraft;
+  inquiry: InquiryRecord;
+  calc: CostCalcResult;
+  review: QuoteDraft["review_result"];
+  auto_send: boolean;
+}
+
 export interface PrepareResult {
   job_id: number;
   node: string;
