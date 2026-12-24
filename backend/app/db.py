@@ -326,10 +326,13 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
 
 
 def connect() -> sqlite3.Connection:
+    from .config import harden_data_permissions
+
     conn = sqlite3.connect(db_path(), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    harden_data_permissions()
     return conn
 
 
@@ -344,6 +347,9 @@ def get_conn() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+        from .config import harden_data_permissions
+
+        harden_data_permissions()
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

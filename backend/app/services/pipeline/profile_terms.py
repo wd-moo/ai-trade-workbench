@@ -53,6 +53,19 @@ STOPWORDS = {
     "lines",
 }
 
+GENERIC_PRODUCT_WORDS = {
+    "air",
+    "water",
+    "sea",
+    "land",
+    "shipping",
+    "freight",
+    "sample",
+    "samples",
+    "catalog",
+    "catalogue",
+}
+
 GENERIC_BUYER_WORDS = (
     "wholesale",
     "wholesaler",
@@ -188,6 +201,8 @@ def _unique_terms(chunks: list[str], *, drop_buyer_words: bool) -> list[str]:
             if token in STOPWORDS:
                 continue
             if drop_buyer_words and token in buyer:
+                continue
+            if drop_buyer_words and token in GENERIC_PRODUCT_WORDS:
                 continue
             if token not in seen:
                 seen.add(token)

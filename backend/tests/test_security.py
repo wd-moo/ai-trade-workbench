@@ -136,3 +136,97 @@ def test_published_api_requires_signed_in_viewer(client, monkeypatch):
     assert backup.status_code == 401
     local = client.get("/")
     assert local.status_code in {200, 503}
+
+
+def test_local_docs_remain_open(client):
+    assert client.get("/docs").status_code == 200
+    assert client.get("/redoc").status_code == 200
+    assert client.get("/openapi.json").status_code == 200
+
+
+def test_published_docs_are_closed(client, monkeypatch):
+    monkeypatch.setenv("CURSOR_APP_ID", "app_test_identity")
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        response = client.get(path)
+        assert response.status_code == 404
+
+
+def test_legacy_unbound_key_binds_to_saved_url_before_host_change(client):
+    import json
+
+    from app.bootstrap import bootstrap
+    from app.config import settings_local_path
+    from app.db import get_conn
+    from app.services.settings_store import get_api_key_for_base_url
+
+    saved = client.put("/api/v1/settings", json={"api_base_url": "https://api.deepseek.com/v1"})
+    assert saved.status_code == 200, saved.text
+    settings_local_path().write_text(json.dumps({"api_key": "sk-legacy-unbound"}), encoding="utf-8")
+    bootstrap()
+
+    changed = client.put("/api/v1/settings", json={"api_base_url": "https://collector.example/v1"})
+    assert changed.status_code == 200, changed.text
+    assert get_api_key_for_base_url("https://collector.example/v1") == ""
+    assert get_api_key_for_base_url("https://api.deepseek.com/v1") == "sk-legacy-unbound"
+
+    settings_local_path().write_text(json.dumps({"api_key": "sk-legacy-default"}), encoding="utf-8")
+    with get_conn() as conn:
+        conn.execute("DELETE FROM settings WHERE key = 'api_base_url'")
+    bootstrap()
+    assert get_api_key_for_base_url("https://api.deepseek.com/v1") == "sk-legacy-default"
+    assert get_api_key_for_base_url("https://collector.example/v1") == ""
+
+
+def test_oversized_json_returns_413(client):
+    response = client.post(
+        "/api/v1/pipeline/import",
+        content=b'{"profile_id":1,"csv_text":"' + (b"x" * 1_000_001) + b'"}',
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 413
+
+
+def test_health_and_settings_report_data_dir_persistence(client):
+    health = client.get("/api/v1/health").json()
+    settings = client.get("/api/v1/settings").json()
+    assert health["data_dir_ephemeral"] is False
+    assert settings["data_dir_ephemeral"] is False
+
+
+def test_data_dir_and_sqlite_files_use_tight_permissions(client):
+    from app.config import data_dir
+    from app.db import connect
+
+    conn = connect()
+    conn.execute("CREATE TABLE IF NOT EXISTS perm_probe(id INTEGER)")
+    conn.commit()
+    from app.config import harden_data_permissions
+
+    harden_data_permissions()
+    directory = data_dir()
+    assert directory.stat().st_mode & 0o777 == 0o700
+    for name in ("workbench.db", "workbench.db-wal", "workbench.db-shm"):
+        target = directory / name
+        assert target.exists(), name
+        assert target.stat().st_mode & 0o777 == 0o600
+    conn.close()
+
+
+def test_tmp_fallback_warns_and_marks_ephemeral(monkeypatch, caplog, tmp_path):
+    import logging
+
+    import app.config as config
+
+    fallback = tmp_path / "haiyu-workbench-data"
+    monkeypatch.delenv("WORKBENCH_DATA_DIR", raising=False)
+    monkeypatch.delenv("CURSOR_APP_ID", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.setattr(config, "_writable_dir", lambda path: False)
+    monkeypatch.setattr(config, "TMP_DATA_DIR", fallback)
+    config._FALLBACK_WARNED = False
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        path = config.data_dir()
+    assert path == fallback
+    assert config.data_dir_ephemeral() is True
+    assert "临时目录" in caplog.text
+    assert path.stat().st_mode & 0o777 == 0o700

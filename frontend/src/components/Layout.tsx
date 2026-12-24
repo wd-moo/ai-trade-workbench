@@ -194,6 +194,11 @@ export default function Layout() {
           </div>
         ) : null}
         <div className="console-content">
+          {dash?.data_dir_ephemeral ? (
+            <div className="flash-bar">
+              <div className="error">当前数据保存在临时目录，重启后会丢失</div>
+            </div>
+          ) : null}
           <Outlet context={outletContext} />
         </div>
       </div>

@@ -13,7 +13,10 @@ from fastapi.staticfiles import StaticFiles
 from .api import ai_nodes, dashboard, pipeline, profiles, settings
 from .bootstrap import bootstrap
 from .config import APP_NAME, APP_VERSION, FRONTEND_DIST
-from .identity import require_request_viewer
+from .identity import published_host, require_request_viewer
+
+MAX_JSON_BODY_BYTES = 1_000_000
+DOC_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
 
 bootstrap()
 
@@ -43,8 +46,24 @@ app.include_router(pipeline.router)
 
 
 @app.middleware("http")
+async def limit_json_body(request: Request, call_next):
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > MAX_JSON_BODY_BYTES:
+            return JSONResponse({"detail": "请求内容过大"}, status_code=413)
+        body = await request.body()
+        if len(body) > MAX_JSON_BODY_BYTES:
+            return JSONResponse({"detail": "请求内容过大"}, status_code=413)
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def require_api_viewer(request: Request, call_next):
-    if request.url.path.startswith("/api/"):
+    path = request.url.path
+    if published_host() and path in DOC_PATHS:
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    if path.startswith("/api/"):
         try:
             require_request_viewer(request)
         except HTTPException as exc:

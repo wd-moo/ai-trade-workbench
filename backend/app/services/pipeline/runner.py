@@ -19,7 +19,7 @@ from .safe_url import normalize_public_website
 from .filters import classify_lead
 from .llm import complete_json, llm_available, outreach_prompt, research_prompt, review_prompt
 from .outreach import build_drafts, conflict_hits
-from .profile_terms import product_label, product_match_terms
+from .profile_terms import GENERIC_PRODUCT_WORDS, product_label, product_match_terms
 from .review import review_draft
 from .scoring import research_and_score
 from .search import search_public_web
@@ -802,8 +802,37 @@ def _merge_draft(base: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
         if model.get(key):
             merged[key] = model[key]
     if isinstance(model.get("follow_ups"), list) and len(model["follow_ups"]) >= 3:
-        merged["follow_ups"] = model["follow_ups"]
+        normalized = _normalize_follow_ups(model["follow_ups"])
+        merged["follow_ups"] = normalized if normalized else base.get("follow_ups")
     return merged
+
+
+def _normalize_follow_ups(items: list[Any]) -> list[dict[str, Any]]:
+    offsets = {1: 3, 2: 7, 3: 14}
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(items[:3], start=1):
+        if not isinstance(item, dict):
+            return []
+        row = dict(item)
+        try:
+            round_no = int(row.get("round"))
+        except (TypeError, ValueError):
+            round_no = index
+        if round_no not in {1, 2, 3}:
+            round_no = index
+        row["round"] = round_no
+        try:
+            offset = int(row.get("offset_days"))
+        except (TypeError, ValueError):
+            offset = offsets[round_no]
+        row["offset_days"] = offset or offsets[round_no]
+        normalized.append(row)
+    rounds = [int(item["round"]) for item in normalized]
+    if sorted(rounds) != [1, 2, 3]:
+        for index, item in enumerate(normalized, start=1):
+            item["round"] = index
+            item["offset_days"] = offsets[index]
+    return normalized
 
 
 def _followup_blob(item: dict[str, Any]) -> str:
@@ -821,7 +850,11 @@ def _followups_match_profile(draft: dict[str, Any], profile: dict[str, Any]) -> 
     if len(follow_ups) < 3:
         return False, "回退模板：模型跟进信不足 3 封"
     product = product_label(profile).lower()
-    terms = [term for term in product_match_terms(profile) if len(term) >= 4]
+    terms = [
+        term
+        for term in product_match_terms(profile)
+        if len(term) >= 4 and term.lower() not in GENERIC_PRODUCT_WORDS
+    ]
     mentioned_product = False
     for item in follow_ups:
         blob = _followup_blob(item)

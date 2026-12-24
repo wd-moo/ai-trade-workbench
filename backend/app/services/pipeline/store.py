@@ -275,7 +275,15 @@ def save_drafts(lead_id: int, contact_id: int | None, draft: dict[str, Any], gen
             ),
         )
         base_id = int(cur.lastrowid)
-        for item in draft.get("follow_ups") or []:
+        for index, item in enumerate(draft.get("follow_ups") or [], start=1):
+            round_no = item.get("round")
+            try:
+                round_no = int(round_no)
+            except (TypeError, ValueError):
+                round_no = index
+            if round_no not in {1, 2, 3}:
+                round_no = index
+            offset_days = item.get("offset_days") or {1: 3, 2: 7, 3: 14}[round_no]
             follow = conn.execute(
                 """
                 INSERT INTO email_drafts (
@@ -286,7 +294,7 @@ def save_drafts(lead_id: int, contact_id: int | None, draft: dict[str, Any], gen
                 (
                     lead_id,
                     contact_id,
-                    item.get("round"),
+                    round_no,
                     item.get("subject"),
                     item.get("body_en"),
                     item.get("body_zh"),
@@ -304,8 +312,8 @@ def save_drafts(lead_id: int, contact_id: int | None, draft: dict[str, Any], gen
                 (
                     lead_id,
                     base_id,
-                    item.get("round"),
-                    item.get("offset_days"),
+                    round_no,
+                    offset_days,
                     int(follow.lastrowid),
                     stamp,
                 ),

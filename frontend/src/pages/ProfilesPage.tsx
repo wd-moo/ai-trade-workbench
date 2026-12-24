@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import { safeHttpUrl } from "../safeUrl";
 import type {
   Certification,
   ExclusionRules,
@@ -175,7 +176,8 @@ export default function ProfilesPage() {
       await navigator.clipboard.writeText(result.prompt);
       const target =
         result.web_ai_targets.find((t) => t.id === webAiId) || result.selected_web_ai;
-      if (target?.url) window.open(target.url, "_blank", "noopener,noreferrer");
+      const openUrl = safeHttpUrl(target?.url);
+      if (openUrl) window.open(openUrl, "_blank", "noopener,noreferrer");
       setOk("提示词已复制。请在打开的网页 AI 中粘贴，再把返回的 JSON 贴回下方。");
     } catch (err) {
       setError((err as Error).message);

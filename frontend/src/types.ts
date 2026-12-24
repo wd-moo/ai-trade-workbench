@@ -125,6 +125,7 @@ export interface Dashboard {
   profile_count: number;
   follow_up_due_today: number;
   ai_mode: string;
+  data_dir_ephemeral?: boolean;
   compliance: { auto_send: boolean; note: string };
 }
 
