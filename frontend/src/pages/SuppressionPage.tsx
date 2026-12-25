@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import ProfileContextBar from "../components/ProfileContextBar";
 import type { SuppressionEntry } from "../types";
 
 type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
@@ -94,6 +95,7 @@ export default function SuppressionPage() {
       </div>
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
+      <ProfileContextBar />
       <div className="card">
         <div className="grid-3">
           <label className="field">

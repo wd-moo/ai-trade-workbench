@@ -71,8 +71,10 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  listLocalClis: () =>
-    request<import("./types").LocalCliScan>("/api/v1/settings/local-clis"),
+  listLocalClis: (refresh = false) =>
+    request<import("./types").LocalCliScan>(
+      refresh ? "/api/v1/settings/local-clis?refresh=true" : "/api/v1/settings/local-clis",
+    ),
   testLocalCli: (cli: string, model?: string) =>
     request<import("./types").LocalCliTestResult>("/api/v1/settings/local-clis/test", {
       method: "POST",
@@ -102,9 +104,12 @@ export const api = {
       `/api/v1/ai-nodes/${node}/execute`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
-  pipelineOverview: (runId?: string) =>
+  pipelineOverview: (runId?: string, profileId?: number | null) =>
     request<import("./types").PipelineOverview>(
-      runId ? `/api/v1/pipeline/overview?run_id=${encodeURIComponent(runId)}` : "/api/v1/pipeline/overview",
+      `/api/v1/pipeline/overview${queryString({
+        run_id: runId,
+        profile_id: profileId != null ? String(profileId) : undefined,
+      })}`,
     ),
   runPipeline: (payload: Record<string, unknown>) =>
     request<{ stats: import("./types").PipelineStats; run: import("./types").WorkflowRun }>(
@@ -191,7 +196,8 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
-  crmOverview: () => request<import("./types").CrmOverview>("/api/v1/crm/overview"),
+  crmOverview: (params: Record<string, string | undefined> = {}) =>
+    request<import("./types").CrmOverview>(`/api/v1/crm/overview${queryString(params)}`),
   importCrmLeads: () =>
     request<{ created: number; skipped: number; ineligible: number; auto_send: boolean }>(
       "/api/v1/crm/import-leads",

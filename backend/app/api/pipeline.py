@@ -68,6 +68,7 @@ class StepRequest(BaseModel):
     urls: list[str] = Field(default_factory=list)
     csv_text: str | None = None
     rows: list[dict[str, Any]] = Field(default_factory=list)
+    use_keyword_search: bool = False
     channel: str | None = None
     run_id: str | None = None
     lead_ids: list[int] = Field(default_factory=list)
@@ -128,6 +129,17 @@ def _resolve_run_profile(profile_id: int | None, keywords: list[str], target_mar
 
 
 EMPTY_INPUT_MESSAGE = "请至少输入关键词、网址或 CSV 之一，再启动获客"
+
+
+def _profile_has_keywords(profile: dict[str, Any] | None) -> bool:
+    if not profile:
+        return False
+    for values in (profile.get("keywords") or {}).values():
+        if isinstance(values, list) and any(str(v).strip() for v in values):
+            return True
+        if isinstance(values, str) and values.strip():
+            return True
+    return False
 
 
 def _optional_profile_id(value: int | None) -> int | None:
@@ -298,9 +310,15 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
         rows = _rows_from_payload(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not payload.resume_run_id and not rows and not keywords and not payload.use_keyword_search:
-        raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
-    pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
+    if not payload.resume_run_id and not rows and not keywords:
+        if not payload.use_keyword_search:
+            raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
+        target_pid = _profile_id(payload.profile_id) if payload.profile_id else _optional_profile_id(None)
+        if target_pid is None or not _profile_has_keywords(get_profile(target_pid)):
+            raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
+        pid = target_pid
+    else:
+        pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
     try:
         if payload.resume_run_id:
             return resume_pipeline(payload.resume_run_id)
@@ -330,18 +348,36 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
         if step == "collect":
             rows = _rows_from_payload(payload)
             channel = (payload.channel or "").strip().lower()
+            use_kw = bool(payload.use_keyword_search)
             if channel == "web_search":
                 rows = []
             elif channel == "manual_url":
                 rows = [r for r in rows if r.get("acquisition_channel") == "manual_url"]
                 keywords = []
+                use_kw = False
             elif channel == "csv_import":
                 rows = [r for r in rows if r.get("acquisition_channel") == "csv_import"]
                 keywords = []
+                use_kw = False
             if not rows and not keywords:
-                raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
-            pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
-            return {"step": step, **collect_leads(pid, rows=rows, keywords=keywords or None, target_market=payload.target_market)}
+                if not use_kw:
+                    raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
+                target_pid = _profile_id(payload.profile_id) if payload.profile_id else _optional_profile_id(None)
+                if target_pid is None or not _profile_has_keywords(get_profile(target_pid)):
+                    raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
+                pid = target_pid
+            else:
+                pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
+            return {
+                "step": step,
+                **collect_leads(
+                    pid,
+                    rows=rows,
+                    keywords=keywords or None,
+                    target_market=payload.target_market,
+                    use_keyword_search=use_kw,
+                ),
+            }
         pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)
         if pid is None:
             raise HTTPException(status_code=400, detail="还没有任何线索，请先执行步骤 ① 搜集或导入线索")
@@ -435,7 +471,9 @@ def api_lead_detail(lead_id: int) -> dict[str, Any]:
 
 @router.get("/peer-review-queue")
 def api_peer_review_queue(profile_id: int | None = None) -> dict[str, Any]:
-    pid = _profile_id(profile_id)
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return {"items": [], "auto_send": False, "needs_profile": True}
     return {"items": peer_review_queue(pid), "auto_send": False}
 
 

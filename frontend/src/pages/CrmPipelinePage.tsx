@@ -4,6 +4,7 @@ import { api } from "../api";
 import ProfileContextBar from "../components/ProfileContextBar";
 import { safeHttpUrl } from "../safeUrl";
 import type { CrmCustomer, CrmCustomerDetail, CrmOverview } from "../types";
+import { CHANNEL_OPTIONS } from "./LeadPoolPage";
 
 type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
 
@@ -27,12 +28,13 @@ export default function CrmPipelinePage() {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [channel, setChannel] = useState("");
 
   async function exportAs(format: "csv" | "xlsx") {
     setExporting(true);
     setError("");
     try {
-      await api.downloadExport("crm", format);
+      await api.downloadExport("crm", format, { channel: channel || undefined });
     } catch (err) {
       setError(err instanceof Error ? err.message : "导出失败");
     } finally {
@@ -52,17 +54,20 @@ export default function CrmPipelinePage() {
     next_action_due: "",
   });
 
-  async function load() {
-    const overview = await api.crmOverview();
+  async function load(selectedChannel = channel) {
+    const overview = await api.crmOverview({ channel: selectedChannel || undefined });
     setData(overview);
   }
 
   useEffect(() => {
-    load().catch((err: Error) => setError(err.message));
+    load(channel).catch((err: Error) => setError(err.message));
     setDetail(null);
-  }, [ctx.currentProfileId, ctx.profileEpoch]);
+  }, [ctx.currentProfileId, ctx.profileEpoch, channel]);
 
-  const customers = data?.customers || [];
+  const customers = useMemo(() => {
+    const raw = data?.customers || [];
+    return channel ? raw.filter((item) => (item.acquisition_channel || "unknown") === channel) : raw;
+  }, [data, channel]);
   const funnel = data?.funnel;
 
   const grouped = useMemo(() => {
@@ -221,6 +226,25 @@ export default function CrmPipelinePage() {
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
       <ProfileContextBar />
+
+      <div className="card">
+        <div className="btn-row" style={{ alignItems: "flex-end" }}>
+          <label className="field">
+            <span>获客途径</span>
+            <select value={channel} onChange={(e) => setChannel(e.target.value)}>
+              <option value="">全部途径</option>
+              {CHANNEL_OPTIONS.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="muted" style={{ paddingBottom: 8 }}>
+            当前显示 {customers.length} 家客户；导出 CSV / Excel 同步按所选获客途径过滤。
+          </span>
+        </div>
+      </div>
 
       {funnel ? (
         <div className="stat-grid crm-funnel-stats">

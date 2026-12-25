@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 type Props = {
   title: string;
@@ -8,8 +8,22 @@ type Props = {
 };
 
 export default function CollapsibleSection({ title, summary, defaultOpen = false, children }: Props) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  useEffect(() => {
+    setOpen(defaultOpen);
+  }, [defaultOpen]);
+
   return (
-    <details className="card collapsible" open={defaultOpen}>
+    <details
+      className="card collapsible"
+      open={open}
+      onToggle={(event) => {
+        if (event.target === event.currentTarget) {
+          setOpen(event.currentTarget.open);
+        }
+      }}
+    >
       <summary>
         <span className="collapsible-title">{title}</span>
         {summary ? <span className="collapsible-summary">{summary}</span> : null}

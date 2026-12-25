@@ -351,6 +351,49 @@ def funnel_stats(profile_id: int, workspace_id: str = "default") -> dict[str, An
     }
 
 
+def empty_funnel_stats() -> dict[str, Any]:
+    counts = {stage: 0 for stage in STAGES}
+    amounts = {stage: 0.0 for stage in STAGES}
+    conversions = [
+        {
+            "from": stage,
+            "to": FUNNEL_ORDER[index + 1],
+            "from_label": STAGE_LABELS[stage],
+            "to_label": STAGE_LABELS[FUNNEL_ORDER[index + 1]],
+            "rate": 0.0,
+        }
+        for index, stage in enumerate(FUNNEL_ORDER[:-1])
+    ]
+    return {
+        "total": 0,
+        "counts": counts,
+        "amounts": amounts,
+        "stages": [
+            {"stage": stage, "label": STAGE_LABELS[stage], "count": 0, "amount_usd": 0.0}
+            for stage in STAGES
+        ],
+        "conversions": conversions,
+        "won_rate": 0.0,
+        "expected_amount_usd": 0.0,
+        "overdue": [],
+        "overdue_count": 0,
+        "auto_send": False,
+    }
+
+
+def empty_overview() -> dict[str, Any]:
+    return {
+        "profile": None,
+        "customers": [],
+        "funnel": empty_funnel_stats(),
+        "needs_profile": True,
+        "compliance": {
+            "auto_send": False,
+            "note": "客户跟单只记录阶段与草稿，系统不会发送任何邮件。",
+        },
+    }
+
+
 def overview(profile_id: int) -> dict[str, Any]:
     profile = get_profile(profile_id)
     return {

@@ -194,11 +194,12 @@ export default function ProfilesPage() {
     setBusy(true);
     setError("");
     try {
+      const mode = settings?.ai_mode === "local_cli" ? "local_cli" : "B";
       const result = await api.executeNode("sourcing", {
         profile_id: current.id,
-        mode: settings?.ai_mode || "B",
+        mode,
       });
-      setOk("已通过兼容 API 生成并写回买家画像");
+      setOk(mode === "local_cli" ? "已通过本机 CLI 生成并写回买家画像" : "已通过兼容 API 生成并写回买家画像");
       if (result.applied.profile) await reload(result.applied.profile.id);
     } catch (err) {
       setError((err as Error).message);
@@ -285,9 +286,9 @@ export default function ProfilesPage() {
           <button className="primary" onClick={prepareSourcing} disabled={busy || !current}>
             复制提示词并打开网页 AI
           </button>
-          {settings?.ai_mode === "B" ? (
+          {settings?.ai_mode === "B" || settings?.ai_mode === "local_cli" ? (
             <button className="navy" onClick={executeSourcing} disabled={busy || !current}>
-              使用兼容 API 直接生成
+              {settings?.ai_mode === "local_cli" ? "使用本机 CLI 直接生成" : "使用兼容 API 直接生成"}
             </button>
           ) : null}
         </div>

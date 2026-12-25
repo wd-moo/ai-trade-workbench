@@ -44,9 +44,9 @@ export default function SettingsPage() {
   const clis = scan?.items || [];
   const [cliTests, setCliTests] = useState<Record<string, LocalCliTestResult | "running">>({});
 
-  async function scanClis() {
+  async function scanClis(refresh = false) {
     try {
-      setScan(await api.listLocalClis());
+      setScan(await api.listLocalClis(refresh));
     } catch (err) {
       setError((err as Error).message);
     }
@@ -73,7 +73,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     reload().catch((err: Error) => setError(err.message));
-    scanClis();
+    scanClis(false);
   }, []);
 
   if (!settings) {
@@ -179,10 +179,13 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      <div className="card">
-        <h3>本机 AI CLI（推荐 · 优先本地订阅）</h3>
+      <CollapsibleSection
+        title="本机 AI CLI（推荐 · 优先本地订阅）"
+        summary="Gemini / Codex / Claude / Grok 本地订阅"
+        defaultOpen={settings.ai_mode === "local_cli"}
+      >
         <div className="btn-row" style={{ marginBottom: 10 }}>
-          <button onClick={scanClis}>重新扫描本机 CLI</button>
+          <button onClick={() => scanClis(true)}>重新扫描本机 CLI</button>
           <button
             className={settings.ai_mode === "local_cli" ? "primary" : ""}
             onClick={() => save({ ai_mode: "local_cli" })}
@@ -279,9 +282,13 @@ export default function SettingsPage() {
             ))}
           </ul>
         </CollapsibleSection>
-      </div>
+      </CollapsibleSection>
 
-      <CollapsibleSection title="网页 AI 快捷入口" summary="模式 A 使用的网页 AI 网址">
+      <CollapsibleSection
+        title="网页 AI 快捷入口"
+        summary="模式 A 使用的网页 AI 网址"
+        defaultOpen={settings.ai_mode === "A"}
+      >
         <table className="table">
           <thead>
             <tr>
@@ -323,7 +330,11 @@ export default function SettingsPage() {
         </button>
       </CollapsibleSection>
 
-      <CollapsibleSection title="OpenAI 兼容 API" summary="模式 B：Base URL / 模型 / Key">
+      <CollapsibleSection
+        title="OpenAI 兼容 API"
+        summary="模式 B：Base URL / 模型 / Key"
+        defaultOpen={settings.ai_mode === "B"}
+      >
         <div className="grid-2">
           <label className="field">
             <span>Base URL</span>
@@ -362,7 +373,11 @@ export default function SettingsPage() {
         </div>
       </CollapsibleSection>
 
-      <CollapsibleSection title="模式 C 占位" summary="预留，当前不调用">
+      <CollapsibleSection
+        title="模式 C 占位"
+        summary="预留，当前不调用"
+        defaultOpen={settings.ai_mode === "C"}
+      >
         <div className="grid-2">
           <label className="field">
             <span>CLI 名称</span>

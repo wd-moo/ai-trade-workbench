@@ -7,6 +7,7 @@ import io
 from typing import Any
 
 from ...timeutil import today_iso
+from ..export import safe_cell
 from ..profiles import get_profile
 from .followups import (
     decide_followup_draft,
@@ -98,6 +99,22 @@ def serialize_sample(sample: dict[str, Any], profile_id: int) -> dict[str, Any]:
     item["auto_send"] = False
     item["product_mismatch_warning"] = sample_product_warning(str(sample.get("sample_name") or ""), get_profile(profile_id))
     return item
+
+
+def empty_sample_board() -> dict[str, Any]:
+    return {
+        "items": [],
+        "drafts": [],
+        "carriers": list(CARRIERS),
+        "payers": list(PAYERS),
+        "statuses": [{"value": key, "label": SAMPLE_STATUS_LABELS[key]} for key in SAMPLE_STATUSES],
+        "auto_send": False,
+        "needs_profile": True,
+        "compliance": {
+            "auto_send": False,
+            "note": "样品回访只生成英文草稿，须人工确认后导出，系统不会自动发信。",
+        },
+    }
 
 
 def list_sample_board(profile_id: int) -> dict[str, Any]:
@@ -222,10 +239,7 @@ def review_queue(profile_id: int) -> dict[str, Any]:
 
 
 def csv_safe(value: Any) -> str:
-    text = "" if value is None else str(value)
-    if text[:1] in {"=", "+", "-", "@", "\t"}:
-        return "'" + text
-    return text
+    return safe_cell(value)
 
 
 def _export_flag(draft: dict[str, Any]) -> tuple[str, str]:

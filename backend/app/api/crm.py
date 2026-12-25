@@ -14,6 +14,7 @@ from ..services.crm.customers import (
     change_stage,
     create_manual_customer,
     customer_detail,
+    empty_overview,
     import_eligible_leads,
     overview,
     patch_customer,
@@ -21,6 +22,7 @@ from ..services.crm.customers import (
 from ..services.crm.samples import (
     apply_draft_action,
     create_sample,
+    empty_sample_board,
     export_followup_csv,
     list_sample_board,
     mark_sample_status,
@@ -132,6 +134,15 @@ def _profile_id(value: int | None = None) -> int:
     return int(pid)
 
 
+def _optional_profile_id(value: int | None = None) -> int | None:
+    try:
+        return _profile_id(value)
+    except HTTPException as exc:
+        if exc.status_code == 400:
+            return None
+        raise
+
+
 def _current_write_profile_id(explicit: int | None = None) -> int:
     current = _profile_id(None)
     if explicit is not None and int(explicit) != int(current):
@@ -158,9 +169,16 @@ def _public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 @router.get("/overview")
-def api_crm_overview(profile_id: int | None = None) -> dict[str, Any]:
-    data = overview(_profile_id(profile_id))
-    data["customers"] = _public(_enrich_customers(data.get("customers") or []))
+def api_crm_overview(profile_id: int | None = None, channel: str | None = None) -> dict[str, Any]:
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return empty_overview()
+    data = overview(pid)
+    enriched = _enrich_customers(data.get("customers") or [])
+    if channel:
+        wanted = normalize_channel(channel)
+        enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
+    data["customers"] = _public(enriched)
     return data
 
 
@@ -170,9 +188,17 @@ def api_import_leads(profile_id: int | None = None) -> dict[str, Any]:
 
 
 @router.get("/customers")
-def api_list_customers(profile_id: int | None = None) -> dict[str, Any]:
-    data = overview(_profile_id(profile_id))
-    data["customers"] = _public(_enrich_customers(data.get("customers") or []))
+def api_list_customers(profile_id: int | None = None, channel: str | None = None) -> dict[str, Any]:
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        empty = empty_overview()
+        return {"items": [], "funnel": empty["funnel"], "auto_send": False, "needs_profile": True}
+    data = overview(pid)
+    enriched = _enrich_customers(data.get("customers") or [])
+    if channel:
+        wanted = normalize_channel(channel)
+        enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
+    data["customers"] = _public(enriched)
     return {"items": data["customers"], "funnel": data["funnel"], "auto_send": False}
 
 
@@ -186,7 +212,8 @@ def api_export_customers(
     stage: str | None = None,
     run_id: str | None = None,
 ):
-    items = _enrich_customers(overview(_profile_id(profile_id)).get("customers") or [])
+    pid = _optional_profile_id(profile_id)
+    items = _enrich_customers(overview(pid).get("customers") or []) if pid is not None else []
     wanted_stage = stage or status
     rows = []
     for item in items:
@@ -273,7 +300,10 @@ def api_add_note(customer_id: int, payload: NoteCreate, profile_id: int | None =
 
 @router.get("/samples")
 def api_list_samples(profile_id: int | None = None) -> dict[str, Any]:
-    return list_sample_board(_profile_id(profile_id))
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return empty_sample_board()
+    return list_sample_board(pid)
 
 
 @router.post("/samples")
@@ -302,7 +332,10 @@ def api_sample_status(sample_id: int, payload: SampleStatus, profile_id: int | N
 
 @router.get("/sample-drafts")
 def api_sample_drafts(profile_id: int | None = None) -> dict[str, Any]:
-    return review_queue(_profile_id(profile_id))
+    pid = _optional_profile_id(profile_id)
+    if pid is None:
+        return {"items": [], "auto_send": False, "review_label": "规则初审", "needs_profile": True}
+    return review_queue(pid)
 
 
 @router.get("/sample-drafts/export.csv")

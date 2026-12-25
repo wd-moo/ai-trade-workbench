@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import ProfileContextBar from "../components/ProfileContextBar";
 import type { CrmCustomer, Profile, SampleBoard, SampleFollowupDraft } from "../types";
 
 type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
@@ -203,6 +204,7 @@ export default function SamplesPage() {
       </div>
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
+      <ProfileContextBar />
 
       <div className="card">
         <h3>新建样品单</h3>

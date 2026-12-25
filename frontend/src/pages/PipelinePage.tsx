@@ -4,9 +4,10 @@ import { api } from "../api";
 import CollapsibleSection from "../components/CollapsibleSection";
 import ProfileContextBar from "../components/ProfileContextBar";
 import { safeHttpUrl } from "../safeUrl";
-import type { AcquisitionChannel, PipelineOverview, StepResult } from "../types";
+import type { AcquisitionChannel, PipelineOverview, Profile, StepResult } from "../types";
 
 type Ctx = {
+  profiles?: Profile[];
   currentProfileId?: number | null;
   profileEpoch?: number;
   openCreateCategory?: () => void;
@@ -55,20 +56,66 @@ export default function PipelinePage() {
   const [runScope, setRunScope] = useState("latest");
   const [steps, setSteps] = useState<Record<string, StepState>>({});
 
-  async function load(scope = runScope) {
-    setData(await api.pipelineOverview(scope === "latest" ? undefined : scope));
+  async function load(scope = runScope, profileId = linked) {
+    setData(await api.pipelineOverview(scope === "latest" ? undefined : scope, profileId));
+  }
+
+  function selectLinked(next: number | null) {
+    setLinked(next);
+    setRunScope("latest");
+    setData(null);
+    setSteps({});
+    setError("");
+    setMessage("");
   }
 
   useEffect(() => {
-    load().catch((err: Error) => setError(err.message));
-  }, [ctx.currentProfileId, ctx.profileEpoch, runScope]);
+    let cancelled = false;
+    api
+      .pipelineOverview(runScope === "latest" ? undefined : runScope, linked)
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err: Error) => {
+        if (!cancelled) setError(err.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx.currentProfileId, ctx.profileEpoch, linked, runScope]);
 
   useEffect(() => {
     api.pipelineChannels().then((r) => setChannels(r.items)).catch(() => undefined);
   }, []);
 
-  const hasInput = Boolean(keywords.trim() || urls.trim() || csvText.trim());
-  const emptyMsg = "请至少输入关键词、网址或 CSV 之一，再启动获客";
+  const linkedProfile =
+    linked !== null
+      ? (data?.profile?.id === linked ? data.profile : null) ||
+        (ctx.profiles || []).find((item) => item.id === linked) ||
+        null
+      : null;
+  const linkedKeywords = linkedProfile
+    ? Object.values(linkedProfile.keywords || {})
+        .flat()
+        .map((word) => String(word || "").trim())
+        .filter(Boolean)
+    : [];
+  const hasLinkedKeywords = linkedKeywords.length > 0;
+  const hasManualInput = Boolean(keywords.trim() || urls.trim() || csvText.trim());
+  const useProfileKeywords = Boolean(
+    linked !== null && hasLinkedKeywords && !keywords.trim() && !urls.trim() && !csvText.trim(),
+  );
+  const hasInput = hasManualInput || Boolean(linked !== null && hasLinkedKeywords);
+  const emptyMsg =
+    linked !== null && !hasLinkedKeywords
+      ? "所关联的产品档案尚未配置关键词，请至少输入关键词、网址或 CSV 之一，再启动获客"
+      : "请至少输入关键词、网址或 CSV 之一，再启动获客";
+  const linkedHint =
+    linked === null
+      ? "未关联时自动使用「快速获客」工作档案，请在下方输入关键词、网址或 CSV"
+      : hasLinkedKeywords
+        ? `已关联档案含 ${linkedKeywords.length} 个关键词：留空关键词可直接用该档案关键词启动，也可手填覆盖，并应用其排除规则与卖点`
+        : "该档案尚未配置关键词，请在下方输入关键词、网址或 CSV（仍会应用该档案的排除规则与卖点）";
 
   function inputPayload() {
     return {
@@ -77,18 +124,22 @@ export default function PipelinePage() {
       target_market: market.trim() || undefined,
       urls: urls.split(/\s+/).map((item) => item.trim()).filter(Boolean),
       csv_text: csvText.trim() || undefined,
+      use_keyword_search: useProfileKeywords || undefined,
     };
   }
 
   function scopeRunId(): string | undefined {
     if (runScope === "all") return "all";
-    if (runScope === "latest") return data?.selected_run_id || undefined;
+    if (runScope === "latest") {
+      if (linked !== null && data?.profile?.id !== linked) return undefined;
+      return data?.selected_run_id || undefined;
+    }
     return runScope;
   }
 
-  async function afterRun() {
+  async function afterRun(nextScope = runScope) {
     await ctx.refreshDash?.();
-    await load();
+    await load(nextScope, linked);
   }
 
   async function runStep(key: string) {
@@ -106,8 +157,9 @@ export default function PipelinePage() {
           : { profile_id: linked ?? undefined, run_id: scopeRunId() };
       const result = await api.pipelineStep(key, payload);
       setSteps((s) => ({ ...s, [key]: { busy: false, ok: describe(key, result) } }));
-      if (key === "collect" && result.run_id) setRunScope(result.run_id);
-      await afterRun();
+      const nextScope = key === "collect" && result.run_id ? result.run_id : runScope;
+      if (nextScope !== runScope) setRunScope(nextScope);
+      await afterRun(nextScope);
     } catch (err) {
       setSteps((s) => ({ ...s, [key]: { busy: false, err: err instanceof Error ? err.message : "步骤失败" } }));
     }
@@ -129,6 +181,7 @@ export default function PipelinePage() {
         target_market: p.target_market,
         urls: p.urls,
         csv_text: p.csv_text,
+        use_keyword_search: p.use_keyword_search,
       });
       setMessage(
         `全链路已跑完：入库 ${result.stats.lead_count} 条，待确认 ${result.stats.needs_review} 条，失败隔离 ${result.stats.failed} 条。系统未发送任何邮件。`,
@@ -192,9 +245,9 @@ export default function PipelinePage() {
       <ProfileContextBar
         label="关联产品档案（精准模式，可选）"
         value={linked}
-        onSelect={setLinked}
+        onSelect={selectLinked}
         noneLabel="不关联（快速模式）"
-        hint={linked ? "将使用该档案的关键词、排除规则与卖点" : "未关联时自动使用「快速获客」工作档案"}
+        hint={linkedHint}
       />
 
       <div className="card">

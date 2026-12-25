@@ -9,15 +9,17 @@ import zipfile
 from typing import Any, Sequence
 from xml.sax.saxutils import escape
 
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_FORMULA_CHARS = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+_RAW_DANGEROUS_PREFIXES = (*_FORMULA_CHARS, "\t", "\r")
+_ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 
 
 def safe_cell(value: Any) -> str:
     if value is None:
         return ""
-    text = str(value)
-    if text.startswith(_FORMULA_PREFIXES):
+    text = _ILLEGAL_XML.sub("", str(value))
+    stripped = text.lstrip().lstrip("\ufeff")
+    if text.startswith(_RAW_DANGEROUS_PREFIXES) or stripped.startswith(_FORMULA_CHARS):
         return "'" + text
     return text
 
@@ -42,7 +44,7 @@ def _col_name(index: int) -> str:
 
 def to_xlsx_bytes(headers: Sequence[str], rows: Sequence[Sequence[Any]], sheet_name: str = "导出") -> bytes:
     def cell(ref: str, value: Any) -> str:
-        text = _ILLEGAL_XML.sub("", safe_cell(value))
+        text = safe_cell(value)
         return f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>'
 
     lines = []
@@ -54,7 +56,8 @@ def to_xlsx_bytes(headers: Sequence[str], rows: Sequence[Sequence[Any]], sheet_n
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
         f'<sheetData>{"".join(lines)}</sheetData></worksheet>'
     )
-    safe_name = escape(re.sub(r"[\[\]:*?/\\]", "", sheet_name)[:31] or "Sheet1")
+    cleaned_sheet = re.sub(r"[\[\]:*?/\\]", "", _ILLEGAL_XML.sub("", str(sheet_name or "")))[:31] or "Sheet1"
+    safe_name = escape(cleaned_sheet, {'"': "&quot;", "'": "&apos;"})
     parts = {
         "[Content_Types].xml": (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'

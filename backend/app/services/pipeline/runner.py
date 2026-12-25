@@ -1448,6 +1448,19 @@ def collect_leads(
     return {"run": get_run(run_id), "run_id": run_id, "stats": stats, "imported": imported, "lead_ids": imported["lead_ids"]}
 
 
+def _step_run_status(step_name: str, run_stats: dict[str, Any]) -> str:
+    total = int(run_stats.get("lead_count") or 0)
+    if total > 0 and int(run_stats.get("failed") or 0) == total:
+        return "failed"
+    if int(run_stats.get("needs_review") or 0) > 0:
+        return "needs_review"
+    if step_name == "clean":
+        return "cleaned"
+    if step_name == "research":
+        return "researched"
+    return "completed"
+
+
 def run_step(
     step: str,
     profile_id: int,
@@ -1474,11 +1487,17 @@ def run_step(
     if not leads:
         raise ValueError("当前范围内没有线索，请先在步骤 ① 搜集或导入线索")
     fallback_run: str | None = None
+    touched_runs: list[str] = []
+    if run_id and run_id != "all":
+        touched_runs.append(run_id)
     processed: list[int] = []
     skipped = 0
     failed = 0
     auto_prepared = 0
     for lead in leads:
+        existing_rid = lead.get("workflow_run_id")
+        if existing_rid and existing_rid not in touched_runs:
+            touched_runs.append(existing_rid)
         rank = _STAGE_RANK.get(lead.get("last_completed_stage") or "", 0)
         if (
             rank >= done_rank
@@ -1489,10 +1508,12 @@ def run_step(
             continue
         if step != "clean" and rank < 1:
             auto_prepared += 1
-        rid = lead.get("workflow_run_id")
+        rid = existing_rid
         if not rid:
             fallback_run = fallback_run or create_run(profile_id)["run_id"]
             rid = fallback_run
+        if rid not in touched_runs:
+            touched_runs.append(rid)
         try:
             process_lead(int(lead["id"]), profile, rid, fetch, check_mx=check_mx, stop_after=stop_after)
             processed.append(int(lead["id"]))
@@ -1500,6 +1521,10 @@ def run_step(
             failed += 1
             logger.exception("单步处理失败 lead_id=%s", lead["id"])
             update_lead(int(lead["id"]), pipeline_status="failed", fail_reason=str(exc)[:500], status="failed")
+    for rid in touched_runs:
+        if get_run(rid) is not None:
+            run_stats = collect_stats(profile_id, workflow_run_id=rid)
+            update_run(rid, status=_step_run_status(step, run_stats), stats=run_stats)
     stats = collect_stats(profile_id, workflow_run_id=run_id if run_id and run_id != "all" else None)
     return {
         "step": step,

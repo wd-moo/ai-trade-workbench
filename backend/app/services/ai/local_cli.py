@@ -71,11 +71,14 @@ def clamp_timeout(value: Any) -> int:
 
 _INVALID_PATH_MSG = "自定义 CLI 路径无效或不在允许目录内"
 _GENERIC_INTERPRETERS = re.compile(
-    r"^(sh|bash|zsh|dash|ash|ksh|csh|tcsh|fish|env|node|nodejs|perl\d*|ruby\d*|php\d*|lua\d*|"
-    r"python[\d.]*|pypy[\d.]*|busybox|sudo|su|osascript|pwsh|powershell)$",
+    r"^(sh|bash(?:-[\d.]+)?|zsh(?:-[\d.]+)?|dash|ash|ksh\d*|csh|tcsh|fish|env|"
+    r"node|nodejs|deno|bun|perl[\d.]*|ruby[\d.]*|php[\d.]*|lua[\d.]*|"
+    r"python[\d.]*|pypy[\d.]*|awk|gawk|mawk|nawk|sed|expect|tclsh[\d.]*|wish[\d.]*|"
+    r"busybox|sudo|su|osascript|pwsh|powershell|xargs)$",
     re.IGNORECASE,
 )
-_FORBIDDEN_ROOTS = ("/bin", "/usr/bin", "/sbin", "/usr/sbin", "/tmp", "/var/tmp", "/private/tmp", "/dev/shm")
+_TEMP_FORBIDDEN_ROOTS = ("/tmp", "/var/tmp", "/private/tmp", "/dev/shm")
+_FORBIDDEN_ROOTS = ("/bin", "/usr/bin", "/sbin", "/usr/sbin", *_TEMP_FORBIDDEN_ROOTS)
 
 
 def local_cli_disabled() -> bool:
@@ -94,8 +97,60 @@ def _injected_test_dirs() -> list[str]:
     for d in (os.environ.get("HAIYU_TEST_CLI_TRUSTED_DIRS") or "").split(os.pathsep):
         d = d.strip()
         if d and os.path.isabs(d):
-            out += [d, os.path.realpath(d)]
+            out += [os.path.normpath(d), os.path.realpath(d)]
     return out
+
+
+def _home_trusted_prefixes() -> list[str]:
+    """当测试将 HOME 指向临时子目录时，仅放行该 HOME 下的固定 CLI 子目录（绝不放行 /tmp 根本身或外部符号链接）。"""
+    home_norm = os.path.normpath(str(Path.home()))
+    try:
+        home_real = os.path.realpath(home_norm)
+    except OSError:
+        home_real = home_norm
+    forbidden_exact = {os.path.normpath(r) for r in _FORBIDDEN_ROOTS}
+    for r in _FORBIDDEN_ROOTS:
+        try:
+            forbidden_exact.add(os.path.realpath(r))
+        except OSError:
+            pass
+    if home_norm in forbidden_exact or home_real in forbidden_exact:
+        return []
+    rel_subs = (
+        ".local/bin",
+        ".npm-global",
+        ".volta",
+        ".asdf",
+        ".local/share/mise",
+        ".fnm",
+        ".local/share/fnm",
+        ".nvm",
+        ".bun",
+        ".grok",
+        ".yarn",
+        ".local/share/pnpm",
+        "Library/pnpm",
+        "bin",
+        "Applications/Codex.app",
+        "Applications/ChatGPT.app",
+        "Applications/Antigravity.app",
+    )
+    prefixes: list[str] = []
+    for base in dict.fromkeys((home_norm, home_real)):
+        for sub in rel_subs:
+            prefixes.append(os.path.normpath(os.path.join(base, sub)))
+    return prefixes
+
+
+def _is_forbidden_path(path: str, roots: tuple[str, ...] = _FORBIDDEN_ROOTS) -> bool:
+    norm = os.path.normpath(path)
+    if not any(_under(norm, r) for r in roots):
+        return False
+    if any(_under(norm, t) for t in _injected_test_dirs()):
+        return False
+    if any(_under(norm, h) for h in _home_trusted_prefixes()):
+        return False
+    return True
 
 
 def _extra_user_bin_dirs() -> list[str]:
@@ -229,15 +284,53 @@ def shell_hydration_skipped() -> bool:
     return bool(os.environ.get("HAIYU_SKIP_SHELL_HYDRATION", "").strip()) or local_cli_disabled()
 
 
+def _allowed_shell_real_prefixes() -> list[str]:
+    prefixes: list[str] = []
+    for d in _SHELL_ALLOWED_DIRS:
+        norm = os.path.normpath(d)
+        prefixes.append(norm)
+        try:
+            prefixes.append(os.path.realpath(norm))
+        except OSError:
+            pass
+        if norm in ("/opt/homebrew/bin", "/usr/local/bin"):
+            parent = os.path.dirname(norm)
+            prefixes.append(parent)
+            try:
+                prefixes.append(os.path.realpath(parent))
+            except OSError:
+                pass
+        elif norm == "/run/current-system/sw/bin":
+            prefixes.append("/nix/store")
+    return prefixes
+
+
 def _allowed_shell() -> str | None:
-    """仅接受系统/包管理器目录下的常见 shell，拒绝任意 $SHELL。"""
+    """仅接受系统/包管理器目录下的常见 shell，拒绝任意 $SHELL，并校验 realpath 仍在允许前缀内。"""
     raw = (os.environ.get("SHELL") or "").strip()
     if not raw or not os.path.isabs(raw) or _SHELL_META.search(raw) or ".." in Path(raw).parts:
         return None
-    directory, name = os.path.split(os.path.normpath(raw))
+    orig = os.path.normpath(raw)
+    directory, name = os.path.split(orig)
     if name not in _SHELL_ALLOWED_NAMES or directory not in _SHELL_ALLOWED_DIRS:
         return None
-    return raw if _is_exec_file(raw) else None
+    try:
+        real = os.path.realpath(orig)
+    except OSError:
+        return None
+    real_name = os.path.basename(real)
+    if not any(
+        real_name == allowed or real_name.startswith(f"{allowed}-") or real_name.startswith(f"{allowed}9")
+        for allowed in _SHELL_ALLOWED_NAMES
+    ):
+        return None
+    if not any(_under(real, p) for p in _allowed_shell_real_prefixes()):
+        return None
+    if any(_under(real, r) for r in _TEMP_FORBIDDEN_ROOTS) and not any(
+        _under(os.path.normpath(d), r) for d in _SHELL_ALLOWED_DIRS for r in _TEMP_FORBIDDEN_ROOTS
+    ):
+        return None
+    return real if _is_exec_file(real) else None
 
 
 def parse_shell_path(output: str) -> list[str]:
@@ -269,6 +362,28 @@ def hydrate_shell_path(timeout_sec: float | None = None, refresh: bool = False) 
     return {**result, "cached": False}
 
 
+def _kill_probe_group(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _probe_shell_path(timeout: float) -> dict[str, Any]:
     base = {"ok": False, "segments": [], "shell": "", "reason": ""}
     if os.name == "nt":
@@ -282,29 +397,59 @@ def _probe_shell_path(timeout: float) -> dict[str, Any]:
     env["HAIYU_SHELL_PATH_PROBE"] = "1"
     env["TERM"] = "dumb"
     script = f"echo {_PATH_START}; printenv PATH; echo {_PATH_END}"
+    tmpdir = tempfile.mkdtemp(prefix="haiyu-shell-probe-")
     try:
-        proc = subprocess.Popen(
-            [shell, "-ilc", script],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            cwd=tempfile.gettempdir(),
-            start_new_session=True,
-        )
-    except OSError:
-        return {**base, "shell": shell, "reason": "spawn_failed"}
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        cwd_dir = os.path.join(tmpdir, "cwd")
+        os.mkdir(cwd_dir, 0o700)
+        out_path = os.path.join(tmpdir, "stdout.txt")
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            with open(out_path, "wb") as out_f:
+                proc = subprocess.Popen(
+                    [shell, "-ilc", script],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    cwd=cwd_dir,
+                    start_new_session=True,
+                )
         except OSError:
-            proc.kill()
-        proc.communicate()
-        return {**base, "shell": shell, "reason": "timeout"}
-    segments = parse_shell_path(out[:65536].decode("utf-8", "replace"))
+            return {**base, "shell": shell, "reason": "spawn_failed"}
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        sentinel = _PATH_END.encode("utf-8")
+        raw_out = b""
+        saw_end = False
+        exited = False
+        while time.monotonic() < deadline:
+            try:
+                with open(out_path, "rb") as rf:
+                    raw_out = rf.read(65536)
+            except OSError:
+                raw_out = b""
+            if sentinel in raw_out:
+                saw_end = True
+                break
+            if proc.poll() is not None:
+                exited = True
+                try:
+                    with open(out_path, "rb") as rf:
+                        raw_out = rf.read(65536)
+                except OSError:
+                    pass
+                if sentinel in raw_out:
+                    saw_end = True
+                break
+            time.sleep(0.02)
+
+        _kill_probe_group(proc)
+        if not saw_end and not exited:
+            return {**base, "shell": shell, "reason": "timeout"}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    segments = parse_shell_path(raw_out[:65536].decode("utf-8", "replace"))
     if not segments:
         return {**base, "shell": shell, "reason": "no_path_in_output"}
     return {"ok": True, "segments": segments, "shell": shell, "reason": "none"}
@@ -375,13 +520,32 @@ def _discovery_roots() -> list[str]:
     return roots
 
 
-def realpath_trusted(path: str) -> bool:
-    """发现到的可执行文件，其 realpath 必须落在可信安装前缀内（/tmp、/usr/bin 等不可信）。"""
+def _resolve_trusted_realpath(path: str, *, allow_dir: bool = False) -> str | None:
+    """对齐 validate_custom_path 红线：校验原路径与 realpath 均不在禁止目录、basename 非通用解释器，且落在可信根内。"""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    text = path.strip()
+    if _SHELL_META.search(text) or not os.path.isabs(text) or ".." in Path(text).parts:
+        return None
     try:
-        real = os.path.realpath(path)
-    except (OSError, ValueError):
-        return False
-    return any(_under(real, r) for r in _discovery_roots())
+        orig = os.path.normpath(text)
+        real = os.path.realpath(text)
+    except (OSError, RuntimeError, ValueError, UnicodeError):
+        return None
+    if _is_forbidden_path(orig) or _is_forbidden_path(real):
+        return None
+    orig_name = os.path.basename(orig)
+    real_name = os.path.basename(real)
+    if not allow_dir and (_GENERIC_INTERPRETERS.match(orig_name) or _GENERIC_INTERPRETERS.match(real_name)):
+        return None
+    if not any(_under(real, r) for r in _discovery_roots()):
+        return None
+    return real
+
+
+def realpath_trusted(path: str) -> bool:
+    """发现到的可执行文件，其原路径与 realpath 必须安全且落在可信安装前缀内，且真实文件名不得是通用解释器。"""
+    return _resolve_trusted_realpath(path, allow_dir=False) is not None
 
 
 def _is_exec_file(path: str) -> bool:
@@ -398,7 +562,8 @@ def locate_detail(
     custom = (custom_paths or {}).get(spec.id)
     if custom:
         try:
-            return {"path": validate_custom_path(spec.id, custom), "source": "custom", "untrusted": ""}
+            validated = validate_custom_path(spec.id, custom)
+            return {"path": os.path.realpath(validated), "source": "custom", "untrusted": ""}
         except ValueError:
             pass
     candidates = [(os.path.join(d, spec.command), src) for d, src in search_dirs(hydrate)]
@@ -408,8 +573,9 @@ def locate_detail(
     for candidate, source in candidates:
         if not _is_exec_file(candidate):
             continue
-        if realpath_trusted(candidate):
-            return {"path": candidate, "source": source, "untrusted": ""}
+        resolved = _resolve_trusted_realpath(candidate, allow_dir=False)
+        if resolved and _is_exec_file(resolved):
+            return {"path": resolved, "source": source, "untrusted": ""}
         untrusted = untrusted or candidate
     return {"path": None, "source": "", "untrusted": untrusted}
 
@@ -425,15 +591,40 @@ _ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TER
              "http_proxy", "https_proxy", "no_proxy", "all_proxy")
 
 
-def _run_env() -> dict[str, str]:
-    """严格白名单环境变量，绝不透传宿主机其它变量。"""
+def _safe_existing_path_entries(raw_path: str) -> list[str]:
+    """保留系统基础 PATH（如 /usr/bin），但剔除任何位于 /tmp 等临时禁止目录的原路径或符号链接。"""
+    cleaned: list[str] = []
+    for entry in (raw_path or "").split(os.pathsep):
+        entry = entry.strip()
+        if not entry or not os.path.isabs(entry) or _SHELL_META.search(entry) or ".." in Path(entry).parts:
+            continue
+        orig = os.path.normpath(entry)
+        try:
+            real = os.path.realpath(orig)
+        except OSError:
+            continue
+        if _is_forbidden_path(orig, _TEMP_FORBIDDEN_ROOTS) or _is_forbidden_path(real, _TEMP_FORBIDDEN_ROOTS):
+            continue
+        cleaned.append(real)
+    return cleaned
+
+
+def _run_env(*, hydrate: bool = False) -> dict[str, str]:
+    """严格白名单环境变量，绝不透传宿主机其它变量，且绝不把 /tmp 等不可信目录拼入 PATH。"""
     env = {k: os.environ[k] for k in _ENV_KEEP if os.environ.get(k)}
-    extra = [d for d, src in search_dirs() if src == "PATH" or realpath_trusted(d)]
-    env["PATH"] = os.pathsep.join(dict.fromkeys(extra + (env.get("PATH") or "").split(os.pathsep)))
+    extra: list[str] = []
+    for d, src in search_dirs(hydrate=hydrate):
+        if src == "PATH":
+            continue
+        resolved_dir = _resolve_trusted_realpath(d, allow_dir=True)
+        if resolved_dir and os.path.isdir(resolved_dir):
+            extra.append(resolved_dir)
+    base_entries = _safe_existing_path_entries(env.get("PATH") or "")
+    env["PATH"] = os.pathsep.join(dict.fromkeys(extra + base_entries))
     return env
 
 
-def _probe_version(path: str) -> str:
+def _probe_version(path: str, *, hydrate: bool = False) -> str:
     try:
         with tempfile.TemporaryDirectory(prefix="haiyu-cli-ver-") as cwd:
             proc = subprocess.run(
@@ -442,7 +633,7 @@ def _probe_version(path: str) -> str:
                 cwd=cwd,
                 capture_output=True,
                 timeout=VERSION_TIMEOUT_SEC,
-                env=_run_env(),
+                env=_run_env(hydrate=hydrate),
                 stdin=subprocess.DEVNULL,
             )
         text = (proc.stdout or proc.stderr or b"").decode("utf-8", "replace").strip()
@@ -481,7 +672,7 @@ def discover_local_clis(custom_paths: dict[str, str] | None = None, hydrate: boo
                 "command": spec.command,
                 "found": bool(path),
                 "path": path or "",
-                "version": _probe_version(path) if path else "",
+                "version": _probe_version(path, hydrate=hydrate) if path else "",
                 "source": found["source"],
                 "notes": notes,
                 "runnable": bool(path),
@@ -500,14 +691,21 @@ def discover_local_clis(custom_paths: dict[str, str] | None = None, hydrate: boo
 
 def antigravity_entry(hydrate: bool = False) -> dict[str, Any]:
     """Antigravity 仅检测不执行：永远 runnable=False，且不在 CLI_SPECS 内。"""
-    desktop = next(
-        (p for p in (os.path.join(r, "Antigravity.app") for r in _app_roots()) if os.path.isdir(p)), ""
-    )
+    desktop = ""
+    for candidate_app in (os.path.join(r, "Antigravity.app") for r in _app_roots()):
+        if os.path.isdir(candidate_app) and not _is_forbidden_path(candidate_app) and not _is_forbidden_path(
+            os.path.realpath(candidate_app)
+        ):
+            desktop = os.path.realpath(candidate_app)
+            break
     cli_path, cli_source = "", ""
     for directory, source in search_dirs(hydrate):
         candidate = os.path.join(directory, "agy")
-        if _is_exec_file(candidate):
-            cli_path, cli_source = candidate, source
+        if not _is_exec_file(candidate):
+            continue
+        resolved = _resolve_trusted_realpath(candidate, allow_dir=False)
+        if resolved and _is_exec_file(resolved):
+            cli_path, cli_source = resolved, source
             break
     if desktop and not cli_path:
         status, notes = "desktop_only", f"已装桌面版但未装 agy 命令行。{_ANTIGRAVITY_REASON}"
@@ -605,7 +803,7 @@ def run_cli(
                     stdin=in_buf if in_buf is not None else subprocess.DEVNULL,
                     stdout=out_buf,
                     stderr=err_buf,
-                    env=_run_env(),
+                    env=_run_env(hydrate=True),
                     start_new_session=True,
                 )
             except OSError as exc:
