@@ -30,6 +30,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.blob()) as T;
 }
 
+function queryString(params: Record<string, string | undefined>): string {
+  const query = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value) query.set(key, value);
+  });
+  const text = query.toString();
+  return text ? `?${text}` : "";
+}
+
 export const api = {
   dashboard: () => request<import("./types").Dashboard>("/api/v1/dashboard"),
   listProfiles: () =>
@@ -63,7 +72,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listLocalClis: () =>
-    request<{ items: import("./types").LocalCliInfo[] }>("/api/v1/settings/local-clis"),
+    request<import("./types").LocalCliScan>("/api/v1/settings/local-clis"),
   testLocalCli: (cli: string, model?: string) =>
     request<import("./types").LocalCliTestResult>("/api/v1/settings/local-clis/test", {
       method: "POST",
@@ -107,7 +116,42 @@ export const api = {
       method: "POST",
     }),
   loadTrial: () => request<{ ok: boolean }>("/api/v1/pipeline/load-trial", { method: "POST" }),
-  listLeads: () => request<{ items: import("./types").Lead[] }>("/api/v1/leads"),
+  listLeads: (params: Record<string, string | undefined> = {}) =>
+    request<{ items: import("./types").Lead[] }>(`/api/v1/leads${queryString(params)}`),
+  pipelineChannels: () =>
+    request<{ items: import("./types").AcquisitionChannel[] }>("/api/v1/pipeline/channels"),
+  pipelineStep: (step: string, payload: Record<string, unknown>) =>
+    request<import("./types").StepResult>(`/api/v1/pipeline/step/${step}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  downloadExport: async (
+    kind: "leads" | "crm",
+    format: "csv" | "xlsx",
+    params: Record<string, string | undefined> = {},
+  ) => {
+    const path = kind === "leads" ? "/api/v1/leads/export" : "/api/v1/crm/customers/export";
+    const response = await fetch(`${path}${queryString({ ...params, format })}`);
+    if (!response.ok) {
+      let message = `导出失败（${response.status}）`;
+      try {
+        const data = await response.json();
+        if (typeof data.detail === "string") message = data.detail;
+      } catch {
+        /* ignore */
+      }
+      throw new Error(message);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `haiyu-${kind === "leads" ? "leads" : "customers"}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  },
   getLead: (id: number) => request<import("./types").Lead>(`/api/v1/leads/${id}`),
   peerReviewQueue: () =>
     request<{ items: import("./types").PeerReviewItem[]; auto_send: boolean }>("/api/v1/peer-review-queue"),

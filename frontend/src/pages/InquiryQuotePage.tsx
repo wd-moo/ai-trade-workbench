@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import ProfileContextBar from "../components/ProfileContextBar";
 import type { CostCalcResult, InquiryOverview, InquiryParsed, QuoteDraft } from "../types";
 
 type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
@@ -284,6 +285,7 @@ export default function InquiryQuotePage() {
       </div>
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
+      <ProfileContextBar />
 
       <div className="inquiry-grid">
         <div className="card">

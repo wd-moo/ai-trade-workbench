@@ -6,16 +6,22 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from ..config import REPO_ROOT, data_dir, db_path
-from ..db import init_db
+from ..db import get_conn, init_db
+from ..services.export import CUSTOMER_HEADERS, export_response, lead_export_row
 from ..services.jobs import JobStateError, get_contract_job, list_events, transition_job
 from ..services.pipeline.llm import llm_available
+from ..services.pipeline.channels import GOOGLE_MAPS_PENDING, list_channels, normalize_channel
 from ..services.pipeline.runner import (
+    collect_leads,
     collect_stats,
+    get_or_create_quick_profile,
+    normalize_keywords,
+    run_step,
     current_profile_id,
     decide_draft,
     export_review_csv,
@@ -50,6 +56,21 @@ class RunRequest(BaseModel):
     csv_text: str | None = None
     use_keyword_search: bool = False
     resume_run_id: str | None = None
+    keywords: str | list[str] | None = None
+    target_market: str | None = None
+    channel: str | None = None
+
+
+class StepRequest(BaseModel):
+    profile_id: int | None = None
+    keywords: str | list[str] | None = None
+    target_market: str | None = None
+    urls: list[str] = Field(default_factory=list)
+    csv_text: str | None = None
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    channel: str | None = None
+    run_id: str | None = None
+    lead_ids: list[int] = Field(default_factory=list)
 
 
 class ReviewAction(BaseModel):
@@ -83,6 +104,32 @@ def _profile_id(value: int | None) -> int:
     return int(pid)
 
 
+def _ensure_channel_ok(channel: str | None) -> None:
+    key = (channel or "").strip().lower()
+    if key == "google_maps":
+        raise HTTPException(status_code=400, detail=GOOGLE_MAPS_PENDING)
+    if key and key not in {"web_search", "manual_url", "csv_import"}:
+        raise HTTPException(status_code=400, detail=f"未知获客途径：{channel}")
+
+
+def _resolve_run_profile(profile_id: int | None, keywords: list[str], target_market: str | None) -> int:
+    if profile_id:
+        return _profile_id(profile_id)
+    if keywords:
+        pid = int(get_or_create_quick_profile(keywords, target_market)["id"])
+        update_public_settings({"current_profile_id": pid})
+        return pid
+    existing = _optional_profile_id(None)
+    if existing:
+        return existing
+    pid = int(get_or_create_quick_profile(None, target_market)["id"])
+    update_public_settings({"current_profile_id": pid})
+    return pid
+
+
+EMPTY_INPUT_MESSAGE = "请至少输入关键词、网址或 CSV 之一，再启动获客"
+
+
 def _optional_profile_id(value: int | None) -> int | None:
     try:
         return _profile_id(value)
@@ -106,15 +153,26 @@ EMPTY_STATS = {
 }
 
 
-def _rows_from_payload(payload: ImportRequest | RunRequest) -> list[dict[str, Any]]:
-    rows = list(payload.rows or [])
+def _tag(row: dict[str, Any], channel: str, source_type: str) -> dict[str, Any]:
+    tagged = dict(row)
+    if not tagged.get("acquisition_channel"):
+        tagged["acquisition_channel"] = channel
+    if not tagged.get("source_type"):
+        tagged["source_type"] = source_type
+    if normalize_channel(tagged.get("acquisition_channel")) == "google_maps":
+        raise ValueError(GOOGLE_MAPS_PENDING)
+    return tagged
+
+
+def _rows_from_payload(payload: ImportRequest | RunRequest | StepRequest) -> list[dict[str, Any]]:
+    rows = [_tag(r, "csv_import", "csv") for r in (payload.rows or [])]
     if payload.csv_text:
-        rows.extend(parse_csv(payload.csv_text))
-    urls = list(payload.urls or [])
+        rows.extend(_tag(r, "csv_import", "csv") for r in parse_csv(payload.csv_text))
+    urls = [u for u in (payload.urls or []) if str(u).strip()]
     if len(urls) > 200:
         raise ValueError("一次最多导入 200 条线索")
     for url in urls:
-        rows.append({"website": url, "company_name": ""})
+        rows.append({"website": url, "company_name": "", "acquisition_channel": "manual_url", "source_type": "manual_url"})
     if len(rows) > 200:
         raise ValueError("一次最多导入 200 条线索")
     return rows
@@ -234,15 +292,60 @@ async def api_import_file(profile_id: int | None = None, file: UploadFile = File
 
 @router.post("/pipeline/run")
 def api_run(payload: RunRequest) -> dict[str, Any]:
-    pid = _profile_id(payload.profile_id)
+    _ensure_channel_ok(payload.channel)
+    keywords = normalize_keywords(payload.keywords)
+    try:
+        rows = _rows_from_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not payload.resume_run_id and not rows and not keywords and not payload.use_keyword_search:
+        raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
+    pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
     try:
         if payload.resume_run_id:
             return resume_pipeline(payload.resume_run_id)
         return run_pipeline(
             pid,
-            rows=_rows_from_payload(payload),
+            rows=rows,
             use_keyword_search=payload.use_keyword_search,
+            keywords=keywords or None,
+            target_market=payload.target_market,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/pipeline/channels")
+def api_channels() -> dict[str, Any]:
+    return {"items": list_channels()}
+
+
+@router.post("/pipeline/step/{step}")
+def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
+    if step not in {"collect", "clean", "research", "draft"}:
+        raise HTTPException(status_code=404, detail="未知步骤，只支持 collect | clean | research | draft")
+    _ensure_channel_ok(payload.channel)
+    keywords = normalize_keywords(payload.keywords)
+    try:
+        if step == "collect":
+            rows = _rows_from_payload(payload)
+            channel = (payload.channel or "").strip().lower()
+            if channel == "web_search":
+                rows = []
+            elif channel == "manual_url":
+                rows = [r for r in rows if r.get("acquisition_channel") == "manual_url"]
+                keywords = []
+            elif channel == "csv_import":
+                rows = [r for r in rows if r.get("acquisition_channel") == "csv_import"]
+                keywords = []
+            if not rows and not keywords:
+                raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
+            pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
+            return {"step": step, **collect_leads(pid, rows=rows, keywords=keywords or None, target_market=payload.target_market)}
+        pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)
+        if pid is None:
+            raise HTTPException(status_code=400, detail="还没有任何线索，请先执行步骤 ① 搜集或导入线索")
+        return run_step(step, pid, run_id=payload.run_id, lead_ids=payload.lead_ids or None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -268,15 +371,52 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
     return run
 
 
+def _filter_leads(
+    pid: int, run_id: str | None, tier: str | None, channel: str | None, status: str | None
+) -> list[dict[str, Any]]:
+    items = list_leads(pid)
+    if run_id:
+        items = [lead for lead in items if lead.get("workflow_run_id") == run_id]
+    if tier:
+        items = [lead for lead in items if (lead.get("tier") or "") == tier]
+    if channel:
+        key = normalize_channel(channel)
+        items = [lead for lead in items if lead.get("acquisition_channel") == key]
+    if status:
+        items = [lead for lead in items if status in {lead.get("status"), lead.get("pipeline_status")}]
+    return items
+
+
+@router.get("/leads/export")
+def api_leads_export(
+    format: str = Query("csv"),
+    profile_id: int | None = None,
+    run_id: str | None = None,
+    tier: str | None = None,
+    channel: str | None = None,
+    status: str | None = None,
+):
+    pid = _optional_profile_id(profile_id)
+    items: list[dict[str, Any]] = []
+    if pid is not None:
+        scoped_run_id, _ = _resolve_run_scope(pid, run_id or "all")
+        items = _filter_leads(pid, scoped_run_id, tier, channel, status)
+    return export_response(format, "haiyu-leads", CUSTOMER_HEADERS, [lead_export_row(lead) for lead in items])
+
+
 @router.get("/leads")
-def api_leads(profile_id: int | None = None, run_id: str | None = None) -> dict[str, Any]:
+def api_leads(
+    profile_id: int | None = None,
+    run_id: str | None = None,
+    tier: str | None = None,
+    channel: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
     pid = _optional_profile_id(profile_id)
     if pid is None:
         return {"items": [], "stats": dict(EMPTY_STATS), "run_scope": "all", "needs_profile": True}
     scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")
-    items = list_leads(pid)
-    if scoped_run_id:
-        items = [lead for lead in items if lead.get("workflow_run_id") == scoped_run_id]
+    items = _filter_leads(pid, scoped_run_id, tier, channel, status)
     return {
         "items": items,
         "stats": collect_stats(pid, workflow_run_id=scoped_run_id),
@@ -421,4 +561,8 @@ def api_load_trial() -> dict[str, Any]:
             path.unlink()
     shutil.copy2(snapshot, target)
     init_db()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE leads SET acquisition_channel = 'trial' WHERE acquisition_channel IS NULL OR acquisition_channel IN ('', 'unknown')"
+        )
     return {"ok": True, "loaded": str(snapshot), "db": str(target)}

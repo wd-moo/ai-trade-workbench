@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import ProfileContextBar from "../components/ProfileContextBar";
 import { safeHttpUrl } from "../safeUrl";
 import type { CrmCustomer, CrmCustomerDetail, CrmOverview } from "../types";
 
@@ -25,6 +26,19 @@ export default function CrmPipelinePage() {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  async function exportAs(format: "csv" | "xlsx") {
+    setExporting(true);
+    setError("");
+    try {
+      await api.downloadExport("crm", format);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "导出失败");
+    } finally {
+      setExporting(false);
+    }
+  }
   const [detail, setDetail] = useState<CrmCustomerDetail | null>(null);
   const [note, setNote] = useState("");
   const [creating, setCreating] = useState(false);
@@ -193,6 +207,12 @@ export default function CrmPipelinePage() {
             {view === "board" ? "切换列表" : "切换看板"}
           </button>
           <button onClick={() => setCreating((value) => !value)}>手动新建客户</button>
+          <button disabled={exporting} onClick={() => exportAs("csv")}>
+            导出 CSV
+          </button>
+          <button disabled={exporting} onClick={() => exportAs("xlsx")}>
+            导出 Excel
+          </button>
           <button className="primary" disabled={busy} onClick={() => importLeads()}>
             一键转入已筛选线索
           </button>
@@ -200,6 +220,7 @@ export default function CrmPipelinePage() {
       </div>
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
+      <ProfileContextBar />
 
       {funnel ? (
         <div className="stat-grid crm-funnel-stats">
@@ -355,6 +376,7 @@ export default function CrmPipelinePage() {
                 <th>客户</th>
                 <th>阶段</th>
                 <th>分级 / 邮箱</th>
+                <th>获客途径</th>
                 <th>预计金额 USD</th>
                 <th>下一步</th>
                 <th>操作</th>
@@ -374,6 +396,9 @@ export default function CrmPipelinePage() {
                   <td>
                     <div>{item.tier || "未分级"}</div>
                     <div className="muted">{item.email || "无有效 MX 邮箱"}</div>
+                  </td>
+                  <td>
+                    <span className="tag">{item.acquisition_channel_label || "未知来源"}</span>
                   </td>
                   <td>{item.expected_amount_usd ?? "—"}</td>
                   <td>

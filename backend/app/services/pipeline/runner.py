@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import re
 import uuid
 from typing import Any, Callable
 
@@ -152,6 +153,7 @@ def import_rows(
                 "notes": raw.get("notes") or "",
                 "source_type": raw.get("source_type") or source_type,
                 "source_name": raw.get("source_name") or source_type,
+                "acquisition_channel": raw.get("acquisition_channel"),
                 "product_keywords": raw.get("product_keywords") or "",
             },
             workflow_run_id=workflow_run_id,
@@ -197,10 +199,30 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     return plain
 
 
-def intake_from_keywords(profile: dict[str, Any], limit_per_keyword: int = 4) -> list[dict[str, Any]]:
+def normalize_keywords(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；\n]+", value)
+    else:
+        parts = [str(item) for item in value]
+    seen: list[str] = []
+    for part in parts:
+        text = part.strip()
+        if text and text not in seen:
+            seen.append(text)
+    return seen[:10]
+
+
+def intake_from_keywords(
+    profile: dict[str, Any],
+    limit_per_keyword: int = 4,
+    keywords_override: list[str] | None = None,
+    target_market: str | None = None,
+) -> list[dict[str, Any]]:
     keywords = profile.get("keywords") or {}
-    queries: list[str] = []
-    for values in keywords.values():
+    queries: list[str] = list(keywords_override or [])
+    for values in ({} if queries else keywords).values():
         if isinstance(values, list):
             queries.extend(str(v) for v in values[:2] if str(v).strip())
         elif values and str(values).strip():
@@ -219,8 +241,8 @@ def intake_from_keywords(profile: dict[str, Any], limit_per_keyword: int = 4) ->
         if fallback:
             queries.append(fallback)
     markets = profile.get("target_markets") or []
-    market_names = []
-    for item in markets[:3]:
+    market_names = [str(target_market).strip()] if target_market and str(target_market).strip() else []
+    for item in ([] if market_names else markets[:3]):
         if isinstance(item, dict) and item.get("market"):
             market_names.append(str(item["market"]))
         elif item:
@@ -252,6 +274,8 @@ def run_pipeline(
     resume_run_id: str | None = None,
     fetch_fn: FetchFn | None = None,
     check_mx: bool = True,
+    keywords: list[str] | None = None,
+    target_market: str | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
@@ -273,14 +297,16 @@ def run_pipeline(
         role_id="intake_clerk",
         step_stage="intake",
         executor_type="browser_rpa",
-        input_json={"use_keyword_search": use_keyword_search, "row_count": len(rows or [])},
+        input_json={"use_keyword_search": bool(use_keyword_search or keywords), "row_count": len(rows or [])},
     )
     transition_job(intake_job["id"], "running")
     imported = {"created": 0, "duplicates": 0, "lead_ids": [], "input_count": 0}
     try:
         incoming = list(rows or [])
-        if use_keyword_search and not resume_run_id:
-            incoming.extend(intake_from_keywords(profile))
+        if (use_keyword_search or keywords) and not resume_run_id:
+            incoming.extend(
+                intake_from_keywords(profile, keywords_override=keywords, target_market=target_market)
+            )
         if incoming:
             imported = import_rows(profile_id, incoming, workflow_run_id=run_id, source_type="pipeline")
         intake_job = transition_job(
@@ -360,6 +386,7 @@ def process_lead(
     *,
     check_mx: bool = True,
     upstream_job_id: int | None = None,
+    stop_after: str | None = None,
 ) -> dict[str, Any]:
     lead = get_lead(lead_id)
     if lead is None:
@@ -387,6 +414,8 @@ def process_lead(
             transition_job(plan_job["id"], "failed", error_message=str(exc))
             raise
         stage = "plan"
+        if stop_after == "plan":
+            return update_lead(lead_id, pipeline_status="queued")
 
     if stage == "plan":
         exec_job = _stage_job(
@@ -400,16 +429,41 @@ def process_lead(
             upstream_job_id=last_job_id or _latest_job_id(run_id, lead_id, "plan"),
         )
         try:
-            lead = _run_execute(lead, profile, fetch)
+            lead = _run_execute(lead, profile, fetch, with_drafts=stop_after != "research")
             exec_job = transition_job(exec_job["id"], "completed", artifacts={"lead_id": lead_id, "score": lead.get("score"), "tier": lead.get("tier")})
             last_job_id = int(exec_job["id"])
         except Exception as exc:
             transition_job(exec_job["id"], "failed", error_message=str(exc))
             raise
+        stage = "research" if stop_after == "research" and lead.get("last_completed_stage") == "research" else "execute"
+
+    if stage == "research":
+        if stop_after == "research":
+            return update_lead(lead_id, pipeline_status="queued")
+        draft_job = _stage_job(
+            profile["id"],
+            lead_id,
+            run_id,
+            "research",
+            "research_writer",
+            "execute",
+            "api_ai",
+            upstream_job_id=last_job_id or _latest_job_id(run_id, lead_id, "plan"),
+        )
+        try:
+            lead = _run_drafts(lead, profile)
+            draft_job = transition_job(draft_job["id"], "completed", artifacts={"lead_id": lead_id, "step": "draft"})
+            last_job_id = int(draft_job["id"])
+        except Exception as exc:
+            transition_job(draft_job["id"], "failed", error_message=str(exc))
+            raise
         stage = "execute"
 
     lead = get_lead(lead_id) or lead
     if lead.get("status") == "suppressed" or lead.get("pipeline_status") == "suppressed":
+        return get_lead(lead_id) or lead
+
+    if stop_after == "research" and stage != "research":
         return get_lead(lead_id) or lead
 
     if collect_veto(lead, profile):
@@ -621,7 +675,9 @@ def _run_plan(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, che
     )
 
 
-def _run_execute(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn) -> dict[str, Any]:
+def _run_execute(
+    lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, with_drafts: bool = True
+) -> dict[str, Any]:
     page = {
         "url": lead.get("website"),
         "title": lead.get("website_title") or "",
@@ -680,6 +736,33 @@ def _run_execute(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn) 
             status="excluded",
         )
     save_research(int(lead["id"]), research, generated_by)
+    if not with_drafts:
+        return update_lead(
+            int(lead["id"]),
+            score=research.get("score"),
+            tier=research.get("tier") or "C",
+            tier_auto=research.get("tier") or "C",
+            last_completed_stage="research",
+            pipeline_status="running",
+        )
+    return _finish_drafts(lead, profile, research, generated_by)
+
+
+def _run_drafts(lead: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    card = lead.get("research") or {}
+    hooks = card.get("hook_candidates") or []
+    research = {
+        **card,
+        "hook": hooks[0] if hooks else None,
+        "tier": lead.get("tier") or "C",
+        "score": lead.get("score"),
+    }
+    return _finish_drafts(lead, profile, research, card.get("generated_by") or "rules")
+
+
+def _finish_drafts(
+    lead: dict[str, Any], profile: dict[str, Any], research: dict[str, Any], generated_by: str
+) -> dict[str, Any]:
     draft = build_drafts(lead, profile, research)
     if llm_available():
         try:
@@ -1300,3 +1383,130 @@ def current_profile_id() -> int | None:
     settings = get_public_settings()
     value = settings.get("current_profile_id")
     return int(value) if value else None
+
+
+QUICK_PROFILE_NAME = "快速获客"
+_STAGE_RANK = {"": 0, "intake": 0, "plan": 1, "research": 2, "execute": 3, "review": 4, "deliver": 5}
+
+
+def get_or_create_quick_profile(keywords: list[str] | None = None, target_market: str | None = None) -> dict[str, Any]:
+    from ..profiles import create_profile, list_profiles, update_profile
+
+    payload: dict[str, Any] = {}
+    if keywords:
+        payload["keywords"] = {"quick": list(keywords)}
+    if target_market:
+        payload["target_markets"] = [target_market]
+    for item in list_profiles():
+        if (item.get("extra") or {}).get("ad_hoc"):
+            if payload:
+                extra = dict(item.get("extra") or {})
+                payload["extra"] = extra
+                return update_profile(int(item["id"]), payload)
+            return item
+    extra = {"ad_hoc": True, "quick_acquisition": True, "upgradeable": True}
+    return create_profile({"name": QUICK_PROFILE_NAME, "extra": extra, **payload})
+
+
+def collect_leads(
+    profile_id: int,
+    *,
+    rows: list[dict[str, Any]] | None = None,
+    keywords: list[str] | None = None,
+    target_market: str | None = None,
+    use_keyword_search: bool = False,
+) -> dict[str, Any]:
+    profile = get_profile(profile_id)
+    if profile is None:
+        raise ValueError("档案不存在")
+    run_id = create_run(profile_id)["run_id"]
+    update_run(run_id, status="running")
+    job = create_contract_job(
+        node="sourcing",
+        profile_id=profile_id,
+        workflow_run_id=run_id,
+        role_id="intake_clerk",
+        step_stage="intake",
+        executor_type="browser_rpa",
+        input_json={"keywords": keywords or [], "row_count": len(rows or [])},
+    )
+    transition_job(job["id"], "running")
+    try:
+        incoming = list(rows or [])
+        if keywords or use_keyword_search:
+            incoming.extend(intake_from_keywords(profile, keywords_override=keywords, target_market=target_market))
+        imported = {"created": 0, "duplicates": 0, "lead_ids": [], "input_count": 0}
+        if incoming:
+            imported = import_rows(profile_id, incoming, workflow_run_id=run_id, source_type="pipeline")
+        transition_job(job["id"], "completed", artifacts={"imported": imported, "step": "collect"})
+    except Exception as exc:
+        transition_job(job["id"], "failed", error_message=str(exc))
+        update_run(run_id, status="failed", error_message=str(exc))
+        raise
+    stats = collect_stats(profile_id, imported, 0, workflow_run_id=run_id)
+    update_run(run_id, status="collected", stats=stats)
+    return {"run": get_run(run_id), "run_id": run_id, "stats": stats, "imported": imported, "lead_ids": imported["lead_ids"]}
+
+
+def run_step(
+    step: str,
+    profile_id: int,
+    *,
+    run_id: str | None = None,
+    lead_ids: list[int] | None = None,
+    fetch_fn: FetchFn | None = None,
+    check_mx: bool = True,
+) -> dict[str, Any]:
+    spec = {"clean": ("plan", 1), "research": ("research", 2), "draft": (None, 3)}.get(step)
+    if spec is None:
+        raise ValueError("未知步骤")
+    stop_after, done_rank = spec
+    profile = get_profile(profile_id)
+    if profile is None:
+        raise ValueError("档案不存在")
+    fetch = fetch_fn or fetch_url
+    leads = list_leads(profile_id)
+    if lead_ids:
+        wanted = {int(i) for i in lead_ids}
+        leads = [lead for lead in leads if int(lead["id"]) in wanted]
+    elif run_id and run_id != "all":
+        leads = [lead for lead in leads if lead.get("workflow_run_id") == run_id]
+    if not leads:
+        raise ValueError("当前范围内没有线索，请先在步骤 ① 搜集或导入线索")
+    fallback_run: str | None = None
+    processed: list[int] = []
+    skipped = 0
+    failed = 0
+    auto_prepared = 0
+    for lead in leads:
+        rank = _STAGE_RANK.get(lead.get("last_completed_stage") or "", 0)
+        if (
+            rank >= done_rank
+            or lead.get("status") in {"suppressed", "excluded"}
+            or lead.get("pipeline_status") == "suppressed"
+        ):
+            skipped += 1
+            continue
+        if step != "clean" and rank < 1:
+            auto_prepared += 1
+        rid = lead.get("workflow_run_id")
+        if not rid:
+            fallback_run = fallback_run or create_run(profile_id)["run_id"]
+            rid = fallback_run
+        try:
+            process_lead(int(lead["id"]), profile, rid, fetch, check_mx=check_mx, stop_after=stop_after)
+            processed.append(int(lead["id"]))
+        except Exception as exc:
+            failed += 1
+            logger.exception("单步处理失败 lead_id=%s", lead["id"])
+            update_lead(int(lead["id"]), pipeline_status="failed", fail_reason=str(exc)[:500], status="failed")
+    stats = collect_stats(profile_id, workflow_run_id=run_id if run_id and run_id != "all" else None)
+    return {
+        "step": step,
+        "processed": len(processed),
+        "skipped": skipped,
+        "failed": failed,
+        "auto_prepared": auto_prepared,
+        "lead_ids": processed,
+        "stats": stats,
+    }

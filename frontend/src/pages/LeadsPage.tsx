@@ -23,7 +23,7 @@ function emailTierText(contact?: Contact) {
   return `${tier}（未经 SMTP 验证）`;
 }
 
-export default function LeadsPage() {
+export default function LeadsPage({ embedded = false }: { embedded?: boolean }) {
   const ctx = useOutletContext<Ctx>();
   const [items, setItems] = useState<Lead[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -42,12 +42,14 @@ export default function LeadsPage() {
 
   return (
     <div>
+      {!embedded ? (
       <div className="page-head">
         <div>
           <h2>线索清洗与邮箱校验</h2>
           <p>多页抓取公开官网，判定商业角色并分层邮箱。邮箱只从公开页面提取，结果均未经 SMTP 验证。</p>
         </div>
       </div>
+      ) : null}
       {error ? <div className="error">{error}</div> : null}
       <div className="lead-layout">
         {active ? (

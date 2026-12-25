@@ -9,6 +9,7 @@ import pytest
 _TMP = tempfile.mkdtemp(prefix="workbench-m1-")
 os.environ["WORKBENCH_DATA_DIR"] = _TMP
 os.environ["WORKBENCH_NO_BROWSER"] = "1"
+os.environ["HAIYU_SKIP_SHELL_HYDRATION"] = "1"
 os.environ["HAIYU_FETCH_DELAY_SECONDS"] = "0"
 
 

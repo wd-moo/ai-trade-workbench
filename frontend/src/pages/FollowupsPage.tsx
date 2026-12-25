@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import ProfileContextBar from "../components/ProfileContextBar";
 import type { FirstTouchItem, FollowupTask, FollowupWorkbench } from "../types";
 
 type Ctx = {
@@ -194,6 +195,7 @@ export default function FollowupsPage() {
       </div>
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
+      <ProfileContextBar />
       <div className="stat-grid followup-stats">
         <div className="stat-card">
           <span>待人工首触</span>

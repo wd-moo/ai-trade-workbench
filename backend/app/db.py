@@ -544,10 +544,27 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "follow_up_tasks", "paused_reason", "TEXT")
     _add_column(conn, "email_drafts", "marked_sent_at", "TEXT")
     _migrate_suppression_scope(conn)
+    _add_column(conn, "leads", "acquisition_channel", "TEXT")
+    _backfill_acquisition_channel(conn)
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
     _raise_schema_version(conn, 6)
+
+
+def _backfill_acquisition_channel(conn: sqlite3.Connection) -> None:
+    from .services.pipeline.channels import normalize_channel
+
+    rows = conn.execute(
+        "SELECT id FROM leads WHERE acquisition_channel IS NULL OR acquisition_channel = ''"
+    ).fetchall()
+    for row in rows:
+        first = conn.execute(
+            "SELECT source_type FROM source_records WHERE lead_id = ? ORDER BY id ASC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        channel = normalize_channel(first["source_type"]) if first else "unknown"
+        conn.execute("UPDATE leads SET acquisition_channel = ? WHERE id = ?", (channel, row["id"]))
 
 
 def _migrate_suppression_scope(conn: sqlite3.Connection) -> None:

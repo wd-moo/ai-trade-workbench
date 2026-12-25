@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { api } from "../api";
 import {
@@ -7,11 +7,9 @@ import {
   SIDEBAR_GROUPS_KEY,
   findNav,
 } from "../nav";
-import { profileSubtitle, profileTitle } from "../profileLabel";
 import type { Dashboard, Profile } from "../types";
 import CompletenessBanner from "./CompletenessBanner";
 import CreateCategoryModal from "./CreateCategoryModal";
-import EmptyProfileGuide from "./EmptyProfileGuide";
 import Icon from "./Icons";
 
 function readCollapsed(): boolean {
@@ -39,9 +37,7 @@ export default function Layout() {
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(readOpenGroups);
   const [profileEpoch, setProfileEpoch] = useState(0);
-  const [switcherOpen, setSwitcherOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const switcherRef = useRef<HTMLDivElement | null>(null);
   const location = useLocation();
   const currentNav = findNav(location.pathname);
 
@@ -66,14 +62,6 @@ export default function Layout() {
     localStorage.setItem(SIDEBAR_GROUPS_KEY, JSON.stringify(openGroups));
   }, [openGroups]);
 
-  useEffect(() => {
-    function onDocClick(event: MouseEvent) {
-      if (!switcherRef.current?.contains(event.target as Node)) setSwitcherOpen(false);
-    }
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, []);
-
   const currentProfile = dash?.current_profile ?? null;
   const currentProfileId = currentProfile?.id ?? null;
   const outletContext = useMemo(
@@ -82,16 +70,17 @@ export default function Layout() {
       currentProfileId,
       currentProfile,
       profileEpoch,
+      profiles,
+      switchProfile,
       openCreateCategory: () => setCreateOpen(true),
     }),
-    [currentProfileId, currentProfile, profileEpoch],
+    [currentProfileId, currentProfile, profileEpoch, profiles],
   );
 
   async function switchProfile(id: number) {
     await api.activateProfile(id);
     await refreshDash();
     setProfileEpoch((value) => value + 1);
-    setSwitcherOpen(false);
   }
 
   async function afterCreated(profile: Profile) {
@@ -104,8 +93,6 @@ export default function Layout() {
   function toggleGroup(id: string) {
     setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
   }
-
-  const currentSubtitle = profileSubtitle(currentProfile);
 
   return (
     <div className={`console-shell ${collapsed ? "is-collapsed" : ""}`}>
@@ -184,53 +171,6 @@ export default function Layout() {
             </nav>
           </div>
           <div className="topbar-right">
-            <div className="category-switcher" ref={switcherRef}>
-              <span className="switcher-label">当前品类 / 档案</span>
-              <button
-                type="button"
-                className="switcher-toggle"
-                onClick={() => setSwitcherOpen((value) => !value)}
-                aria-expanded={switcherOpen}
-              >
-                <span>
-                  <strong>{currentProfile ? profileTitle(currentProfile) : "未选择品类"}</strong>
-                  {currentSubtitle ? <em>{currentSubtitle}</em> : null}
-                </span>
-                <span className="caret">{switcherOpen ? "▴" : "▾"}</span>
-              </button>
-              {switcherOpen ? (
-                <div className="switcher-menu">
-                  {profiles.length === 0 ? <div className="switcher-empty">还没有品类</div> : null}
-                  {profiles.map((profile) => {
-                    const subtitle = profileSubtitle(profile);
-                    return (
-                      <button
-                        type="button"
-                        key={profile.id}
-                        className={profile.id === currentProfileId ? "active" : ""}
-                        onClick={() => switchProfile(profile.id).catch(() => undefined)}
-                      >
-                        <strong>{profileTitle(profile)}</strong>
-                        {subtitle ? <em>{subtitle}</em> : null}
-                      </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    className="switcher-create"
-                    onClick={() => {
-                      setSwitcherOpen(false);
-                      setCreateOpen(true);
-                    }}
-                  >
-                    + 新建品类
-                  </button>
-                </div>
-              ) : null}
-            </div>
-            <button type="button" className="navy topbar-create" onClick={() => setCreateOpen(true)}>
-              + 新建品类
-            </button>
             <span className="status-chip">AI 模式 {dash?.ai_mode || "A"}</span>
             <NavLink className="status-chip muted-chip" to="/followups">
               待跟进 {dash?.follow_up_due_today ?? 0}
@@ -258,13 +198,17 @@ export default function Layout() {
             </div>
           ) : null}
           {profiles.length === 0 ? (
-            <EmptyProfileGuide onCreate={() => setCreateOpen(true)} />
+            <div className="soft-hint muted">
+              还没有产品档案，也可以直接去「快速获客」输入关键词开始；需要精准模式时再
+              <button type="button" className="link-btn" onClick={() => setCreateOpen(true)}>
+                新建品类
+              </button>
+              。
+            </div>
           ) : (
             <CompletenessBanner profileId={currentProfileId} completeness={currentProfile?.completeness} />
           )}
-          {profiles.length === 0 && location.pathname !== "/settings" ? null : (
-            <Outlet context={outletContext} />
-          )}
+          <Outlet context={outletContext} />
         </div>
       </div>
       <CreateCategoryModal open={createOpen} onClose={() => setCreateOpen(false)} onCreated={afterCreated} />

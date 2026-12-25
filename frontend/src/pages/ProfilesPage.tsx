@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
+import CollapsibleSection from "../components/CollapsibleSection";
+import ProfileContextBar from "../components/ProfileContextBar";
 import { api } from "../api";
 import { safeHttpUrl } from "../safeUrl";
 import type {
@@ -255,6 +257,70 @@ export default function ProfilesPage() {
         </div>
       ) : null}
 
+      <ProfileContextBar />
+
+      {current ? (
+      <div className="card" id="ai-profile-card">
+        <h3>AI 生成 / 优化买家画像（sourcing 节点）</h3>
+        <p className="muted">
+          默认模式 A：复制带完整上下文的提示词，打开网页 AI，再把 JSON 粘贴回来校验入库。模式 B 可在设置中开启后直连。
+        </p>
+        <div className="grid-2">
+          <label className="field">
+            <span>网页 AI</span>
+            <select value={webAiId} onChange={(e) => setWebAiId(e.target.value)}>
+              {(settings?.web_ai_targets || []).map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>当前模式</span>
+            <input value={`模式 ${settings?.ai_mode || "A"}`} readOnly />
+          </label>
+        </div>
+        <div className="btn-row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={prepareSourcing} disabled={busy || !current}>
+            复制提示词并打开网页 AI
+          </button>
+          {settings?.ai_mode === "B" ? (
+            <button className="navy" onClick={executeSourcing} disabled={busy || !current}>
+              使用兼容 API 直接生成
+            </button>
+          ) : null}
+        </div>
+        {prepared ? (
+          <div style={{ marginTop: 12 }}>
+            <label className="field">
+              <span>已生成提示词（任务 #{prepared.job_id}）</span>
+              <textarea className="prompt-box" readOnly value={prepared.prompt} />
+            </label>
+            <div className="btn-row" style={{ margin: "8px 0" }}>
+              <button
+                onClick={() => navigator.clipboard.writeText(prepared.prompt)}
+              >
+                再次复制提示词
+              </button>
+            </div>
+            <label className="field">
+              <span>粘贴 AI 返回的 JSON</span>
+              <textarea
+                className="prompt-box"
+                value={paste}
+                onChange={(e) => setPaste(e.target.value)}
+                placeholder='{"target_markets":[...],"buyer_types":[...],"keywords":{...},"hs_codes":[...],"exclusion_rules":{...}}'
+              />
+            </label>
+            <button className="primary" onClick={applyPaste} disabled={busy || !paste.trim()}>
+              校验并写回档案
+            </button>
+          </div>
+        ) : null}
+      </div>
+      ) : null}
+
       {profiles.length === 0 && !draft.name ? (
         <div className="card empty">
           <h3>还没有产品档案</h3>
@@ -355,8 +421,7 @@ export default function ProfilesPage() {
               </label>
             </div>
 
-            <div className="card">
-              <h3>产品线</h3>
+            <CollapsibleSection title="产品线" summary="产品线与关键词">
               <table className="table">
                 <thead>
                   <tr>
@@ -425,10 +490,9 @@ export default function ProfilesPage() {
               >
                 添加产品线
               </button>
-            </div>
+            </CollapsibleSection>
 
-            <div className="card">
-              <h3>卖点</h3>
+            <CollapsibleSection title="卖点" summary="卖点与核实状态">
               {(draft.selling_points || []).map((point, idx) => (
                 <div
                   key={idx}
@@ -510,10 +574,9 @@ export default function ProfilesPage() {
               >
                 添加卖点
               </button>
-            </div>
+            </CollapsibleSection>
 
-            <div className="card">
-              <h3>待确认冲突词</h3>
+            <CollapsibleSection title="待确认冲突词" summary="冲突词">
               <p className="muted">只拦截这里显式列出的词。未配置时不会按其他企业的冲突项误拦。</p>
               <label className="field">
                 <span>每行一个冲突词</span>
@@ -532,10 +595,9 @@ export default function ProfilesPage() {
                   style={{ minHeight: 120 }}
                 />
               </label>
-            </div>
+            </CollapsibleSection>
 
-            <div className="card">
-              <h3>认证与商务条款</h3>
+            <CollapsibleSection title="认证与商务条款" summary="认证、MOQ、交期">
               {(draft.certifications || []).map((cert, idx) => (
                 <div className="grid-3" key={idx} style={{ marginBottom: 8 }}>
                   <input
@@ -604,10 +666,9 @@ export default function ProfilesPage() {
                   />
                 </label>
               </div>
-            </div>
+            </CollapsibleSection>
 
-            <div className="card">
-              <h3>买家画像</h3>
+            <CollapsibleSection title="买家画像" summary="目标市场、买家类型、排除规则">
               <p className="muted">可由 sourcing 节点生成，也可手工修改后保存。HS 编码一律视为候选，需核实。</p>
               <label className="field">
                 <span>目标市场（选填，每行：市场,优先级）</span>
@@ -707,67 +768,7 @@ export default function ProfilesPage() {
                   }}
                 />
               </label>
-            </div>
-
-            <div className="card">
-              <h3>AI 生成 / 优化买家画像（sourcing 节点）</h3>
-              <p className="muted">
-                默认模式 A：复制带完整上下文的提示词，打开网页 AI，再把 JSON 粘贴回来校验入库。模式 B 可在设置中开启后直连。
-              </p>
-              <div className="grid-2">
-                <label className="field">
-                  <span>网页 AI</span>
-                  <select value={webAiId} onChange={(e) => setWebAiId(e.target.value)}>
-                    {(settings?.web_ai_targets || []).map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  <span>当前模式</span>
-                  <input value={`模式 ${settings?.ai_mode || "A"}`} readOnly />
-                </label>
-              </div>
-              <div className="btn-row" style={{ marginTop: 12 }}>
-                <button className="primary" onClick={prepareSourcing} disabled={busy || !current}>
-                  复制提示词并打开网页 AI
-                </button>
-                {settings?.ai_mode === "B" ? (
-                  <button className="navy" onClick={executeSourcing} disabled={busy || !current}>
-                    使用兼容 API 直接生成
-                  </button>
-                ) : null}
-              </div>
-              {prepared ? (
-                <div style={{ marginTop: 12 }}>
-                  <label className="field">
-                    <span>已生成提示词（任务 #{prepared.job_id}）</span>
-                    <textarea className="prompt-box" readOnly value={prepared.prompt} />
-                  </label>
-                  <div className="btn-row" style={{ margin: "8px 0" }}>
-                    <button
-                      onClick={() => navigator.clipboard.writeText(prepared.prompt)}
-                    >
-                      再次复制提示词
-                    </button>
-                  </div>
-                  <label className="field">
-                    <span>粘贴 AI 返回的 JSON</span>
-                    <textarea
-                      className="prompt-box"
-                      value={paste}
-                      onChange={(e) => setPaste(e.target.value)}
-                      placeholder='{"target_markets":[...],"buyer_types":[...],"keywords":{...},"hs_codes":[...],"exclusion_rules":{...}}'
-                    />
-                  </label>
-                  <button className="primary" onClick={applyPaste} disabled={busy || !paste.trim()}>
-                    校验并写回档案
-                  </button>
-                </div>
-              ) : null}
-            </div>
+            </CollapsibleSection>
 
             <div className="btn-row">
               <button className="primary" onClick={save} disabled={busy}>

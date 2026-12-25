@@ -6,6 +6,7 @@ from typing import Any
 
 from ...db import dumps, get_conn, loads, row_to_dict
 from ...timeutil import now_iso
+from .channels import channel_label, normalize_channel
 from .textutil import normalize_domain, normalize_name
 
 
@@ -37,7 +38,22 @@ def serialize_lead(data: dict[str, Any]) -> dict[str, Any]:
     item["demand_hits"] = loads(item.get("demand_hits_json"), [])
     item["supply_hits"] = loads(item.get("supply_hits_json"), [])
     item["role_evidence"] = loads(item.get("role_evidence_json"), [])
+    channel = normalize_channel(item.get("acquisition_channel"))
+    item["acquisition_channel"] = channel
+    item["acquisition_channel_label"] = channel_label(channel)
+    item["source_note"] = _source_note(int(item["id"])) if item.get("id") else ""
     return item
+
+
+def _source_note(lead_id: int) -> str:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT source_name, source_url FROM source_records WHERE lead_id = ? ORDER BY id ASC LIMIT 1",
+            (lead_id,),
+        ).fetchone()
+    if not row:
+        return ""
+    return str(row["source_name"] or row["source_url"] or "")
 
 
 def find_duplicate(profile_id: int, domain: str, normalized_name: str) -> dict[str, Any] | None:
@@ -71,8 +87,8 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
                 profile_id, company_name, normalized_name, domain, website, country, buyer_type,
                 product_keywords, source_count, exclusion_flag, status, notes,
                 workspace_id, pipeline_status, workflow_run_id, last_completed_stage,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?)
+                acquisition_channel, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?)
             """,
             (
                 profile_id,
@@ -85,6 +101,7 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
                 payload.get("product_keywords") or "",
                 payload.get("notes") or "",
                 workflow_run_id,
+                normalize_channel(payload.get("acquisition_channel") or payload.get("source_type")),
                 stamp,
                 stamp,
             ),
@@ -145,6 +162,7 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "peer_review_status",
         "veto_reason",
         "role_reason",
+        "acquisition_channel",
     }
     json_fields = {
         "demand_hits_json",

@@ -10,7 +10,7 @@ type Ctx = {
   openCreateCategory?: () => void;
 };
 
-export default function ResearchPage() {
+export default function ResearchPage({ embedded = false }: { embedded?: boolean }) {
   const ctx = useOutletContext<Ctx>();
   const [items, setItems] = useState<Lead[]>([]);
   const [error, setError] = useState("");
@@ -23,12 +23,14 @@ export default function ResearchPage() {
 
   return (
     <div>
+      {!embedded ? (
       <div className="page-head">
         <div>
           <h2>官网背调与分层</h2>
           <p>未配置 API Key 时使用确定性规则和官网结构化摘要，不阻塞演示。分数 0–100，并给出 A/B/C。</p>
         </div>
       </div>
+      ) : null}
       {error ? <div className="error">{error}</div> : null}
       <div className="card">
         <table className="table">

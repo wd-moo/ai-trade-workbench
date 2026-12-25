@@ -6,7 +6,7 @@ import type { PeerReviewItem } from "../types";
 
 type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
 
-export default function PeerReviewPage() {
+export default function PeerReviewPage({ embedded = false }: { embedded?: boolean }) {
   const ctx = useOutletContext<Ctx>();
   const [items, setItems] = useState<PeerReviewItem[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -46,12 +46,14 @@ export default function PeerReviewPage() {
 
   return (
     <div>
+      {!embedded ? (
       <div className="page-head">
         <div>
           <h2>疑似同行人工复核</h2>
           <p>peer_suspected 不会直接删除。请根据证据片段确认是同行并排除，或确认为买家后放行。</p>
         </div>
       </div>
+      ) : null}
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
       <div className="review-layout">

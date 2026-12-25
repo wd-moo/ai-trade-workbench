@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { api } from "../api";
+import ProfileContextBar from "../components/ProfileContextBar";
 import { safeHttpUrl } from "../safeUrl";
 import type { ReviewItem } from "../types";
 
@@ -145,6 +146,7 @@ export default function ReviewPage() {
       {error ? <div className="error">{error}</div> : null}
       {message ? <div className="success">{message}</div> : null}
       {signatureHint ? <div className="soft-warn compact">{signatureHint}</div> : null}
+      <ProfileContextBar />
       <div className="review-layout">
         <div className="card review-list">
           {items.map((item) => (

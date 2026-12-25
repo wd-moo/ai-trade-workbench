@@ -229,6 +229,11 @@ export interface Lead {
   pages?: LeadPage[];
   peer_review_status?: string;
   veto_reason?: string;
+  status?: string;
+  acquisition_channel?: string;
+  acquisition_channel_label?: string;
+  source_note?: string;
+  created_at?: string;
 }
 
 export interface PeerReviewItem {
@@ -335,6 +340,8 @@ export interface CrmCustomer {
   email?: string;
   mx_status?: string;
   stage: string;
+  acquisition_channel?: string;
+  acquisition_channel_label?: string;
   expected_amount_usd?: number | null;
   next_action?: string;
   next_action_due?: string;
@@ -654,6 +661,37 @@ export interface LocalCliInfo {
   version: string;
   source: string;
   notes: string;
+  runnable?: boolean;
+  status?: string;
+  install_hint?: string;
+  desktop_app_found?: boolean;
+  desktop_app_path?: string;
+}
+
+export interface LocalCliScan {
+  items: LocalCliInfo[];
+  non_runnable: LocalCliInfo[];
+  shell_hydration: { ok: boolean; shell: string; reason: string; cached?: boolean; segments: number };
+  scanned_dirs: { dir: string; source: string }[];
+}
+
+export interface AcquisitionChannel {
+  key: string;
+  label: string;
+  status: "live" | "pending";
+  note: string;
+}
+
+export interface StepResult {
+  step: string;
+  run_id?: string;
+  processed?: number;
+  skipped?: number;
+  failed?: number;
+  auto_prepared?: number;
+  lead_ids?: number[];
+  imported?: { created: number; duplicates: number; input_count: number; lead_ids: number[] };
+  stats: PipelineStats;
 }
 
 export interface LocalCliTestResult {

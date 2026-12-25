@@ -1,6 +1,36 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { LocalCliInfo, LocalCliTestResult, PromptTemplate, Settings, WebAiTarget } from "../types";
+import CollapsibleSection from "../components/CollapsibleSection";
+import type { LocalCliInfo, LocalCliScan, LocalCliTestResult, PromptTemplate, Settings, WebAiTarget } from "../types";
+
+function statusText(status?: string): string {
+  return (
+    { ready: "已发现", missing: "未安装", untrusted: "路径不可信", desktop_only: "仅桌面版", not_runnable: "暂不可用" } as Record<string, string>
+  )[status || ""] || "未知";
+}
+
+function statusTagClass(status?: string): string {
+  return status === "ready" ? "ok" : status === "untrusted" ? "conflict" : "warn";
+}
+
+function sourceText(source?: string): string {
+  return (
+    {
+      custom: "自定义路径",
+      PATH: "PATH",
+      shell_path: "登录 shell PATH",
+      common_dir: "常见安装目录",
+      codex_app: "Codex 桌面版内置",
+    } as Record<string, string>
+  )[source || ""] || source || "—";
+}
+
+function shellText(scan: LocalCliScan | null): string {
+  const h = scan?.shell_hydration;
+  if (!h) return "未扫描";
+  if (h.ok) return `${h.shell}，读取到 ${h.segments} 个目录`;
+  return `未使用：${h.reason}`;
+}
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -10,12 +40,13 @@ export default function SettingsPage() {
   const [error, setError] = useState("");
   const [ok, setOk] = useState("");
   const [busy, setBusy] = useState(false);
-  const [clis, setClis] = useState<LocalCliInfo[]>([]);
+  const [scan, setScan] = useState<LocalCliScan | null>(null);
+  const clis = scan?.items || [];
   const [cliTests, setCliTests] = useState<Record<string, LocalCliTestResult | "running">>({});
 
   async function scanClis() {
     try {
-      setClis((await api.listLocalClis()).items);
+      setScan(await api.listLocalClis());
     } catch (err) {
       setError((err as Error).message);
     }
@@ -107,76 +138,7 @@ export default function SettingsPage() {
         </div>
       ) : null}
 
-      <div className="card">
-        <h3>本机 AI CLI（推荐 · 优先本地订阅）</h3>
-        <p className="muted">
-          自动发现本机已登录的 Gemini / Codex / Claude Code / Grok CLI，直接使用你的订阅额度，无需 API Key。（Antigravity CLI 因当前版本缺少只读/禁工具参数暂未开放）
-          仍需人工审核，系统不会自动发信。
-        </p>
-        <div className="btn-row" style={{ marginBottom: 10 }}>
-          <button onClick={scanClis}>重新扫描本机 CLI</button>
-          <button
-            className={settings.ai_mode === "local_cli" ? "primary" : ""}
-            onClick={() => save({ ai_mode: "local_cli" })}
-            disabled={busy}
-          >
-            {settings.ai_mode === "local_cli" ? "当前：本机 CLI 订阅模式" : "切换到本机 CLI 订阅模式"}
-          </button>
-        </div>
-        <div className="mode-switch">
-          {clis.map((cli) => {
-            const test = cliTests[cli.id];
-            return (
-              <div
-                key={cli.id}
-                className={`mode-card ${settings.local_cli_provider === cli.id ? "active" : ""}`}
-                onClick={() => setSettings({ ...settings, local_cli_provider: cli.id })}
-              >
-                <h4>
-                  {cli.name} · {cli.found ? "已发现" : "未安装"}
-                </h4>
-                <p>{cli.found ? `${cli.path}（${cli.source}）` : cli.notes}</p>
-                {cli.found ? <p>版本：{cli.version || "未知"}</p> : null}
-                <div className="btn-row">
-                  <button
-                    disabled={!cli.found || test === "running"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      testCli(cli.id);
-                    }}
-                  >
-                    {test === "running" ? "测试中…" : "连通测试"}
-                  </button>
-                </div>
-                {test && test !== "running" ? (
-                  <p className={test.ok ? "success" : "error"}>
-                    {test.ok ? `成功 ${test.elapsed_ms}ms：${test.output}` : `失败：${test.error}`}
-                  </p>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-        <div className="grid-2" style={{ marginTop: 12 }}>
-          <label className="field">
-            <span>主力 CLI</span>
-            <input value={settings.local_cli_provider || ""} readOnly />
-          </label>
-          <label className="field">
-            <span>模型名（可选）</span>
-            <input
-              value={settings.local_cli_model || ""}
-              placeholder="留空使用 CLI 默认模型"
-              onChange={(e) => setSettings({ ...settings, local_cli_model: e.target.value })}
-            />
-          </label>
-        </div>
-        <div className="btn-row" style={{ marginTop: 12 }}>
-          <button className="primary" onClick={() => save()} disabled={busy}>
-            保存本机 CLI 设置
-          </button>
-        </div>
-      </div>
+
 
       <div className="card">
         <h3>AI 默认模式</h3>
@@ -218,7 +180,108 @@ export default function SettingsPage() {
       </div>
 
       <div className="card">
-        <h3>网页 AI 快捷入口</h3>
+        <h3>本机 AI CLI（推荐 · 优先本地订阅）</h3>
+        <div className="btn-row" style={{ marginBottom: 10 }}>
+          <button onClick={scanClis}>重新扫描本机 CLI</button>
+          <button
+            className={settings.ai_mode === "local_cli" ? "primary" : ""}
+            onClick={() => save({ ai_mode: "local_cli" })}
+            disabled={busy}
+          >
+            {settings.ai_mode === "local_cli" ? "当前：本机 CLI 订阅模式" : "切换到本机 CLI 订阅模式"}
+          </button>
+        </div>
+        <div className="mode-switch">
+          {clis.map((cli) => {
+            const test = cliTests[cli.id];
+            const runnable = cli.runnable !== false && cli.found;
+            return (
+              <div
+                key={cli.id}
+                className={`mode-card ${settings.local_cli_provider === cli.id ? "active" : ""} ${runnable ? "" : "disabled"}`}
+                onClick={() => {
+                  if (runnable) setSettings({ ...settings, local_cli_provider: cli.id });
+                }}
+              >
+                <h4>
+                  {cli.name} <span className={`tag ${statusTagClass(cli.status)}`}>{statusText(cli.status)}</span>
+                </h4>
+                <p>{cli.found ? `${cli.path}（来源：${sourceText(cli.source)}）` : cli.notes}</p>
+                {cli.found ? <p>版本：{cli.version || "未知"}</p> : null}
+                {cli.desktop_app_found ? <p className="muted">桌面版：{cli.desktop_app_path}</p> : null}
+                {!cli.found && cli.install_hint ? <p className="muted">安装提示：{cli.install_hint}</p> : null}
+                <div className="btn-row">
+                  <button
+                    disabled={!runnable || test === "running"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      testCli(cli.id);
+                    }}
+                  >
+                    {test === "running" ? "测试中…" : "连通测试"}
+                  </button>
+                </div>
+                {test && test !== "running" ? (
+                  <p className={test.ok ? "success" : "error"}>
+                    {test.ok ? `成功 ${test.elapsed_ms}ms：${test.output}` : `失败：${test.error}`}
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
+          {(scan?.non_runnable || []).map((cli) => (
+            <div key={cli.id} className="mode-card disabled">
+              <h4>
+                {cli.name} <span className="tag warn">暂不可用</span>
+                {cli.desktop_app_found ? <span className="tag">已装桌面版</span> : null}
+                {cli.found ? <span className="tag">已装命令行</span> : null}
+              </h4>
+              <p>{cli.notes}</p>
+              {cli.desktop_app_path ? <p className="muted">桌面版：{cli.desktop_app_path}</p> : null}
+              {cli.found ? <p className="muted">{cli.path}</p> : null}
+              {cli.install_hint ? <p className="muted">{cli.install_hint}</p> : null}
+            </div>
+          ))}
+        </div>
+        <div className="grid-2" style={{ marginTop: 12 }}>
+          <label className="field">
+            <span>主力 CLI</span>
+            <input value={settings.local_cli_provider || ""} readOnly />
+          </label>
+          <label className="field">
+            <span>模型名（可选）</span>
+            <input
+              value={settings.local_cli_model || ""}
+              placeholder="留空使用 CLI 默认模型"
+              onChange={(e) => setSettings({ ...settings, local_cli_model: e.target.value })}
+            />
+          </label>
+        </div>
+        <div className="btn-row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => save()} disabled={busy}>
+            保存本机 CLI 设置
+          </button>
+        </div>
+        <CollapsibleSection title="扫描详情与说明" summary="登录 shell PATH、扫描目录、安全说明">
+          <p className="muted">
+            自动发现本机已登录的 Gemini / Codex / Claude Code / Grok CLI，直接使用你的订阅额度，无需 API Key。仍需人工审核，系统不会自动发信。
+          </p>
+          <p className="muted">
+            发现顺序：当前 PATH → 登录 shell PATH（{shellText(scan)}）→ 常见安装目录（Homebrew、~/.local/bin、Volta、asdf/mise shims、nvm/fnm、pnpm/yarn/bun、~/.grok/bin）→ Codex / ChatGPT 桌面版内置 CLI。
+            真实路径不在可信安装目录内的可执行文件会被忽略。Antigravity 仅检测，不会作为执行后端。
+          </p>
+          <p className="muted">已扫描目录 {scan?.scanned_dirs?.length ?? 0} 个：</p>
+          <ul className="muted">
+            {(scan?.scanned_dirs || []).map((d) => (
+              <li key={d.dir}>
+                {d.dir}（{sourceText(d.source)}）
+              </li>
+            ))}
+          </ul>
+        </CollapsibleSection>
+      </div>
+
+      <CollapsibleSection title="网页 AI 快捷入口" summary="模式 A 使用的网页 AI 网址">
         <table className="table">
           <thead>
             <tr>
@@ -258,10 +321,9 @@ export default function SettingsPage() {
         <button className="primary" onClick={() => save()} disabled={busy}>
           保存快捷入口
         </button>
-      </div>
+      </CollapsibleSection>
 
-      <div className="card">
-        <h3>OpenAI 兼容 API</h3>
+      <CollapsibleSection title="OpenAI 兼容 API" summary="模式 B：Base URL / 模型 / Key">
         <div className="grid-2">
           <label className="field">
             <span>Base URL</span>
@@ -298,10 +360,9 @@ export default function SettingsPage() {
             清除本机 Key
           </button>
         </div>
-      </div>
+      </CollapsibleSection>
 
-      <div className="card">
-        <h3>模式 C 占位</h3>
+      <CollapsibleSection title="模式 C 占位" summary="预留，当前不调用">
         <div className="grid-2">
           <label className="field">
             <span>CLI 名称</span>
@@ -324,10 +385,9 @@ export default function SettingsPage() {
         <button onClick={() => save()} disabled={busy}>
           保存 CLI 占位
         </button>
-      </div>
+      </CollapsibleSection>
 
-      <div className="card">
-        <h3>提示词模板 P1–P6</h3>
+      <CollapsibleSection title="提示词模板 P1–P6" summary="查看与编辑内置提示词">
         <div className="btn-row" style={{ marginBottom: 10 }}>
           {templates.map((tpl) => (
             <button
@@ -382,10 +442,9 @@ export default function SettingsPage() {
             </div>
           </>
         ) : null}
-      </div>
+      </CollapsibleSection>
 
-      <div className="card">
-        <h3>一键备份</h3>
+      <CollapsibleSection title="一键备份" summary="导出本地数据 zip">
         <p className="muted">导出 zip，包含本地数据库与公开设置。默认不含 API Key。</p>
         <button
           className="navy"
@@ -400,7 +459,7 @@ export default function SettingsPage() {
         >
           导出备份 zip
         </button>
-      </div>
+      </CollapsibleSection>
     </div>
   );
 }

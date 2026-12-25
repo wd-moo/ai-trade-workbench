@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -27,6 +27,10 @@ from ..services.crm.samples import (
     patch_sample,
     review_queue,
 )
+from ..services.crm.store import STAGE_LABELS
+from ..services.export import CUSTOMER_HEADERS, export_response
+from ..services.pipeline.channels import channel_label, normalize_channel
+from ..services.pipeline.store import get_lead
 from ..services.pipeline.runner import current_profile_id
 from ..services.profiles import get_profile, list_profiles
 from ..services.settings_store import update_public_settings
@@ -135,9 +139,29 @@ def _current_write_profile_id(explicit: int | None = None) -> int:
     return current
 
 
+def _enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for item in items:
+        lead = get_lead(int(item["lead_id"])) if item.get("lead_id") else None
+        channel = lead.get("acquisition_channel") if lead else "unknown"
+        enriched = dict(item)
+        enriched["acquisition_channel"] = normalize_channel(channel)
+        enriched["acquisition_channel_label"] = channel_label(channel)
+        enriched["source_note"] = (lead or {}).get("source_note") or ""
+        enriched["_lead"] = lead
+        out.append(enriched)
+    return out
+
+
+def _public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in item.items() if k != "_lead"} for item in items]
+
+
 @router.get("/overview")
 def api_crm_overview(profile_id: int | None = None) -> dict[str, Any]:
-    return overview(_profile_id(profile_id))
+    data = overview(_profile_id(profile_id))
+    data["customers"] = _public(_enrich_customers(data.get("customers") or []))
+    return data
 
 
 @router.post("/import-leads")
@@ -148,7 +172,51 @@ def api_import_leads(profile_id: int | None = None) -> dict[str, Any]:
 @router.get("/customers")
 def api_list_customers(profile_id: int | None = None) -> dict[str, Any]:
     data = overview(_profile_id(profile_id))
+    data["customers"] = _public(_enrich_customers(data.get("customers") or []))
     return {"items": data["customers"], "funnel": data["funnel"], "auto_send": False}
+
+
+@router.get("/customers/export")
+def api_export_customers(
+    format: str = Query("csv"),
+    profile_id: int | None = None,
+    tier: str | None = None,
+    channel: str | None = None,
+    status: str | None = None,
+    stage: str | None = None,
+    run_id: str | None = None,
+):
+    items = _enrich_customers(overview(_profile_id(profile_id)).get("customers") or [])
+    wanted_stage = stage or status
+    rows = []
+    for item in items:
+        lead = item.get("_lead") or {}
+        if tier and (item.get("tier") or "") != tier:
+            continue
+        if channel and item.get("acquisition_channel") != normalize_channel(channel):
+            continue
+        if wanted_stage and item.get("stage") != wanted_stage:
+            continue
+        if run_id and lead.get("workflow_run_id") != run_id:
+            continue
+        contacts = lead.get("contacts") or []
+        contact = next((c for c in contacts if c.get("email") == item.get("email")), None) or (contacts[0] if contacts else {})
+        rows.append(
+            [
+                item.get("company_name"),
+                item.get("website"),
+                item.get("country"),
+                contact.get("full_name") or "",
+                item.get("email") or "",
+                item.get("mx_status") or "",
+                item.get("tier") or "",
+                STAGE_LABELS.get(item.get("stage") or "", item.get("stage") or ""),
+                item.get("acquisition_channel_label"),
+                item.get("source_note"),
+                item.get("created_at"),
+            ]
+        )
+    return export_response(format, "haiyu-customers", CUSTOMER_HEADERS, rows)
 
 
 @router.post("/customers")

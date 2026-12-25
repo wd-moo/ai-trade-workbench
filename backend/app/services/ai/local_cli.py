@@ -98,6 +98,30 @@ def _injected_test_dirs() -> list[str]:
     return out
 
 
+def _extra_user_bin_dirs() -> list[str]:
+    """包管理器/安装器的固定全局 bin 目录（不含 shims、不含任意 PATH 目录）。"""
+    home = Path.home()
+    return [
+        str(home / ".bun/bin"),
+        str(home / ".grok/bin"),
+        str(home / ".yarn/bin"),
+        str(home / ".local/share/pnpm"),
+        str(home / "Library/pnpm"),
+    ]
+
+
+def _app_roots() -> list[str]:
+    return [str(Path.home() / "Applications"), "/Applications"]
+
+
+_CODEX_APPS = ("ChatGPT.app", "Codex.app")
+_CODEX_APP_SUBDIRS = ("Contents/Resources/codex-cli/bin", "Contents/Resources")
+
+
+def _codex_app_bin_dirs() -> list[str]:
+    return [os.path.join(root, app, sub) for sub in _CODEX_APP_SUBDIRS for root in _app_roots() for app in _CODEX_APPS]
+
+
 def _trusted_bin_dirs() -> list[str]:
     home = Path.home()
     dirs = [
@@ -105,6 +129,7 @@ def _trusted_bin_dirs() -> list[str]:
         str(home / ".volta/bin"), str(home / "bin"),
     ]
     dirs += glob.glob(str(home / ".nvm/versions/node/*/bin"))
+    dirs += _extra_user_bin_dirs() + _codex_app_bin_dirs()
     if not local_cli_disabled():
         for d in (os.environ.get("HAIYU_TEST_CLI_TRUSTED_DIRS") or "").split(os.pathsep):
             if d.strip() and os.path.isabs(d.strip()):
@@ -117,6 +142,8 @@ def _trusted_roots() -> list[str]:
     home = Path.home()
     roots = list(_trusted_bin_dirs())
     exact_only = {str(home / "bin"), os.path.realpath(str(home / "bin"))}
+    for d in (str(home / ".local/share/pnpm"), str(home / "Library/pnpm"), *_codex_app_bin_dirs()):
+        exact_only.update({d, os.path.realpath(d)})
     test_dirs = set()
     if not local_cli_disabled():
         for d in (os.environ.get("HAIYU_TEST_CLI_TRUSTED_DIRS") or "").split(os.pathsep):
@@ -185,23 +212,143 @@ def sanitize_custom_paths(mapping: Any) -> dict[str, str]:
     return out
 
 
-def search_dirs() -> list[tuple[str, str]]:
-    """返回 (目录, 来源) 列表，PATH 优先。"""
+SHELL_HYDRATION_TIMEOUT_SEC = 5.0
+SHELL_HYDRATION_TTL_SEC = 600.0
+_SHELL_ALLOWED_DIRS = ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/run/current-system/sw/bin")
+_SHELL_ALLOWED_NAMES = frozenset({"bash", "zsh", "fish", "sh", "dash", "ksh"})
+_PATH_START = "__HAIYU_PATH_START__"
+_PATH_END = "__HAIYU_PATH_END__"
+_SHELL_CACHE: dict[str, Any] = {}
+
+
+def reset_shell_cache() -> None:
+    _SHELL_CACHE.clear()
+
+
+def shell_hydration_skipped() -> bool:
+    return bool(os.environ.get("HAIYU_SKIP_SHELL_HYDRATION", "").strip()) or local_cli_disabled()
+
+
+def _allowed_shell() -> str | None:
+    """仅接受系统/包管理器目录下的常见 shell，拒绝任意 $SHELL。"""
+    raw = (os.environ.get("SHELL") or "").strip()
+    if not raw or not os.path.isabs(raw) or _SHELL_META.search(raw) or ".." in Path(raw).parts:
+        return None
+    directory, name = os.path.split(os.path.normpath(raw))
+    if name not in _SHELL_ALLOWED_NAMES or directory not in _SHELL_ALLOWED_DIRS:
+        return None
+    return raw if _is_exec_file(raw) else None
+
+
+def parse_shell_path(output: str) -> list[str]:
+    match = re.search(re.escape(_PATH_START) + r"(.*?)" + re.escape(_PATH_END), output or "", re.S)
+    if not match:
+        return []
+    segments: list[str] = []
+    for part in match.group(1).strip().split(os.pathsep):
+        part = part.strip()
+        if (
+            part
+            and os.path.isabs(part)
+            and len(part) < 1024
+            and not re.search(r"[\x00-\x1f]", part)
+            and part not in segments
+        ):
+            segments.append(part)
+    return segments[:100]
+
+
+def hydrate_shell_path(timeout_sec: float | None = None, refresh: bool = False) -> dict[str, Any]:
+    """用登录+交互 shell（-ilc + 哨兵）读取用户 PATH。失败安全降级为空列表；结果短期缓存。"""
+    now = time.monotonic()
+    cached = _SHELL_CACHE.get("value")
+    if cached and not refresh and now - _SHELL_CACHE["at"] < SHELL_HYDRATION_TTL_SEC:
+        return {**cached, "cached": True}
+    result = _probe_shell_path(timeout_sec if timeout_sec is not None else SHELL_HYDRATION_TIMEOUT_SEC)
+    _SHELL_CACHE.update(value=result, at=now)
+    return {**result, "cached": False}
+
+
+def _probe_shell_path(timeout: float) -> dict[str, Any]:
+    base = {"ok": False, "segments": [], "shell": "", "reason": ""}
+    if os.name == "nt":
+        return {**base, "reason": "unsupported_platform"}
+    if shell_hydration_skipped():
+        return {**base, "reason": "skipped"}
+    shell = _allowed_shell()
+    if shell is None:
+        return {**base, "reason": "shell_not_allowed"}
+    env = {k: os.environ[k] for k in _ENV_KEEP if os.environ.get(k)}
+    env["HAIYU_SHELL_PATH_PROBE"] = "1"
+    env["TERM"] = "dumb"
+    script = f"echo {_PATH_START}; printenv PATH; echo {_PATH_END}"
+    try:
+        proc = subprocess.Popen(
+            [shell, "-ilc", script],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=tempfile.gettempdir(),
+            start_new_session=True,
+        )
+    except OSError:
+        return {**base, "shell": shell, "reason": "spawn_failed"}
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        return {**base, "shell": shell, "reason": "timeout"}
+    segments = parse_shell_path(out[:65536].decode("utf-8", "replace"))
+    if not segments:
+        return {**base, "shell": shell, "reason": "no_path_in_output"}
+    return {"ok": True, "segments": segments, "shell": shell, "reason": "none"}
+
+
+def _fallback_dirs() -> list[str]:
     home = Path.home()
-    dirs: list[tuple[str, str]] = []
-    for d in (os.environ.get("PATH") or "").split(os.pathsep):
-        if d:
-            dirs.append((d, "PATH"))
-    common = [
+    dirs = [
         "/opt/homebrew/bin",
         "/usr/local/bin",
         str(home / ".local/bin"),
         str(home / ".npm-global/bin"),
         str(home / ".volta/bin"),
+        str(home / ".asdf/shims"),
+        str(home / ".local/share/mise/shims"),
+        str(home / ".bun/bin"),
+        str(home / ".grok/bin"),
+        str(home / ".yarn/bin"),
+        str(home / ".local/share/pnpm"),
+        str(home / "Library/pnpm"),
         str(home / "bin"),
+        "/home/linuxbrew/.linuxbrew/bin",
     ]
-    common += sorted(glob.glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
-    for d in common:
+    for var, sub in (("PNPM_HOME", ""), ("BUN_INSTALL", "bin"), ("VOLTA_HOME", "bin"), ("NPM_CONFIG_PREFIX", "bin"), ("npm_config_prefix", "bin")):
+        value = (os.environ.get(var) or "").strip()
+        if value and os.path.isabs(value):
+            dirs.append(os.path.join(value, sub) if sub else value)
+    dirs += sorted(glob.glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
+    dirs += sorted(glob.glob(str(home / ".fnm/node-versions/*/installation/bin")), reverse=True)
+    dirs += sorted(glob.glob(str(home / ".local/share/fnm/node-versions/*/installation/bin")), reverse=True)
+    dirs.append(str(home / ".local/share/fnm/aliases/default/bin"))
+    return dirs
+
+
+def search_dirs(hydrate: bool = True) -> list[tuple[str, str]]:
+    """返回 (目录, 来源) 列表：PATH → 登录 shell PATH → 回退目录。仅用于发现，是否可执行由 realpath 可信检查决定。"""
+    dirs: list[tuple[str, str]] = []
+    for d in (os.environ.get("PATH") or "").split(os.pathsep):
+        if d:
+            dirs.append((d, "PATH"))
+    if hydrate and not shell_hydration_skipped():
+        for d in hydrate_shell_path()["segments"]:
+            dirs.append((d, "shell_path"))
+    for d in _fallback_dirs():
         dirs.append((d, "common_dir"))
     seen: set[str] = set()
     result = []
@@ -212,25 +359,64 @@ def search_dirs() -> list[tuple[str, str]]:
     return result
 
 
+def _discovery_roots() -> list[str]:
+    home = Path.home()
+    extra = [
+        home / ".asdf", home / ".local/share/mise", home / ".fnm", home / ".local/share/fnm",
+        home / ".nvm", home / ".volta", home / ".bun", home / ".grok", home / ".yarn",
+        home / ".local/share/pnpm", home / "Library/pnpm", home / ".npm-global",
+        Path("/opt/homebrew"), Path("/usr/local"), Path("/home/linuxbrew/.linuxbrew"),
+    ]
+    for root in _app_roots():
+        extra += [Path(root) / app for app in _CODEX_APPS]
+    roots = list(_trusted_roots())
+    for item in extra:
+        roots += [str(item), os.path.realpath(str(item))]
+    return roots
+
+
+def realpath_trusted(path: str) -> bool:
+    """发现到的可执行文件，其 realpath 必须落在可信安装前缀内（/tmp、/usr/bin 等不可信）。"""
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+    return any(_under(real, r) for r in _discovery_roots())
+
+
 def _is_exec_file(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def locate(spec: CliSpec, custom_paths: dict[str, str] | None = None) -> tuple[str | None, str]:
+def codex_app_candidates() -> list[str]:
+    return [os.path.join(d, "codex") for d in _codex_app_bin_dirs()]
+
+
+def locate_detail(
+    spec: CliSpec, custom_paths: dict[str, str] | None = None, hydrate: bool = True
+) -> dict[str, Any]:
     custom = (custom_paths or {}).get(spec.id)
     if custom:
         try:
-            return validate_custom_path(spec.id, custom), "custom"
+            return {"path": validate_custom_path(spec.id, custom), "source": "custom", "untrusted": ""}
         except ValueError:
             pass
-    for directory, source in search_dirs():
-        candidate = os.path.join(directory, spec.command)
-        if _is_exec_file(candidate):
-            return candidate, source
-    found = shutil.which(spec.command)
-    if found:
-        return found, "PATH"
-    return None, ""
+    candidates = [(os.path.join(d, spec.command), src) for d, src in search_dirs(hydrate)]
+    if spec.id == "codex":
+        candidates += [(p, "codex_app") for p in codex_app_candidates()]
+    untrusted = ""
+    for candidate, source in candidates:
+        if not _is_exec_file(candidate):
+            continue
+        if realpath_trusted(candidate):
+            return {"path": candidate, "source": source, "untrusted": ""}
+        untrusted = untrusted or candidate
+    return {"path": None, "source": "", "untrusted": untrusted}
+
+
+def locate(spec: CliSpec, custom_paths: dict[str, str] | None = None) -> tuple[str | None, str]:
+    found = locate_detail(spec, custom_paths)
+    return found["path"], found["source"]
 
 
 _ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM",
@@ -242,7 +428,7 @@ _ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TER
 def _run_env() -> dict[str, str]:
     """严格白名单环境变量，绝不透传宿主机其它变量。"""
     env = {k: os.environ[k] for k in _ENV_KEEP if os.environ.get(k)}
-    extra = [d for d, _ in search_dirs()]
+    extra = [d for d, src in search_dirs() if src == "PATH" or realpath_trusted(d)]
     env["PATH"] = os.pathsep.join(dict.fromkeys(extra + (env.get("PATH") or "").split(os.pathsep)))
     return env
 
@@ -265,12 +451,29 @@ def _probe_version(path: str) -> str:
         return ""
 
 
-def discover_local_clis(custom_paths: dict[str, str] | None = None) -> list[dict[str, Any]]:
+_INSTALL_HINTS = {
+    "gemini": "npm install -g @google/gemini-cli，然后运行 gemini 完成登录",
+    "codex": "npm install -g @openai/codex，或安装 Codex / ChatGPT 桌面版，然后运行 codex login",
+    "claude": "npm install -g @anthropic-ai/claude-code，然后运行 claude 完成登录",
+    "grok": "按 xAI 官方文档安装 grok 命令行并登录（默认安装到 ~/.grok/bin）",
+}
+_ANTIGRAVITY_REASON = "agy 暂不作为执行后端：其非交互调用方式尚未经过只读/禁工具安全评审，仅做检测与提示"
+
+
+def discover_local_clis(custom_paths: dict[str, str] | None = None, hydrate: bool = False) -> list[dict[str, Any]]:
     if local_cli_disabled():
         raise LocalCliError("发布环境已禁用本机 CLI 模式")
     items = []
     for spec in CLI_SPECS.values():
-        path, source = locate(spec, custom_paths)
+        found = locate_detail(spec, custom_paths, hydrate=hydrate)
+        path = found["path"]
+        if path:
+            status, notes = "ready", spec.notes
+        elif found["untrusted"]:
+            status = "untrusted"
+            notes = f"在 {found['untrusted']} 发现同名命令，但真实路径不在可信安装目录内，已忽略"
+        else:
+            status, notes = "missing", f"未检测到 {spec.command}，请先安装并登录"
         items.append(
             {
                 "id": spec.id,
@@ -279,11 +482,70 @@ def discover_local_clis(custom_paths: dict[str, str] | None = None) -> list[dict
                 "found": bool(path),
                 "path": path or "",
                 "version": _probe_version(path) if path else "",
-                "source": source,
-                "notes": spec.notes if path else f"未检测到 {spec.command}，请先安装并登录",
+                "source": found["source"],
+                "notes": notes,
+                "runnable": bool(path),
+                "status": status,
+                "install_hint": _INSTALL_HINTS.get(spec.id, ""),
+                "desktop_app_found": False,
+                "desktop_app_path": "",
             }
         )
+    for item in items:
+        if item["id"] == "codex" and item["source"] == "codex_app":
+            item["desktop_app_found"] = True
+            item["desktop_app_path"] = item["path"]
     return items
+
+
+def antigravity_entry(hydrate: bool = False) -> dict[str, Any]:
+    """Antigravity 仅检测不执行：永远 runnable=False，且不在 CLI_SPECS 内。"""
+    desktop = next(
+        (p for p in (os.path.join(r, "Antigravity.app") for r in _app_roots()) if os.path.isdir(p)), ""
+    )
+    cli_path, cli_source = "", ""
+    for directory, source in search_dirs(hydrate):
+        candidate = os.path.join(directory, "agy")
+        if _is_exec_file(candidate):
+            cli_path, cli_source = candidate, source
+            break
+    if desktop and not cli_path:
+        status, notes = "desktop_only", f"已装桌面版但未装 agy 命令行。{_ANTIGRAVITY_REASON}"
+    elif cli_path:
+        status, notes = "not_runnable", f"已检测到 agy 命令行。{_ANTIGRAVITY_REASON}"
+    else:
+        status, notes = "missing", f"未检测到 Antigravity。{_ANTIGRAVITY_REASON}"
+    return {
+        "id": "agy",
+        "name": "Antigravity (agy)",
+        "command": "agy",
+        "found": bool(cli_path),
+        "path": cli_path,
+        "version": "",
+        "source": cli_source,
+        "notes": notes,
+        "runnable": False,
+        "status": status,
+        "install_hint": "安装 agy 命令行后仍不会被用作执行后端" if not cli_path else "",
+        "desktop_app_found": bool(desktop),
+        "desktop_app_path": desktop,
+    }
+
+
+def scan_local_clis(custom_paths: dict[str, str] | None = None, hydrate: bool = True, refresh: bool = False) -> dict[str, Any]:
+    if local_cli_disabled():
+        raise LocalCliError("发布环境已禁用本机 CLI 模式")
+    if refresh:
+        reset_shell_cache()
+    shell = hydrate_shell_path() if hydrate else {"ok": False, "segments": [], "shell": "", "reason": "skipped"}
+    items = discover_local_clis(custom_paths, hydrate=hydrate)
+    dirs = [{"dir": d, "source": src} for d, src in search_dirs(hydrate) if os.path.isdir(d)]
+    return {
+        "items": items,
+        "non_runnable": [antigravity_entry(hydrate)],
+        "shell_hydration": {k: shell.get(k) for k in ("ok", "shell", "reason", "cached")} | {"segments": len(shell["segments"])},
+        "scanned_dirs": dirs,
+    }
 
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]{0,99}$")

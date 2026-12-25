@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from ..services.ai.local_cli import CLI_IDS, clamp_timeout, local_cli_disabled, discover_local_clis, probe_cli, sanitize_custom_paths
+from ..services.ai.local_cli import CLI_IDS, clamp_timeout, local_cli_disabled, scan_local_clis, probe_cli, sanitize_custom_paths
 from ..services.ai.providers import normalize_mode
 from ..services.ai.templates import get_template, list_templates, seed_prompt_templates, update_template
 from ..services.backup import build_backup_zip
@@ -101,11 +101,11 @@ class LocalCliTest(BaseModel):
 
 
 @router.get("/settings/local-clis")
-def api_local_clis() -> dict[str, Any]:
+def api_local_clis(refresh: bool = False) -> dict[str, Any]:
     if local_cli_disabled():
         raise HTTPException(status_code=400, detail="发布环境已禁用 local_cli 模式")
     custom = get_public_settings().get("local_cli_custom_paths") or {}
-    return {"items": discover_local_clis(custom)}
+    return scan_local_clis(custom, hydrate=True, refresh=refresh)
 
 
 @router.post("/settings/local-clis/test")

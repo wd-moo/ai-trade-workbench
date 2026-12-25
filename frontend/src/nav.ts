@@ -21,16 +21,10 @@ export const NAV_GROUPS: NavGroup[] = [
     id: "acquire",
     label: "获客",
     items: [
-      { to: "/profiles", label: "产品档案与买家画像", icon: "profile" },
-      { to: "/pipeline", label: "获客流水线", icon: "pipeline" },
-      { to: "/leads", label: "线索清洗与邮箱校验", icon: "leads" },
-      { to: "/peer-review", label: "疑似同行复核", icon: "leads" },
+      { to: "/pipeline", label: "快速获客", icon: "pipeline" },
+      { to: "/profiles", label: "产品档案与买家画像", icon: "profile", stage: "精准模式（可选）" },
+      { to: "/leads", label: "客户线索池", icon: "leads" },
     ],
-  },
-  {
-    id: "research",
-    label: "背调与分级",
-    items: [{ to: "/research", label: "背调与分层", icon: "research" }],
   },
   {
     id: "outreach",
