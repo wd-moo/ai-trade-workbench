@@ -8,8 +8,11 @@ from __future__ import annotations
 import csv
 import io
 import re
+import struct
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 import zipfile
+import zlib
 from typing import Any
 
 from ..export import safe_cell
@@ -28,6 +31,10 @@ MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_UNCOMPRESSED_XLSX_BYTES = 8 * 1024 * 1024  # 8 MB
 MAX_ZIP_MEMBERS = 64
 MAX_CRM_IMPORT_ROWS = 500
+MAX_SHARED_STRINGS = 50_000
+MAX_CELL_CHARS = 1000
+MAX_COLUMNS = 64
+_STREAM_CHUNK_BYTES = 65536
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 _XLSX_MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -54,10 +61,115 @@ def _decode_text_bytes(raw: bytes) -> str:
     return raw.decode("latin-1", errors="replace")
 
 
+_DTD_FORBIDDEN_MSG = "Excel XML 含有禁止的 DTD / ENTITY 声明，已拒绝解析"
+_ZIP_BUDGET_EXCEEDED_MSG = "Excel 解压后体积超过安全上限（8MB），已拒绝解析"
+
+
+def _deny_dtd_or_entity(*_args: Any) -> None:
+    raise ValueError(_DTD_FORBIDDEN_MSG)
+
+
 def _assert_safe_xml_bytes(xml_bytes: bytes) -> None:
-    head = xml_bytes[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in xml_bytes.upper():
-        raise ValueError("Excel XML 含有禁止的 DTD / ENTITY 声明，已拒绝解析")
+    # 1. 去 \x00 全量字节预检：同时覆盖 UTF-8、UTF-16LE/BE、UTF-32LE/BE 及超长前导空白
+    collapsed = xml_bytes.replace(b"\x00", b"").upper()
+    if b"<!DOCTYPE" in collapsed or b"<!ENTITY" in collapsed:
+        raise ValueError(_DTD_FORBIDDEN_MSG)
+
+    # 2. 按 BOM / 4字节特征尝试文本解码二次预检（覆盖 UTF-32 等 Expat 不原生支持的编码）
+    detected_enc = ""
+    if xml_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        detected_enc = "utf-32"
+    elif xml_bytes[:4] in (b"<\x00\x00\x00", b" \x00\x00\x00", b"\t\x00\x00\x00", b"\n\x00\x00\x00", b"\r\x00\x00\x00"):
+        detected_enc = "utf-32-le"
+    elif xml_bytes[:4] in (b"\x00\x00\x00<", b"\x00\x00\x00 ", b"\x00\x00\x00\t", b"\x00\x00\x00\n", b"\x00\x00\x00\r"):
+        detected_enc = "utf-32-be"
+    elif xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        detected_enc = "utf-16"
+    elif xml_bytes[:2] in (b"<\x00", b" \x00", b"\t\x00", b"\n\x00", b"\r\x00"):
+        detected_enc = "utf-16-le"
+    elif xml_bytes[:2] in (b"\x00<", b"\x00 ", b"\x00\t", b"\x00\n", b"\x00\r"):
+        detected_enc = "utf-16-be"
+
+    if detected_enc:
+        try:
+            decoded_upper = xml_bytes.decode(detected_enc, errors="ignore").upper()
+            if "<!DOCTYPE" in decoded_upper or "<!ENTITY" in decoded_upper:
+                raise ValueError(_DTD_FORBIDDEN_MSG)
+        except LookupError:
+            pass
+
+
+def _safe_parse_xml(xml_bytes: bytes) -> ET.Element:
+    """编码无关地拦截一切 DTD / ENTITY 声明，并统一将 XML 语法错误收敛为 ValueError。"""
+    _assert_safe_xml_bytes(xml_bytes)
+    ep = expat.ParserCreate()
+    ep.StartDoctypeDeclHandler = _deny_dtd_or_entity
+    ep.EntityDeclHandler = _deny_dtd_or_entity
+    ep.UnparsedEntityDeclHandler = _deny_dtd_or_entity
+    ep.NotationDeclHandler = _deny_dtd_or_entity
+    ep.ExternalEntityRefHandler = _deny_dtd_or_entity
+    try:
+        ep.Parse(xml_bytes, True)
+    except ValueError:
+        raise
+    except expat.ExpatError as exc:
+        raise ValueError("Excel 内部 XML 结构损坏或编码不受支持，无法解析") from exc
+
+    try:
+        return ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise ValueError("Excel 内部 XML 结构损坏，无法解析") from exc
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, remaining_budget: int) -> tuple[bytes, int]:
+    """有界流式解压单个 ZIP 条目：绝不信任 ZIP 头部的 file_size，按真实解压字节数累计扣减预算。"""
+    if remaining_budget <= 0:
+        raise ValueError(_ZIP_BUDGET_EXCEEDED_MSG)
+    info = zf.getinfo(name)
+    if info.flag_bits & 0x1:
+        raise ValueError("不支持带密码保护的加密 Excel 文件，请解除密码后再导入")
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("不支持的 Excel 压缩算法，请使用标准 .xlsx 格式保存后重试")
+    if info.file_size > remaining_budget:
+        raise ValueError(_ZIP_BUDGET_EXCEEDED_MSG)
+
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fp:
+        while True:
+            step = min(_STREAM_CHUNK_BYTES, remaining_budget - total + 1)
+            piece = fp.read(max(1, step))
+            if not piece:
+                break
+            total += len(piece)
+            if total > remaining_budget:
+                raise ValueError(_ZIP_BUDGET_EXCEEDED_MSG)
+            chunks.append(piece)
+        # 防伪造极小 file_size 头夹带未消费压缩流（如篡改目录头 file_size=100 但实际压缩流仍有剩余数据）
+        compress_left = getattr(fp, "_compress_left", 0)
+        decompressor = getattr(fp, "_decompressor", None)
+        unconsumed = getattr(decompressor, "unconsumed_tail", b"") if decompressor is not None else b""
+        eof_flag = getattr(decompressor, "eof", True) if decompressor is not None else True
+        if compress_left > 0 or unconsumed or not eof_flag:
+            raise ValueError("无效或已损坏的 .xlsx 文件（压缩流长度与目录头不一致）")
+
+    return b"".join(chunks), remaining_budget - total
+
+
+def _extract_bounded_text(parent: ET.Element, tag: str, limit: int = MAX_CELL_CHARS) -> str:
+    parts: list[str] = []
+    acc = 0
+    for node in parent.iter(tag):
+        piece = node.text or ""
+        if not piece:
+            continue
+        need = limit - acc
+        if need <= 0:
+            break
+        clipped = piece[:need]
+        parts.append(clipped)
+        acc += len(clipped)
+    return _clean_raw("".join(parts))[:limit]
 
 
 def _col_letters_to_index(letters: str) -> int:
@@ -69,72 +181,86 @@ def _col_letters_to_index(letters: str) -> int:
 
 def _parse_xlsx_bytes(raw: bytes) -> list[dict[str, str]]:
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile as exc:
-        raise ValueError("无效的 .xlsx 文件（压缩包损坏或格式不正确）") from exc
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_MEMBERS:
+                raise ValueError("Excel 内部文件条目过多，已按安全策略拒绝")
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    raise ValueError("不支持带密码保护的加密 Excel 文件，请解除密码后再导入")
+                if info.file_size > MAX_UNCOMPRESSED_XLSX_BYTES:
+                    raise ValueError(_ZIP_BUDGET_EXCEEDED_MSG)
 
-    with zf:
-        infos = zf.infolist()
-        if len(infos) > MAX_ZIP_MEMBERS:
-            raise ValueError("Excel 内部文件条目过多，已按安全策略拒绝")
-        total_uncompressed = sum(max(0, info.file_size) for info in infos)
-        if total_uncompressed > MAX_UNCOMPRESSED_XLSX_BYTES:
-            raise ValueError("Excel 解压后体积超过安全上限（8MB），已拒绝解析")
+            remaining_budget = MAX_UNCOMPRESSED_XLSX_BYTES
+            names = set(zf.namelist())
+            shared_strings: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                ss_raw, remaining_budget = _read_zip_member_bounded(zf, "xl/sharedStrings.xml", remaining_budget)
+                ss_root = _safe_parse_xml(ss_raw)
+                for si in ss_root.findall(f"{_XLSX_MAIN_NS}si"):
+                    if len(shared_strings) >= MAX_SHARED_STRINGS:
+                        raise ValueError("Excel 共享字符串条目过多，已按安全策略拒绝")
+                    # 入表时立即截断并清洗，杜绝多单元格引用同一超长共享字符串造成二次内存放大
+                    shared_strings.append(_extract_bounded_text(si, f"{_XLSX_MAIN_NS}t", MAX_CELL_CHARS))
 
-        names = set(zf.namelist())
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            ss_raw = zf.read("xl/sharedStrings.xml")
-            _assert_safe_xml_bytes(ss_raw)
-            ss_root = ET.fromstring(ss_raw)
-            for si in ss_root.findall(f"{_XLSX_MAIN_NS}si"):
-                parts = [t.text or "" for t in si.iter(f"{_XLSX_MAIN_NS}t")]
-                shared_strings.append("".join(parts))
+            sheet_name = "xl/worksheets/sheet1.xml"
+            if sheet_name not in names:
+                candidates = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                if not candidates:
+                    raise ValueError("Excel 文件中未找到工作表")
+                sheet_name = candidates[0]
 
-        sheet_name = "xl/worksheets/sheet1.xml"
-        if sheet_name not in names:
-            candidates = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
-            if not candidates:
-                raise ValueError("Excel 文件中未找到工作表")
-            sheet_name = candidates[0]
+            sheet_raw, remaining_budget = _read_zip_member_bounded(zf, sheet_name, remaining_budget)
+            sheet_root = _safe_parse_xml(sheet_raw)
 
-        sheet_raw = zf.read(sheet_name)
-        _assert_safe_xml_bytes(sheet_raw)
-        sheet_root = ET.fromstring(sheet_raw)
-
-        matrix: list[list[str]] = []
-        for row_el in sheet_root.iter(f"{_XLSX_MAIN_NS}row"):
-            row_cells: dict[int, str] = {}
-            next_col = 0
-            for cell_el in row_el.findall(f"{_XLSX_MAIN_NS}c"):
-                ref = cell_el.attrib.get("r") or ""
-                m = _CELL_REF_RE.match(ref)
-                col_idx = _col_letters_to_index(m.group(1)) if m else next_col
-                next_col = col_idx + 1
-                cell_type = cell_el.attrib.get("t") or ""
-                val_text = ""
-                if cell_type == "inlineStr":
-                    is_el = cell_el.find(f"{_XLSX_MAIN_NS}is")
-                    if is_el is not None:
-                        val_text = "".join(t.text or "" for t in is_el.iter(f"{_XLSX_MAIN_NS}t"))
-                else:
-                    v_el = cell_el.find(f"{_XLSX_MAIN_NS}v")
-                    raw_v = (v_el.text or "") if v_el is not None else ""
-                    if cell_type == "s":
-                        try:
-                            s_idx = int(raw_v)
-                            val_text = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
-                        except ValueError:
-                            val_text = ""
+            matrix: list[list[str]] = []
+            for row_el in sheet_root.iter(f"{_XLSX_MAIN_NS}row"):
+                row_cells: dict[int, str] = {}
+                next_col = 0
+                for cell_el in row_el.findall(f"{_XLSX_MAIN_NS}c"):
+                    ref = cell_el.attrib.get("r") or ""
+                    m = _CELL_REF_RE.match(ref)
+                    col_idx = _col_letters_to_index(m.group(1)) if m else next_col
+                    next_col = col_idx + 1
+                    if col_idx >= MAX_COLUMNS:
+                        continue
+                    cell_type = cell_el.attrib.get("t") or ""
+                    val_text = ""
+                    if cell_type == "inlineStr":
+                        is_el = cell_el.find(f"{_XLSX_MAIN_NS}is")
+                        if is_el is not None:
+                            val_text = _extract_bounded_text(is_el, f"{_XLSX_MAIN_NS}t", MAX_CELL_CHARS)
                     else:
-                        val_text = raw_v
-                row_cells[col_idx] = _clean_raw(val_text)
-            if not row_cells:
-                continue
-            max_idx = min(max(row_cells), 63)
-            matrix.append([row_cells.get(i, "") for i in range(max_idx + 1)])
-            if len(matrix) > MAX_CRM_IMPORT_ROWS + 1:
-                raise ValueError(f"单次最多导入 {MAX_CRM_IMPORT_ROWS} 行数据")
+                        v_el = cell_el.find(f"{_XLSX_MAIN_NS}v")
+                        raw_v = (v_el.text or "")[:MAX_CELL_CHARS] if v_el is not None else ""
+                        if cell_type == "s":
+                            try:
+                                s_idx = int(raw_v)
+                                val_text = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
+                            except ValueError:
+                                val_text = ""
+                        else:
+                            val_text = _clean_raw(raw_v)[:MAX_CELL_CHARS]
+                    row_cells[col_idx] = val_text
+                if not row_cells:
+                    continue
+                max_idx = min(max(row_cells), MAX_COLUMNS - 1)
+                matrix.append([row_cells.get(i, "") for i in range(max_idx + 1)])
+                if len(matrix) > MAX_CRM_IMPORT_ROWS + 1:
+                    raise ValueError(f"单次最多导入 {MAX_CRM_IMPORT_ROWS} 行数据")
+    except ValueError:
+        raise
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "encrypt" in msg or "password" in msg:
+            raise ValueError("不支持带密码保护的加密 Excel 文件，请解除密码后再导入") from exc
+        raise ValueError("Excel 文件读取异常，请检查文件是否完整或受保护") from exc
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, struct.error) as exc:
+        raise ValueError("无效或已损坏的 .xlsx 文件（压缩包损坏或校验失败）") from exc
+    except (ET.ParseError, expat.ExpatError) as exc:
+        raise ValueError("Excel 内部 XML 结构损坏，无法解析") from exc
+    except (UnicodeError, KeyError, IndexError, OverflowError) as exc:
+        raise ValueError("Excel 文件内容格式异常，无法解析") from exc
 
     return _matrix_to_dicts(matrix)
 
@@ -159,8 +285,11 @@ def _matrix_to_dicts(matrix: list[list[str]]) -> list[dict[str, str]]:
 
 
 def parse_tabular_text(text: str) -> list[dict[str, str]]:
-    cleaned = _CONTROL_CHARS.sub("", (text or "").lstrip("\ufeff"))
-    if len(cleaned.encode("utf-8")) > MAX_IMPORT_FILE_BYTES:
+    try:
+        cleaned = _CONTROL_CHARS.sub("", (text or "").lstrip("\ufeff"))
+    except UnicodeError as exc:
+        raise ValueError("CSV 文本编码异常，请另存为 UTF-8 后导入") from exc
+    if len(cleaned.encode("utf-8", errors="replace")) > MAX_IMPORT_FILE_BYTES:
         raise ValueError("导入文本过大（上限 2MB）")
     lines = [line for line in cleaned.splitlines() if line.strip()]
     if len(lines) < 2:
@@ -170,14 +299,19 @@ def parse_tabular_text(text: str) -> list[dict[str, str]]:
     for cand in (",", "\t", ";"):
         if sample.splitlines()[0].count(cand) > sample.splitlines()[0].count(delimiter):
             delimiter = cand
-    reader = csv.reader(io.StringIO(cleaned), delimiter=delimiter)
     matrix: list[list[str]] = []
-    for row in reader:
-        if not any((c or "").strip() for c in row):
-            continue
-        matrix.append([_clean_raw(c) for c in row[:64]])
-        if len(matrix) > MAX_CRM_IMPORT_ROWS + 1:
-            raise ValueError(f"单次最多导入 {MAX_CRM_IMPORT_ROWS} 行数据")
+    try:
+        reader = csv.reader(io.StringIO(cleaned), delimiter=delimiter)
+        for row in reader:
+            if not any((c or "").strip() for c in row):
+                continue
+            matrix.append([_clean_raw(c)[:MAX_CELL_CHARS] for c in row[:MAX_COLUMNS]])
+            if len(matrix) > MAX_CRM_IMPORT_ROWS + 1:
+                raise ValueError(f"单次最多导入 {MAX_CRM_IMPORT_ROWS} 行数据")
+    except ValueError:
+        raise
+    except (csv.Error, UnicodeError) as exc:
+        raise ValueError("CSV 格式损坏（例如引号未闭合或存在非法字节），请检查后重新导入") from exc
     return _matrix_to_dicts(matrix)
 
 
@@ -191,7 +325,11 @@ def parse_tabular_bytes(raw: bytes, filename: str = "") -> list[dict[str, str]]:
         raise ValueError("暂不支持旧版二进制 .xls 格式，请另存为 .xlsx 或 .csv 后导入")
     if raw.startswith(b"PK\x03\x04") or lower_name.endswith(".xlsx"):
         return _parse_xlsx_bytes(raw)
-    return parse_tabular_text(_decode_text_bytes(raw))
+    try:
+        decoded = _decode_text_bytes(raw)
+    except UnicodeError as exc:
+        raise ValueError("文件编码无法识别，请另存为 UTF-8 CSV 或 .xlsx 后重试") from exc
+    return parse_tabular_text(decoded)
 
 
 def _norm_col_key(key: str) -> str:

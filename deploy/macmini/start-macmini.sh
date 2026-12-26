@@ -129,5 +129,10 @@ export WORKBENCH_NO_BROWSER=1
 export PYTHONPATH="$ROOT/backend"
 
 COMMIT_SHORT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
-echo "海鱼工作台启动：http://$HOST:$PORT  commit：$COMMIT_SHORT  数据目录：$DATA_DIR"
+if [ "$HOST" = "::1" ]; then
+  DISPLAY_URL="http://[::1]:$PORT"
+else
+  DISPLAY_URL="http://$HOST:$PORT"
+fi
+echo "海鱼工作台启动：$DISPLAY_URL  commit：$COMMIT_SHORT  数据目录：$DATA_DIR"
 exec "$VENV_PY" -m uvicorn app.main:app --app-dir "$ROOT/backend" --host "$HOST" --port "$PORT" --log-level info

@@ -323,7 +323,14 @@ if [ "$USED_LAUNCHD" -eq 0 ]; then
 fi
 
 # 6. 轮询健康检查接口验证启动成功
-HEALTH_URL="http://127.0.0.1:${PORT}/api/v1/health"
+if [ "$HOST" = "::1" ]; then
+  HEALTH_HOST="[::1]"
+elif [ "$HOST" = "localhost" ]; then
+  HEALTH_HOST="localhost"
+else
+  HEALTH_HOST="127.0.0.1"
+fi
+HEALTH_URL="http://${HEALTH_HOST}:${PORT}/api/v1/health"
 check_health() {
   "$VENV_PY" - "$HEALTH_URL" <<'PY' >/dev/null 2>&1
 import json, sys, urllib.request

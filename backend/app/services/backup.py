@@ -30,7 +30,7 @@ def build_backup_zip() -> tuple[bytes, str]:
         zf.writestr(
             "BACKUP_README.txt",
             "本备份包含本地 SQLite 数据库与公开设置。\n"
-            "默认不含 API Key / Hunter Key（settings.local.json 未打包）。\n"
+            "默认不含 API Key / Hunter Key / Serper Key（settings.local.json 未打包）。\n"
             f"导出时间：{now_iso()}\n",
         )
 

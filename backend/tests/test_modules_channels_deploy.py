@@ -537,3 +537,270 @@ def test_baoyang_renamed_to_baoyang_baoyang_pool_with_no_legacy_typo(client):
     names = {p["name"] for p in profiles}
     assert "保洋泳池" in names
     assert "宝" + "洋泳池" not in names
+
+
+# ---------- 二审回归：MF-1 (.xlsx Zip Bomb / UTF-16 DTD / 畸形加密表格防 500) 与建议项 ----------
+
+
+def _tamper_zip_uncompressed_sizes(zip_bytes: bytes, fake_size: int) -> bytes:
+    """将 ZIP 二进制流中所有 Local File Header 与 Central Directory 的 uncompressed_size 篡改为 fake_size。"""
+    import struct as st
+
+    buf = bytearray(zip_bytes)
+    fake_packed = st.pack("<I", fake_size)
+    idx = 0
+    while True:
+        pos = buf.find(b"PK\x03\x04", idx)
+        if pos == -1:
+            break
+        buf[pos + 22 : pos + 26] = fake_packed
+        idx = pos + 4
+    idx = 0
+    while True:
+        pos = buf.find(b"PK\x01\x02", idx)
+        if pos == -1:
+            break
+        buf[pos + 24 : pos + 28] = fake_packed
+        idx = pos + 4
+    return bytes(buf)
+
+
+def test_mf1_spoofed_zip_header_bomb_and_shared_strings_amplification_blocked(client):
+    import tracemalloc
+    from fastapi.testclient import TestClient
+
+    no_raise_client = TestClient(client.app, raise_server_exceptions=False)
+
+    # 1. 构造实际解压约 20MB、压缩后仅 ~25KB 的 .xlsx，并把 ZIP 头部 file_size 篡改为 100 字节
+    giant_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        b'<row r="1"><c r="A1" t="inlineStr"><is><t>company_name</t></is></c></row>'
+        b'<row r="2"><c r="A2" t="inlineStr"><is><t>' + (b"A" * (20 * 1024 * 1024)) + b"</t></is></c></row>"
+        b"</sheetData></worksheet>"
+    )
+    raw_bomb = io.BytesIO()
+    with zipfile.ZipFile(raw_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", giant_xml)
+    del giant_xml
+    assert len(raw_bomb.getvalue()) < 100 * 1024  # 远小于 2MB 上传上限
+    spoofed_bomb = _tamper_zip_uncompressed_sizes(raw_bomb.getvalue(), 100)
+
+    tracemalloc.start()
+    try:
+        res_bomb = no_raise_client.post(
+            "/api/v1/crm/import/customs",
+            files={"file": ("spoofed_bomb.xlsx", spoofed_bomb, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert res_bomb.status_code == 400, res_bomb.text
+    assert peak_bytes < 5 * 1024 * 1024, f"流式有界读取失效，峰值内存过高: {peak_bytes} bytes"
+
+    # 2. 多条目累计超 8MB（单条目各自 5MB < 8MB，合计 10MB > 8MB）必须被有界累计预算拦截
+    chunk_5mb = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<si><t>" + (b"B" * (5 * 1024 * 1024)) + b"</t></si></sst>"
+    )
+    sheet_5mb = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        b'<row r="1"><c r="A1" t="inlineStr"><is><t>' + (b"C" * (5 * 1024 * 1024)) + b"</t></is></c></row>"
+        b"</sheetData></worksheet>"
+    )
+    multi_bomb = io.BytesIO()
+    with zipfile.ZipFile(multi_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/sharedStrings.xml", chunk_5mb)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_5mb)
+    del chunk_5mb, sheet_5mb
+    res_multi = no_raise_client.post(
+        "/api/v1/crm/import/customers",
+        files={"file": ("multi_bomb.xlsx", multi_bomb.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert res_multi.status_code == 400 and "8MB" in res_multi.json()["detail"]
+
+    # 3. sharedStrings 二次内存放大防护：单条 500KB 共享字符串被 300 行 × 16 列重复引用
+    big_ss = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<si><t>company_name</t></si>"
+        f"<si><t>MegaBuyer_{'X' * 500_000}</t></si>"
+        "</sst>"
+    ).encode("utf-8")
+    header_cells = "".join(f'<c t="s"><v>0</v></c>' if i == 0 else '<c t="inlineStr"><is><t>col</t></is></c>' for i in range(16))
+    body_row_cells = "".join('<c t="s"><v>1</v></c>' for _ in range(16))
+    rows_xml = [f'<row r="1">{header_cells}</row>'] + [f'<row r="{r}">{body_row_cells}</row>' for r in range(2, 302)]
+    amp_sheet = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{''.join(rows_xml)}</sheetData></worksheet>"
+    ).encode("utf-8")
+    amp_zip = io.BytesIO()
+    with zipfile.ZipFile(amp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/sharedStrings.xml", big_ss)
+        zf.writestr("xl/worksheets/sheet1.xml", amp_sheet)
+
+    res_amp = no_raise_client.post(
+        "/api/v1/crm/import/customers",
+        files={"file": ("shared_amp.xlsx", amp_zip.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert res_amp.status_code == 200, res_amp.text
+    customers = client.get("/api/v1/crm/customers", params={"channel": "customer_import"}).json()["items"]
+    mega = next(c for c in customers if c["company_name"].startswith("MegaBuyer_"))
+    assert len(mega["company_name"]) <= 160
+
+
+def test_mf1_utf16_utf32_and_padded_xml_dtd_entity_blocked(client):
+    from fastapi.testclient import TestClient
+
+    no_raise_client = TestClient(client.app, raise_server_exceptions=False)
+
+    xml_template = (
+        '{prolog}{padding}<!DOCTYPE lolz [<!ENTITY lol "TRIGGERED_ENTITY_BYPASS">]>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>company_name</t></is></c></row>'
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>&lol;</t></is></c></row>'
+        "</sheetData></worksheet>"
+    )
+
+    variants: list[tuple[str, bytes]] = [
+        (
+            "utf16_bom",
+            xml_template.format(prolog='<?xml version="1.0" encoding="UTF-16"?>', padding="").encode("utf-16"),
+        ),
+        (
+            "utf16le_bom",
+            b"\xff\xfe" + xml_template.format(prolog='<?xml version="1.0"?>', padding="").encode("utf-16-le"),
+        ),
+        (
+            "utf16be_bom",
+            b"\xfe\xff" + xml_template.format(prolog='<?xml version="1.0"?>', padding="").encode("utf-16-be"),
+        ),
+        (
+            "utf32_bom",
+            xml_template.format(prolog='<?xml version="1.0" encoding="UTF-32"?>', padding="").encode("utf-32"),
+        ),
+        (
+            "utf8_8kb_leading_whitespace",
+            xml_template.format(prolog='<?xml version="1.0" encoding="UTF-8"?>', padding=" " * 10000).encode("utf-8"),
+        ),
+    ]
+
+    for label, xml_payload in variants:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/worksheets/sheet1.xml", xml_payload)
+        for endpoint in ("/api/v1/crm/import/customs", "/api/v1/crm/import/customers"):
+            res = no_raise_client.post(
+                endpoint,
+                files={"file": (f"{label}.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            assert res.status_code == 400, f"{label} 在 {endpoint} 未被拦截: {res.status_code} {res.text}"
+            detail = res.json()["detail"]
+            assert "DTD" in detail or "ENTITY" in detail or "XML" in detail
+
+    all_names = {c["company_name"] for c in client.get("/api/v1/crm/customers").json()["items"]}
+    assert "TRIGGERED_ENTITY_BYPASS" not in all_names
+
+
+def test_mf1_corrupted_encrypted_malformed_xlsx_and_csv_return_400_never_500(client):
+    import struct as st
+    from fastapi.testclient import TestClient
+
+    no_raise_client = TestClient(client.app, raise_server_exceptions=False)
+
+    # 1. 非 ZIP 乱码伪装 .xlsx
+    bad_raw = b"not-a-valid-zip-at-all"
+
+    # 2. XML 语法未闭合的畸形 .xlsx
+    malformed_xml_buf = io.BytesIO()
+    with zipfile.ZipFile(malformed_xml_buf, "w") as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row><c>broken")
+
+    # 3. 篡改压缩体字节导致 CRC32 / zlib 解压损坏的 .xlsx
+    valid_xlsx = bytearray(to_xlsx_bytes(["company_name"], [["Valid Co"]]))
+    # 破坏最后一个条目数据区字节
+    cd_pos = valid_xlsx.find(b"PK\x01\x02")
+    if cd_pos > 12:
+        valid_xlsx[cd_pos - 6] ^= 0xFF
+    corrupted_crc_xlsx = bytes(valid_xlsx)
+
+    # 4. 置位加密标志位（flag_bits |= 0x1）模拟带密码保护的 Excel
+    enc_buf = bytearray(to_xlsx_bytes(["company_name"], [["Secret Co"]]))
+    lfh = enc_buf.find(b"PK\x03\x04")
+    cdh = enc_buf.find(b"PK\x01\x02")
+    enc_buf[lfh + 6 : lfh + 8] = st.pack("<H", st.unpack("<H", enc_buf[lfh + 6 : lfh + 8])[0] | 0x1)
+    enc_buf[cdh + 8 : cdh + 10] = st.pack("<H", st.unpack("<H", enc_buf[cdh + 8 : cdh + 10])[0] | 0x1)
+    encrypted_xlsx = bytes(enc_buf)
+
+    # 5. 无任何工作表的 ZIP
+    no_sheet_buf = io.BytesIO()
+    with zipfile.ZipFile(no_sheet_buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types/>')
+
+    samples = [
+        ("garbage.xlsx", bad_raw, ""),
+        ("malformed_xml.xlsx", malformed_xml_buf.getvalue(), "XML"),
+        ("corrupted_crc.xlsx", corrupted_crc_xlsx, "损坏"),
+        ("encrypted.xlsx", encrypted_xlsx, "密码"),
+        ("no_sheet.xlsx", no_sheet_buf.getvalue(), "工作表"),
+    ]
+
+    for fname, payload, keyword in samples:
+        for endpoint in ("/api/v1/crm/import/customs", "/api/v1/crm/import/customers"):
+            r = no_raise_client.post(
+                endpoint,
+                files={"file": (fname, payload, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            assert r.status_code == 400, f"{fname} -> {endpoint} 返回了 {r.status_code}: {r.text}"
+            if keyword:
+                assert keyword in r.json()["detail"], f"{fname} 错误提示不清晰: {r.json()['detail']}"
+
+
+def test_should_fix_ipv6_deploy_legacy_seed_rename_and_backup_readme(client):
+    from app.db import get_conn, init_db
+
+    # 1. backup.py BACKUP_README.txt 包含 Serper Key 说明
+    backup_res = client.get("/api/v1/backup/export")
+    assert backup_res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(backup_res.content)) as zf:
+        readme_text = zf.read("BACKUP_README.txt").decode("utf-8")
+    assert "Serper Key" in readme_text
+
+    # 2. 旧库/试跑快照升级时，目标工作库中旧种子显示名幂等更名为「保洋泳池」，且不影响用户自建档案
+    legacy_word = "\u5b9d" + "\u6d0b"
+    with get_conn() as conn:
+        row = conn.execute("SELECT id FROM product_profiles WHERE is_seed = 1 LIMIT 1").fetchone()
+        assert row is not None
+        seed_id = int(row["id"])
+        conn.execute(
+            "UPDATE product_profiles SET name = ?, pending_fields_json = ? WHERE id = ?",
+            (legacy_word + "泳池", f'["待确认：开发信署名主体（{legacy_word}塑业 / 阳辰进出口）"]', seed_id),
+        )
+    custom = client.post("/api/v1/profiles", json={"name": "用户自定义品类"}).json()
+
+    init_db()
+    refreshed_seed = client.get(f"/api/v1/profiles/{seed_id}").json()
+    assert refreshed_seed["name"] == "保洋泳池"
+    assert "保洋塑业" in " ".join(refreshed_seed["pending_fields"])
+    assert legacy_word not in refreshed_seed["name"]
+    assert legacy_word not in " ".join(refreshed_seed["pending_fields"])
+    assert client.get(f"/api/v1/profiles/{custom['id']}").json()["name"] == "用户自定义品类"
+
+    # 3. 部署脚本对 ::1 使用带方括号的 http://[::1]:PORT，且仍禁止 0.0.0.0
+    start_text = (REPO_ROOT / "deploy/macmini/start-macmini.sh").read_text(encoding="utf-8")
+    update_text = (REPO_ROOT / "deploy/macmini/install-or-update.sh").read_text(encoding="utf-8")
+    assert "http://[::1]:$PORT" in start_text
+    assert 'HEALTH_HOST="[::1]"' in update_text
+    proc_ipv6 = subprocess.run(
+        ["/bin/bash", str(REPO_ROOT / "deploy/macmini/install-or-update.sh"), "--skip-git", "--no-restart"],
+        env={**os.environ, "HAIYU_BIND_HOST": "::1"},
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ipv6.returncode == 0, proc_ipv6.stderr
+

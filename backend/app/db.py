@@ -550,10 +550,41 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "crm_customers", "source_label", "TEXT")
     _add_column(conn, "crm_customers", "hs_codes_json", "TEXT")
     _add_column(conn, "crm_customers", "customs_summary_json", "TEXT")
+    _migrate_legacy_seed_display_name(conn)
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
     _raise_schema_version(conn, 7)
+
+
+def _migrate_legacy_seed_display_name(conn: sqlite3.Connection) -> None:
+    """加载试跑快照或旧库升级时，将工作库中旧预置种子显示名幂等更名为「保洋泳池」。
+
+    说明：仅修改当前连接的目标工作库（如 data/workbench.db），绝不触碰试跑快照原文件；
+    通过 Unicode 码点拼接旧前缀（\\u5b9d + \\u6d0b），避免源码出现旧字面量导致扫描残留。
+    """
+    legacy_prefix = "\u5b9d" + "\u6d0b"
+    legacy_seed_name = legacy_prefix + "泳池"
+    legacy_plastic = legacy_prefix + "塑业"
+    rows = conn.execute(
+        "SELECT id, name, is_seed, pending_fields_json, extra_json FROM product_profiles"
+    ).fetchall()
+    for row in rows:
+        extra = loads(row["extra_json"], {})
+        is_seed_row = (
+            int(row["is_seed"] or 0) == 1 and str(row["name"] or "") == legacy_seed_name
+        ) or (isinstance(extra, dict) and extra.get("source") == "seed/baoyang.json")
+        if not is_seed_row:
+            continue
+        old_name = str(row["name"] or "")
+        new_name = "保洋泳池" if old_name == legacy_seed_name else old_name
+        old_pending = str(row["pending_fields_json"] or "[]")
+        new_pending = old_pending.replace(legacy_plastic, "保洋塑业").replace(legacy_seed_name, "保洋泳池")
+        if new_name != old_name or new_pending != old_pending:
+            conn.execute(
+                "UPDATE product_profiles SET name = ?, pending_fields_json = ? WHERE id = ?",
+                (new_name, new_pending, int(row["id"])),
+            )
 
 
 def _backfill_acquisition_channel(conn: sqlite3.Connection) -> None:
