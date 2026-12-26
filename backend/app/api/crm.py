@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -18,6 +18,13 @@ from ..services.crm.customers import (
     import_eligible_leads,
     overview,
     patch_customer,
+)
+from ..services.crm.importers import (
+    MAX_IMPORT_FILE_BYTES,
+    import_customer_directory,
+    import_customs_records,
+    parse_tabular_bytes,
+    parse_tabular_text,
 )
 from ..services.crm.samples import (
     apply_draft_action,
@@ -154,11 +161,11 @@ def _enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for item in items:
         lead = get_lead(int(item["lead_id"])) if item.get("lead_id") else None
-        channel = lead.get("acquisition_channel") if lead else "unknown"
+        raw_channel = item.get("acquisition_channel") or (lead.get("acquisition_channel") if lead else "") or "unknown"
         enriched = dict(item)
-        enriched["acquisition_channel"] = normalize_channel(channel)
-        enriched["acquisition_channel_label"] = channel_label(channel)
-        enriched["source_note"] = (lead or {}).get("source_note") or ""
+        enriched["acquisition_channel"] = normalize_channel(raw_channel)
+        enriched["acquisition_channel_label"] = channel_label(raw_channel)
+        enriched["source_note"] = item.get("source_label") or (lead or {}).get("source_note") or ""
         enriched["_lead"] = lead
         out.append(enriched)
     return out
@@ -180,6 +187,97 @@ def api_crm_overview(profile_id: int | None = None, channel: str | None = None) 
         enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
     data["customers"] = _public(enriched)
     return data
+
+
+async def _extract_import_payload(
+    request: Request,
+    query_profile_id: int | None,
+    query_source_label: str | None = None,
+    query_source_channel: str | None = None,
+) -> tuple[int, list[dict[str, Any]], str, str]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    explicit_pid = query_profile_id
+    source_label = query_source_label or ""
+    source_channel = query_source_channel or ""
+    rows: list[dict[str, Any]] = []
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        if explicit_pid is None and form.get("profile_id"):
+            try:
+                explicit_pid = int(str(form.get("profile_id")))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="profile_id 必须是整数") from exc
+        if not source_label and form.get("source_label"):
+            source_label = str(form.get("source_label"))
+        if not source_channel and form.get("source_channel"):
+            source_channel = str(form.get("source_channel"))
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="请通过 file 字段上传 CSV 或 .xlsx 文件")
+        raw = await upload.read(MAX_IMPORT_FILE_BYTES + 1)
+        if len(raw) > MAX_IMPORT_FILE_BYTES:
+            raise HTTPException(status_code=400, detail="导入文件过大（上限 2MB）")
+        try:
+            rows = parse_tabular_bytes(raw, getattr(upload, "filename", "") or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="请上传文件或提供有效的 JSON 导入数据") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+        if explicit_pid is None and body.get("profile_id") is not None:
+            try:
+                explicit_pid = int(body["profile_id"])
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="profile_id 必须是整数") from exc
+        source_label = source_label or str(body.get("source_label") or body.get("source") or "")
+        source_channel = source_channel or str(body.get("source_channel") or body.get("channel") or "")
+        if isinstance(body.get("rows"), list):
+            rows.extend(r for r in body["rows"] if isinstance(r, dict))
+        if body.get("csv_text"):
+            try:
+                rows.extend(parse_tabular_text(str(body["csv_text"])))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    pid = _profile_id(explicit_pid)
+    return pid, rows, source_label, source_channel
+
+
+@router.post("/import/customs")
+async def api_import_customs(
+    request: Request,
+    profile_id: int | None = None,
+    source_label: str | None = None,
+) -> dict[str, Any]:
+    pid, rows, label, _ = await _extract_import_payload(request, profile_id, source_label)
+    try:
+        return import_customs_records(pid, rows, source_label=label or "海关提单数据")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/import/customers")
+async def api_import_customers_directory(
+    request: Request,
+    profile_id: int | None = None,
+    source_label: str | None = None,
+    source_channel: str | None = None,
+) -> dict[str, Any]:
+    pid, rows, label, channel = await _extract_import_payload(request, profile_id, source_label, source_channel)
+    try:
+        return import_customer_directory(
+            pid,
+            rows,
+            source_label=label or "客户名单导入",
+            source_channel=channel or "customer_import",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/import-leads")

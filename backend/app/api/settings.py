@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -13,6 +13,7 @@ from ..services.ai.local_cli import CLI_IDS, clamp_timeout, local_cli_disabled, 
 from ..services.ai.providers import normalize_mode
 from ..services.ai.templates import get_template, list_templates, seed_prompt_templates, update_template
 from ..services.backup import build_backup_zip
+from ..services.modules import get_modules_config, normalize_stored_toggles, update_modules_config, validate_module_patch
 from ..services.pipeline.safe_url import UnsafeURL, assert_optional_http_url, normalize_llm_base_url
 from ..services.settings_store import get_public_settings, update_public_settings
 
@@ -28,6 +29,7 @@ class SettingsUpdate(BaseModel):
     api_model: str | None = None
     api_key: str | None = None
     hunter_key: str | None = None
+    serper_api_key: str | None = None
     cli_name: str | None = None
     cli_path: str | None = None
     local_cli_provider: str | None = None
@@ -38,6 +40,7 @@ class SettingsUpdate(BaseModel):
     generic_email_prefixes: list[str] | None = None
     exclusion_keywords: list[str] | None = None
     current_profile_id: int | None = None
+    module_toggles: dict[str, Any] | None = None
 
 
 class TemplateUpdate(BaseModel):
@@ -74,11 +77,21 @@ def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
             data["local_cli_custom_paths"] = sanitize_custom_paths(data["local_cli_custom_paths"])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 空字符串表示不改 Key；显式传入才更新。前端用 "__UNCHANGED__" 表示未改。
+    if "module_toggles" in data and data["module_toggles"] is not None:
+        try:
+            patch = validate_module_patch(data["module_toggles"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        merged = normalize_stored_toggles(get_public_settings().get("module_toggles"))
+        merged.update(patch)
+        data["module_toggles"] = normalize_stored_toggles(merged)
+    # 空字符串表示清除/更新；前端用 "__UNCHANGED__" 表示未改。
     if data.get("api_key") == "__UNCHANGED__":
         data.pop("api_key")
     if data.get("hunter_key") == "__UNCHANGED__":
         data.pop("hunter_key")
+    if data.get("serper_api_key") == "__UNCHANGED__":
+        data.pop("serper_api_key")
     try:
         if "api_base_url" in data and data.get("api_base_url"):
             data["api_base_url"] = normalize_llm_base_url(str(data["api_base_url"]))
@@ -93,6 +106,19 @@ def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     except (UnsafeURL, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return update_public_settings(data)
+
+
+@router.get("/settings/modules")
+def api_get_modules() -> dict[str, Any]:
+    return get_modules_config()
+
+
+@router.put("/settings/modules")
+def api_put_modules(payload: Any = Body(...)) -> dict[str, Any]:
+    try:
+        return update_modules_config(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class LocalCliTest(BaseModel):

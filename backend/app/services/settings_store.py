@@ -10,6 +10,7 @@ from ..config import settings_local_path
 from ..db import dumps, get_conn, loads
 from ..logging_setup import get_redacting_filter, mask_secret
 from ..timeutil import now_iso
+from .modules import default_module_toggles, normalize_stored_toggles
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
     "current_profile_id": None,
     "seed_baoyang_initialized": False,
     "seed_tumbler_initialized": False,
+    "module_toggles": default_module_toggles(),
 }
 
 
@@ -158,6 +160,13 @@ def get_hunter_key() -> str:
     return key
 
 
+def get_serper_api_key() -> str:
+    key = str(_read_local_secrets().get("serper_api_key") or "")
+    if key:
+        get_redacting_filter().add_secret(key)
+    return key
+
+
 def set_api_key(api_key: str | None, base_url: str | None = None) -> None:
     secrets = _read_local_secrets()
     if api_key is None:
@@ -183,6 +192,19 @@ def set_hunter_key(hunter_key: str | None) -> None:
     else:
         secrets["hunter_key"] = hunter_key
         get_redacting_filter().add_secret(hunter_key)
+    _write_local_secrets(secrets)
+
+
+def set_serper_api_key(serper_api_key: str | None) -> None:
+    secrets = _read_local_secrets()
+    if serper_api_key is None:
+        return
+    cleaned = serper_api_key.strip()
+    if cleaned == "":
+        secrets.pop("serper_api_key", None)
+    else:
+        secrets["serper_api_key"] = cleaned
+        get_redacting_filter().add_secret(cleaned)
     _write_local_secrets(secrets)
 
 
@@ -223,12 +245,17 @@ def get_public_settings() -> dict[str, Any]:
         rows = conn.execute("SELECT key, value FROM settings").fetchall()
     for row in rows:
         result[row["key"]] = loads(row["value"], row["value"])
+    result["module_toggles"] = normalize_stored_toggles(result.get("module_toggles"))
     api_key = get_api_key()
     hunter_key = get_hunter_key()
+    serper_key = get_serper_api_key()
     result["api_key_masked"] = mask_secret(api_key) if api_key else ""
     result["api_key_set"] = bool(api_key)
     result["hunter_key_masked"] = mask_secret(hunter_key) if hunter_key else ""
     result["hunter_key_set"] = bool(hunter_key)
+    result["serper_api_key_masked"] = mask_secret(serper_key) if serper_key else ""
+    result["serper_api_key_configured"] = bool(serper_key)
+    result["serper_api_key_set"] = bool(serper_key)
     result["mode_c_available"] = False
     result["mode_c_note"] = "模式 C（本机官方 CLI 桥接）已预留接口与设置位，M1 尚未启用。"
     from ..config import data_dir_ephemeral
@@ -256,6 +283,8 @@ def update_public_settings(payload: dict[str, Any]) -> dict[str, Any]:
         set_api_key(payload.get("api_key"), base_url=str(current.get("api_base_url") or ""))
     if "hunter_key" in payload:
         set_hunter_key(payload.get("hunter_key"))
+    if "serper_api_key" in payload:
+        set_serper_api_key(payload.get("serper_api_key"))
     logger.info("已更新公开设置（密钥不以明文记录）")
     return get_public_settings()
 
@@ -264,7 +293,10 @@ def export_settings_without_secrets() -> dict[str, Any]:
     public = get_public_settings()
     public.pop("api_key_masked", None)
     public.pop("hunter_key_masked", None)
+    public.pop("serper_api_key_masked", None)
     public["api_key_set"] = False
     public["hunter_key_set"] = False
-    public["backup_note"] = "备份默认不含 API Key / Hunter Key"
+    public["serper_api_key_configured"] = False
+    public["serper_api_key_set"] = False
+    public["backup_note"] = "备份默认不含 API Key / Hunter Key / Serper Key"
     return public

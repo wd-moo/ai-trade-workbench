@@ -13,7 +13,7 @@ from ...db import dumps, get_conn, loads, row_to_dict
 from ...timeutil import now_iso
 from ..jobs import create_contract_job, transition_job
 from ..profiles import get_profile
-from ..settings_store import get_public_settings
+from ..settings_store import get_public_settings, get_serper_api_key
 from .crawl import crawl_site
 from .emails import verify_email
 from .fetch import fetch_url
@@ -26,7 +26,13 @@ from .outreach import build_drafts, conflict_hits
 from .profile_terms import followup_product_match_terms, product_label
 from .review import review_draft
 from .scoring import research_and_score
-from .search import search_public_web
+from .search import (
+    SearchProviderError,
+    search_bing_public_web,
+    search_google_maps_serper,
+    search_google_serper,
+    search_public_web,
+)
 from .store import (
     find_duplicate,
     get_draft,
@@ -219,6 +225,7 @@ def intake_from_keywords(
     limit_per_keyword: int = 4,
     keywords_override: list[str] | None = None,
     target_market: str | None = None,
+    channel: str | None = None,
 ) -> list[dict[str, Any]]:
     keywords = profile.get("keywords") or {}
     queries: list[str] = list(keywords_override or [])
@@ -247,22 +254,41 @@ def intake_from_keywords(
             market_names.append(str(item["market"]))
         elif item:
             market_names.append(str(item))
+    active_channel = (channel or "").strip().lower()
+    serper_key = get_serper_api_key().strip() if active_channel in {"google_search", "google_maps"} else ""
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
     for query in queries:
         full = query if not market_names else f"{query} {market_names[0]}"
-        try:
-            results = search_public_web(full, limit=limit_per_keyword)
-        except Exception as exc:
-            logger.warning("公开搜索失败 query=%s err=%s", full, exc)
-            continue
-        for item in results:
-            domain = item.get("domain") or normalize_domain(item.get("website"))
-            if domain in seen:
+        if active_channel == "google_search":
+            results = search_google_serper(full, api_key=serper_key, limit=limit_per_keyword)
+        elif active_channel == "google_maps":
+            results = search_google_maps_serper(full, api_key=serper_key, limit=limit_per_keyword)
+        elif active_channel == "bing":
+            try:
+                results = search_bing_public_web(full, limit=limit_per_keyword)
+            except Exception as exc:
+                logger.warning("Bing 公开搜索失败 query=%s err=%s", full, exc.__class__.__name__)
                 continue
-            seen.add(domain)
-            item["product_keywords"] = query
-            found.append(item)
+        else:
+            try:
+                results = search_public_web(full, limit=limit_per_keyword)
+            except SearchProviderError:
+                raise
+            except Exception as exc:
+                logger.warning("公开搜索失败 query=%s err=%s", full, exc)
+                continue
+        for item in results:
+            row = dict(item)
+            if active_channel in {"duckduckgo", "bing", "google_search", "google_maps"}:
+                row["acquisition_channel"] = active_channel
+            domain = row.get("domain") or normalize_domain(row.get("website"))
+            dedup_key = domain or f"name:{normalize_name(row.get('company_name') or '')}"
+            if not dedup_key or dedup_key == "name:" or dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            row["product_keywords"] = query
+            found.append(row)
     return found
 
 
@@ -276,6 +302,7 @@ def run_pipeline(
     check_mx: bool = True,
     keywords: list[str] | None = None,
     target_market: str | None = None,
+    channel: str | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
@@ -305,7 +332,12 @@ def run_pipeline(
         incoming = list(rows or [])
         if (use_keyword_search or keywords) and not resume_run_id:
             incoming.extend(
-                intake_from_keywords(profile, keywords_override=keywords, target_market=target_market)
+                intake_from_keywords(
+                    profile,
+                    keywords_override=keywords,
+                    target_market=target_market,
+                    channel=channel,
+                )
             )
         if incoming:
             imported = import_rows(profile_id, incoming, workflow_run_id=run_id, source_type="pipeline")
@@ -1415,6 +1447,7 @@ def collect_leads(
     keywords: list[str] | None = None,
     target_market: str | None = None,
     use_keyword_search: bool = False,
+    channel: str | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
@@ -1428,13 +1461,20 @@ def collect_leads(
         role_id="intake_clerk",
         step_stage="intake",
         executor_type="browser_rpa",
-        input_json={"keywords": keywords or [], "row_count": len(rows or [])},
+        input_json={"keywords": keywords or [], "row_count": len(rows or []), "channel": channel or ""},
     )
     transition_job(job["id"], "running")
     try:
         incoming = list(rows or [])
         if keywords or use_keyword_search:
-            incoming.extend(intake_from_keywords(profile, keywords_override=keywords, target_market=target_market))
+            incoming.extend(
+                intake_from_keywords(
+                    profile,
+                    keywords_override=keywords,
+                    target_market=target_market,
+                    channel=channel,
+                )
+            )
         imported = {"created": 0, "duplicates": 0, "lead_ids": [], "input_count": 0}
         if incoming:
             imported = import_rows(profile_id, incoming, workflow_run_id=run_id, source_type="pipeline")

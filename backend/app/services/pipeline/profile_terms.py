@@ -129,7 +129,7 @@ def signature_lines(profile: dict[str, Any]) -> list[str]:
         if usable_company:
             signature = usable_company
         elif company_raw:
-            # 公司名存在但被冲突词挡住（如宝洋）：沿用 main 的中性署名
+            # 公司名存在但被冲突词挡住（如保洋）：沿用 main 的中性署名
             signature = "Export Team"
         else:
             signature = SIGNATURE_PLACEHOLDER

@@ -15,7 +15,14 @@ from ..db import get_conn, init_db
 from ..services.export import CUSTOMER_HEADERS, export_response, lead_export_row
 from ..services.jobs import JobStateError, get_contract_job, list_events, transition_job
 from ..services.pipeline.llm import llm_available
-from ..services.pipeline.channels import GOOGLE_MAPS_PENDING, list_channels, normalize_channel
+from ..services.pipeline.channels import (
+    ChannelConfigError,
+    GOOGLE_MAPS_PENDING,
+    list_channels,
+    list_pluggable_channels,
+    normalize_channel,
+    validate_pipeline_channel,
+)
 from ..services.pipeline.runner import (
     collect_leads,
     collect_stats,
@@ -105,12 +112,11 @@ def _profile_id(value: int | None) -> int:
     return int(pid)
 
 
-def _ensure_channel_ok(channel: str | None) -> None:
-    key = (channel or "").strip().lower()
-    if key == "google_maps":
-        raise HTTPException(status_code=400, detail=GOOGLE_MAPS_PENDING)
-    if key and key not in {"web_search", "manual_url", "csv_import"}:
-        raise HTTPException(status_code=400, detail=f"未知获客途径：{channel}")
+def _ensure_channel_ok(channel: str | None) -> str | None:
+    try:
+        return validate_pipeline_channel(channel)
+    except ChannelConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _resolve_run_profile(profile_id: int | None, keywords: list[str], target_market: str | None) -> int:
@@ -171,8 +177,7 @@ def _tag(row: dict[str, Any], channel: str, source_type: str) -> dict[str, Any]:
         tagged["acquisition_channel"] = channel
     if not tagged.get("source_type"):
         tagged["source_type"] = source_type
-    if normalize_channel(tagged.get("acquisition_channel")) == "google_maps":
-        raise ValueError(GOOGLE_MAPS_PENDING)
+    validate_pipeline_channel(str(tagged.get("acquisition_channel") or ""))
     return tagged
 
 
@@ -304,7 +309,7 @@ async def api_import_file(profile_id: int | None = None, file: UploadFile = File
 
 @router.post("/pipeline/run")
 def api_run(payload: RunRequest) -> dict[str, Any]:
-    _ensure_channel_ok(payload.channel)
+    active_channel = _ensure_channel_ok(payload.channel)
     keywords = normalize_keywords(payload.keywords)
     try:
         rows = _rows_from_payload(payload)
@@ -328,9 +333,15 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
             use_keyword_search=payload.use_keyword_search,
             keywords=keywords or None,
             target_market=payload.target_market,
+            channel=active_channel,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/channels")
+def api_pluggable_channels() -> dict[str, Any]:
+    return {"items": list_pluggable_channels()}
 
 
 @router.get("/pipeline/channels")
@@ -342,14 +353,14 @@ def api_channels() -> dict[str, Any]:
 def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
     if step not in {"collect", "clean", "research", "draft"}:
         raise HTTPException(status_code=404, detail="未知步骤，只支持 collect | clean | research | draft")
-    _ensure_channel_ok(payload.channel)
+    active_channel = _ensure_channel_ok(payload.channel)
     keywords = normalize_keywords(payload.keywords)
     try:
         if step == "collect":
             rows = _rows_from_payload(payload)
-            channel = (payload.channel or "").strip().lower()
+            channel = active_channel or ""
             use_kw = bool(payload.use_keyword_search)
-            if channel == "web_search":
+            if channel in {"web_search", "duckduckgo", "bing", "google_search", "google_maps"}:
                 rows = []
             elif channel == "manual_url":
                 rows = [r for r in rows if r.get("acquisition_channel") == "manual_url"]
@@ -376,6 +387,7 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
                     keywords=keywords or None,
                     target_market=payload.target_market,
                     use_keyword_search=use_kw,
+                    channel=active_channel,
                 ),
             }
         pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)

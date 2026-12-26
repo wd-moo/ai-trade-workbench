@@ -7,7 +7,10 @@ import re
 from typing import Iterable
 
 _SECRET_PATTERNS = [
-    re.compile(r"(?i)(api[_-]?key|authorization|bearer|hunter[_-]?key)\s*[:=]\s*['\"]?([^\s'\"]+)"),
+    re.compile(
+        r"(?i)(api[_-]?key|serper[_-]?api[_-]?key|serper[_-]?key|x-api-key|authorization|bearer|hunter[_-]?key)"
+        r"\s*[:=]\s*['\"]?([^\s'\"]+)"
+    ),
     re.compile(r"(?i)(sk-[A-Za-z0-9_\-]{8,})"),
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+"),
 ]

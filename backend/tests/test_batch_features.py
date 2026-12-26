@@ -139,7 +139,7 @@ def test_step_without_leads_is_explicit_error(client, offline):
 def test_google_maps_pending_never_creates_leads(client, offline):
     for path in ("/api/v1/pipeline/run", "/api/v1/pipeline/step/collect"):
         res = client.post(path, json={"channel": "google_maps", "keywords": "pool"})
-        assert res.status_code == 400 and res.json()["detail"] == "Google Maps 渠道待接入"
+        assert res.status_code == 400 and "serper_api_key" in res.json()["detail"]
     assert _leads(client) == [] and offline == []
     channels = {c["key"]: c for c in client.get("/api/v1/pipeline/channels").json()["items"]}
     assert channels["google_maps"]["status"] == "pending"

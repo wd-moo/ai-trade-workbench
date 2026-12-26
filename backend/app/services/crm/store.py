@@ -45,6 +45,8 @@ def _decode_customer(row: dict[str, Any] | None) -> dict[str, Any] | None:
     item = dict(row)
     if item.get("expected_amount_usd") is not None:
         item["expected_amount_usd"] = float(item["expected_amount_usd"])
+    item["hs_codes"] = loads(item.get("hs_codes_json"), [])
+    item["customs_summary"] = loads(item.get("customs_summary_json"), [])
     return item
 
 
@@ -100,16 +102,39 @@ def find_customer_by_domain(
     return _decode_customer(row_to_dict(row))
 
 
+def find_customer_by_name(
+    profile_id: int,
+    company_name: str,
+    workspace_id: str = WORKSPACE_ID,
+) -> dict[str, Any] | None:
+    from ..pipeline.textutil import normalize_name
+
+    wanted = normalize_name(company_name)
+    if not wanted:
+        return None
+    for item in list_customers(profile_id, workspace_id=workspace_id):
+        if normalize_name(item.get("company_name") or "") == wanted:
+            return item
+    return None
+
+
 def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
     stamp = now_iso()
+    hs_json = dumps(payload["hs_codes"]) if "hs_codes" in payload and payload["hs_codes"] is not None else payload.get("hs_codes_json")
+    customs_json = (
+        dumps(payload["customs_summary"])
+        if "customs_summary" in payload and payload["customs_summary"] is not None
+        else payload.get("customs_summary_json")
+    )
     with get_conn() as conn:
         cur = conn.execute(
             """
             INSERT INTO crm_customers (
                 workspace_id, profile_id, lead_id, company_name, domain, website, country,
                 tier, email, mx_status, stage, expected_amount_usd, next_action, next_action_due,
-                notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                notes, acquisition_channel, source_label, hs_codes_json, customs_summary_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.get("workspace_id") or WORKSPACE_ID,
@@ -127,6 +152,10 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
                 payload.get("next_action") or "",
                 payload.get("next_action_due") or "",
                 payload.get("notes") or "",
+                payload.get("acquisition_channel") or "",
+                payload.get("source_label") or "",
+                hs_json,
+                customs_json,
                 stamp,
                 stamp,
             ),
@@ -152,7 +181,15 @@ def update_customer(customer_id: int, **fields: Any) -> dict[str, Any]:
         "next_action_due",
         "notes",
         "lead_id",
+        "acquisition_channel",
+        "source_label",
+        "hs_codes_json",
+        "customs_summary_json",
     }
+    if "hs_codes" in fields:
+        fields["hs_codes_json"] = dumps(fields.pop("hs_codes"))
+    if "customs_summary" in fields:
+        fields["customs_summary_json"] = dumps(fields.pop("customs_summary"))
     sets = []
     values: list[Any] = []
     for key, value in fields.items():

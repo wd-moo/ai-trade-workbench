@@ -119,10 +119,10 @@ export default function ProfilesPage() {
   }
 
   async function importSeed() {
-    const exists = profiles.some((p) => p.is_seed || p.name === "宝洋泳池");
+    const exists = profiles.some((p) => p.is_seed || p.name === "保洋泳池");
     if (
       exists &&
-      !window.confirm("已存在宝洋泳池预置档案。重新导入会覆盖该档案当前内容，是否继续？")
+      !window.confirm("已存在保洋泳池预置档案。重新导入会覆盖该档案当前内容，是否继续？")
     ) {
       return;
     }
@@ -131,7 +131,7 @@ export default function ProfilesPage() {
     setOk("");
     try {
       const result = await api.importBaoyang();
-      setOk(`已导入宝洋泳池预置配置（${result.profile.product_lines.length} 条产品线）。冲突项已标为「待确认」。`);
+      setOk(`已导入保洋泳池预置配置（${result.profile.product_lines.length} 条产品线）。冲突项已标为「待确认」。`);
       await reload(result.profile.id);
     } catch (err) {
       setError((err as Error).message);
@@ -238,7 +238,7 @@ export default function ProfilesPage() {
       <div className="page-head">
         <div>
           <h2>产品建档与买家画像</h2>
-          <p>只需品类 / 产品名称即可保存。公司名、官网、市场和署名都可以稍后补全。宝洋泳池与保温杯是可编辑、可删除的示例。</p>
+          <p>只需品类 / 产品名称即可保存。公司名、官网、市场和署名都可以稍后补全。保洋泳池与保温杯是可编辑、可删除的示例。</p>
         </div>
         <div className="btn-row">
           <button className="primary" onClick={() => ctx.openCreateCategory?.() || createBlank()}>
@@ -246,7 +246,7 @@ export default function ProfilesPage() {
           </button>
           <button onClick={createBlank}>新建空白档案</button>
           <button className="navy" onClick={importSeed} disabled={busy}>
-            一键导入宝洋泳池预置配置
+            一键导入保洋泳池预置配置
           </button>
         </div>
       </div>
@@ -331,7 +331,7 @@ export default function ProfilesPage() {
               + 新建品类
             </button>
             <button className="navy" onClick={importSeed}>
-              导入宝洋预置
+              导入保洋预置
             </button>
           </div>
         </div>

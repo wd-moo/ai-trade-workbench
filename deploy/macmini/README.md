@@ -1,11 +1,19 @@
 # 海鱼工作台 · Mac mini 部署指南
 
-## 1. 一键启动
+## 1. 一键安装 / 更新 / 平滑重启（推荐）
 ```bash
 git clone <仓库> ~/haiyu-local-cli && cd ~/haiyu-local-cli
+bash deploy/macmini/install-or-update.sh
+```
+离线 git bundle 更新：
+```bash
+bash deploy/macmini/install-or-update.sh --bundle /path/to/haiyu-update.bundle
+```
+前台直接启动（或供 LaunchAgent 调用）：
+```bash
 bash deploy/macmini/start-macmini.sh
 ```
-脚本会检查 Python 3.11+、创建 `.venv`、安装依赖、创建数据目录 `~/haiyu-data`（权限 700），默认只监听 `http://127.0.0.1:8000`，并把 Homebrew、`~/.local/bin` 等加入 `PATH`。
+脚本会自动按优先级探测 Python 3.11+（`.venv/bin/python` → `/opt/homebrew/bin/python3.12` → `python3.11` → `/usr/local/bin/python3.12` → `python3`，避开 macOS 自带 Python 3.9）、创建 `.venv`、仅在 `requirements.txt` 变化时更新依赖、创建数据目录 `~/haiyu-data`（权限 700），平滑重启并轮询 `http://127.0.0.1:8000/api/v1/health` 验证启动成功。默认只允许监听回环地址（`127.0.0.1` / `localhost` / `::1`）。
 
 环境变量：`HAIYU_BIND_HOST`（默认 `127.0.0.1`）、`HAIYU_PORT`（默认 `8000`）、`HAIYU_DATA_DIR`（默认 `~/haiyu-data`）。
 

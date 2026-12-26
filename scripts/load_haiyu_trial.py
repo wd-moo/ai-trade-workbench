@@ -1,4 +1,4 @@
-"""把已跑完的宝洋试跑数据库加载到本地 data/workbench.db。"""
+"""把已跑完的保洋试跑数据库加载到本地 data/workbench.db。"""
 
 from __future__ import annotations
 

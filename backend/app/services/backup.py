@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..config import db_path
 from ..timeutil import now_iso
-from .settings_store import export_settings_without_secrets, get_api_key, get_hunter_key
+from .settings_store import export_settings_without_secrets, get_api_key, get_hunter_key, get_serper_api_key
 
 
 def build_backup_zip() -> tuple[bytes, str]:
@@ -18,7 +18,7 @@ def build_backup_zip() -> tuple[bytes, str]:
     buffer = BytesIO()
     db = db_path()
     settings_export = export_settings_without_secrets()
-    secrets = [s for s in (get_api_key(), get_hunter_key()) if s]
+    secrets = [s for s in (get_api_key(), get_hunter_key(), get_serper_api_key()) if s]
 
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if db.exists():

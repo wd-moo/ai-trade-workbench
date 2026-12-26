@@ -546,10 +546,14 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _migrate_suppression_scope(conn)
     _add_column(conn, "leads", "acquisition_channel", "TEXT")
     _backfill_acquisition_channel(conn)
+    _add_column(conn, "crm_customers", "acquisition_channel", "TEXT")
+    _add_column(conn, "crm_customers", "source_label", "TEXT")
+    _add_column(conn, "crm_customers", "hs_codes_json", "TEXT")
+    _add_column(conn, "crm_customers", "customs_summary_json", "TEXT")
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
-    _raise_schema_version(conn, 6)
+    _raise_schema_version(conn, 7)
 
 
 def _backfill_acquisition_channel(conn: sqlite3.Connection) -> None:

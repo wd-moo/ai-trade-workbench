@@ -213,7 +213,7 @@ export default function PipelinePage() {
     setError("");
     try {
       await api.loadTrial();
-      setMessage("已加载宝洋真实试跑数据，可直接查看审核台。");
+      setMessage("已加载保洋真实试跑数据，可直接查看审核台。");
       await afterRun();
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载试跑数据失败");
@@ -369,7 +369,7 @@ export default function PipelinePage() {
       <CollapsibleSection title="运行记录" summary={latest ? `最近：${latest.run_id} · ${latest.status}` : "暂无任务"}>
         <div className="btn-row">
           <button disabled={anyBusy} onClick={() => loadTrial()}>
-            加载宝洋试跑数据
+            加载保洋试跑数据
           </button>
           {latest ? (
             <>

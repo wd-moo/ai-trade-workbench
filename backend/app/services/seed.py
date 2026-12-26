@@ -1,4 +1,4 @@
-"""宝洋泳池、保温杯等预置配置导入。工具本身品类无关，seed 仅作为示例。"""
+"""保洋泳池、保温杯等预置配置导入。工具本身品类无关，seed 仅作为示例。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from ..db import get_conn
 from .profiles import create_profile, get_profile, list_profiles, update_profile
 from .settings_store import get_public_settings, update_public_settings
 
-BAOYANG_SEED_NAME = "宝洋泳池"
+BAOYANG_SEED_NAME = "保洋泳池"
 TUMBLER_SEED_NAME = "不锈钢保温杯（示例）"
 BAOYANG_SOURCE = "seed/baoyang.json"
 TUMBLER_SOURCE = "seed/tumbler.json"
@@ -52,7 +52,7 @@ def seed_profile_to_payload(seed: dict[str, Any], *, source: str = BAOYANG_SOURC
             if label not in pending:
                 pending.append(label)
     if extra["company_name_alternatives"]:
-        label = "待确认：开发信署名主体（宝洋塑业 / 阳辰进出口）"
+        label = "待确认：开发信署名主体（保洋塑业 / 阳辰进出口）"
         if label not in pending:
             pending.append(label)
     return {
@@ -208,8 +208,8 @@ def _ensure_one_example_seed(
 def ensure_example_seeds() -> dict[str, Any]:
     """启动与旧库迁移时补齐示例档案。已初始化后即使用户删除也不复活。
 
-    - 全新空库：插入宝洋 + 保温杯两个示例。
-    - 旧库升级：若宝洋已不在库中，视为用户删过/用过，不复活；保温杯作为新示例可首次插入一次。
+    - 全新空库：插入保洋 + 保温杯两个示例。
+    - 旧库升级：若保洋已不在库中，视为用户删过/用过，不复活；保温杯作为新示例可首次插入一次。
     """
     settings = get_public_settings()
     previous_current = settings.get("current_profile_id")
@@ -254,7 +254,7 @@ def backfill_missing_seed_conflict_needles() -> int:
 
     seed = load_seed_file()
     defaults = list((seed.get("profile") or {}).get("conflict_needles") or [])
-    seed_name = str((seed.get("profile") or {}).get("name") or "宝洋泳池")
+    seed_name = str((seed.get("profile") or {}).get("name") or "保洋泳池")
     updated = 0
     stamp = now_iso()
     with get_conn() as conn:
@@ -282,13 +282,13 @@ def backfill_missing_seed_conflict_needles() -> int:
 
 
 def backfill_missing_seed_supplier_country_tlds() -> int:
-    """旧库升级时，仅给缺少 supplier_country_tlds 键的宝洋种子档案补默认值。不覆盖用户自定义值，包括空列表。"""
+    """旧库升级时，仅给缺少 supplier_country_tlds 键的保洋种子档案补默认值。不覆盖用户自定义值，包括空列表。"""
     from ..db import dumps, loads
     from ..timeutil import now_iso
 
     seed = load_seed_file()
     defaults = list((seed.get("profile") or {}).get("supplier_country_tlds") or [".cn", ".com.cn"])
-    seed_name = str((seed.get("profile") or {}).get("name") or "宝洋泳池")
+    seed_name = str((seed.get("profile") or {}).get("name") or "保洋泳池")
     updated = 0
     stamp = now_iso()
     with get_conn() as conn:

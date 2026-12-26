@@ -1,4 +1,4 @@
-"""多品类快捷切换：稀疏档案可跑通、示例种子幂等、宝洋红线不回退。"""
+"""多品类快捷切换：稀疏档案可跑通、示例种子幂等、保洋红线不回退。"""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _names(client) -> set[str]:
 def test_bootstrap_seeds_baoyang_and_tumbler_examples(client):
     items = client.get("/api/v1/profiles").json()["items"]
     names = {item["name"] for item in items}
-    assert "宝洋泳池" in names
+    assert "保洋泳池" in names
     assert "不锈钢保温杯（示例）" in names
     tumbler = next(item for item in items if item["name"] == "不锈钢保温杯（示例）")
     assert tumbler["is_seed"] == 1
@@ -52,7 +52,7 @@ def test_bootstrap_seeds_baoyang_and_tumbler_examples(client):
     extra = tumbler.get("extra") or {}
     assert extra.get("conflict_needles") == []
     assert extra.get("source") == "seed/tumbler.json"
-    baoyang = next(item for item in items if item["name"] == "宝洋泳池")
+    baoyang = next(item for item in items if item["name"] == "保洋泳池")
     needles = (baoyang.get("extra") or {}).get("conflict_needles") or []
     assert "Linyi Baoyang Plastic Co., Ltd." in needles
     assert "48-hour" in needles
@@ -61,22 +61,22 @@ def test_bootstrap_seeds_baoyang_and_tumbler_examples(client):
 def test_deleted_example_seeds_are_not_revived(client):
     items = client.get("/api/v1/profiles").json()["items"]
     for item in items:
-        if item["name"] in {"宝洋泳池", "不锈钢保温杯（示例）"}:
+        if item["name"] in {"保洋泳池", "不锈钢保温杯（示例）"}:
             deleted = client.delete(f"/api/v1/profiles/{item['id']}")
             assert deleted.status_code == 200
     bootstrap()
     names = _names(client)
-    assert "宝洋泳池" not in names
+    assert "保洋泳池" not in names
     assert "不锈钢保温杯（示例）" not in names
 
 
 def test_legacy_upgrade_does_not_resurrect_deleted_baoyang(client):
-    """模拟 989cc09 旧库：导入宝洋后删掉，升级到带 seed 标记的版本时不应复活。"""
+    """模拟 989cc09 旧库：导入保洋后删掉，升级到带 seed 标记的版本时不应复活。"""
     from app.db import get_conn
     from app.services.seed import ensure_example_seeds
     from app.services.settings_store import get_public_settings, seed_default_settings
 
-    # 先清掉当前示例，模拟用户删过宝洋后的空档案态
+    # 先清掉当前示例，模拟用户删过保洋后的空档案态
     for item in client.get("/api/v1/profiles").json()["items"]:
         client.delete(f"/api/v1/profiles/{item['id']}")
     assert list_profiles() == []
@@ -98,7 +98,7 @@ def test_legacy_upgrade_does_not_resurrect_deleted_baoyang(client):
 
     ensure_example_seeds()
     names = _names(client)
-    assert "宝洋泳池" not in names
+    assert "保洋泳池" not in names
     assert "不锈钢保温杯（示例）" in names
 
     # 保温杯作为新示例首次插入后，用户再删也不应复活
@@ -106,7 +106,7 @@ def test_legacy_upgrade_does_not_resurrect_deleted_baoyang(client):
     client.delete(f"/api/v1/profiles/{tumbler['id']}")
     bootstrap()
     names = _names(client)
-    assert "宝洋泳池" not in names
+    assert "保洋泳池" not in names
     assert "不锈钢保温杯（示例）" not in names
 
 
@@ -115,7 +115,7 @@ def test_baoyang_keeps_export_team_signature_sparse_uses_placeholder():
     from app.services.pipeline.profile_terms import SIGNATURE_PLACEHOLDER, signature_lines
 
     baoyang = {
-        "name": "宝洋泳池",
+        "name": "保洋泳池",
         "company_name": "Linyi Baoyang Plastic Co., Ltd.",
         "website": "https://baoyangpools.com/",
         "sender_signature": "",
@@ -285,7 +285,7 @@ def test_empty_profiles_do_not_crash_read_apis(client):
 
 def test_baoyang_conflict_needles_still_block_after_example_seed(client):
     items = client.get("/api/v1/profiles").json()["items"]
-    baoyang = next(item for item in items if item["name"] == "宝洋泳池")
+    baoyang = next(item for item in items if item["name"] == "保洋泳池")
     result = review_draft(
         lead={"company_name": "Pool Buyer", "exclusion_flag": "none", "website_title": "Pool Buyer"},
         draft={

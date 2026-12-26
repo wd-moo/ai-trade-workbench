@@ -74,7 +74,7 @@ def test_core_tables_created(client):
 def test_seed_file_present():
     assert BAOYANG_SEED_PATH.exists()
     data = json.loads(BAOYANG_SEED_PATH.read_text(encoding="utf-8"))
-    assert data["profile"]["name"] == "宝洋泳池"
+    assert data["profile"]["name"] == "保洋泳池"
     assert len(data["profile"]["product_lines"]) == 8
 
 
@@ -83,7 +83,7 @@ def test_seed_import_and_conflict_marking(client):
     assert response.status_code == 200, response.text
     body = response.json()
     profile = body["profile"]
-    assert profile["name"] == "宝洋泳池"
+    assert profile["name"] == "保洋泳池"
     assert profile["is_seed"] == 1
     assert len(profile["product_lines"]) == 8
     assert len(profile["target_markets"]) >= 5
@@ -142,7 +142,7 @@ def test_sourcing_prepare_and_apply(client):
     assert payload["status"] == "needs_review"
     assert payload["job_id"]
     assert "JSON Schema" in payload["prompt"] or "json" in payload["prompt"].lower()
-    assert "宝洋泳池" in payload["prompt"]
+    assert "保洋泳池" in payload["prompt"]
     assert payload["json_schema"]["required"]
     assert payload["selected_web_ai"]["id"] == "deepseek"
 
