@@ -84,7 +84,7 @@ PLIST_PATH="${HAIYU_LAUNCHD_PLIST:-$HOME/Library/LaunchAgents/${LAUNCHD_LABEL}.p
 case "$HOST" in
   127.0.0.1|localhost|::1) ;;
   *)
-    echo "安全拦截：HAIYU_BIND_HOST=$HOST。严禁绑定 0.0.0.0 或非回环地址，只允许 127.0.0.1 / localhost / ::1。" >&2
+    echo "安全拦截：HAIYU_BIND_HOST=${HOST}。严禁绑定 0.0.0.0 或非回环地址，只允许 127.0.0.1 / localhost / ::1。" >&2
     exit 1
     ;;
 esac
@@ -212,10 +212,10 @@ fi
 
 if [ ! -d "$ROOT/.venv" ] || ! is_py311_plus "$ROOT/.venv/bin/python"; then
   if [ -d "$ROOT/.venv" ]; then
-    echo "==> 重建低于 3.11 的旧虚拟环境 .venv（使用 $PYBIN）..."
+    echo "==> 重建低于 3.11 的旧虚拟环境 .venv（使用 ${PYBIN}）..."
     rm -rf "$ROOT/.venv"
   else
-    echo "==> 创建虚拟环境 .venv（使用 $PYBIN）..."
+    echo "==> 创建虚拟环境 .venv（使用 ${PYBIN}）..."
   fi
   "$PYBIN" -m venv "$ROOT/.venv"
 fi
@@ -315,7 +315,7 @@ if [ "$USED_LAUNCHD" -eq 0 ]; then
       stop_bg_process "$listen_pid"
     done
   fi
-  echo "==> 启动后台服务进程（日志：$LOG_FILE）..."
+  echo "==> 启动后台服务进程（日志：${LOG_FILE}）..."
   HAIYU_BIND_HOST="$HOST" HAIYU_PORT="$PORT" HAIYU_DATA_DIR="$DATA_DIR" \
     nohup /bin/bash "$ROOT/deploy/macmini/start-macmini.sh" >> "$LOG_FILE" 2>&1 < /dev/null &
   NEW_PID="$!"
@@ -348,7 +348,7 @@ MAX_ATTEMPTS="${HAIYU_HEALTH_ATTEMPTS:-30}"
 until check_health; do
   ATTEMPTS=$((ATTEMPTS + 1))
   if [ "$ATTEMPTS" -ge "$MAX_ATTEMPTS" ]; then
-    echo "错误：服务在超时时间内未通过健康检查（$HEALTH_URL）。" >&2
+    echo "错误：服务在超时时间内未通过健康检查（${HEALTH_URL}）。" >&2
     if [ -f "$LOG_FILE" ]; then
       echo "--- 最近日志 ($LOG_FILE) ---" >&2
       tail -n 30 "$LOG_FILE" >&2 || true

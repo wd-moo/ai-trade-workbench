@@ -24,8 +24,8 @@ DATA_DIR="${HAIYU_DATA_DIR:-$HOME/haiyu-data}"
 case "$HOST" in
   127.0.0.1|localhost|::1) ;;
   *)
-    echo "拒绝启动：HAIYU_BIND_HOST=$HOST。本机模式接口无鉴权，严禁绑定 0.0.0.0/局域网/公网地址。" >&2
-    echo "请保持 127.0.0.1，并通过 SSH 端口转发（ssh -L 8000:127.0.0.1:8000）或带鉴权的本机反向代理访问本机 127.0.0.1:$PORT。" >&2
+    echo "拒绝启动：HAIYU_BIND_HOST=${HOST}。本机模式接口无鉴权，严禁绑定 0.0.0.0/局域网/公网地址。" >&2
+    echo "请保持 127.0.0.1，并通过 SSH 端口转发（ssh -L 8000:127.0.0.1:8000）或带鉴权的本机反向代理访问本机 127.0.0.1:${PORT}。" >&2
     exit 1
     ;;
 esac
@@ -88,7 +88,7 @@ if [ ! -d "$ROOT/.venv" ] || ! is_py311_plus "$ROOT/.venv/bin/python"; then
     echo "检测到旧虚拟环境 Python 版本低于 3.11，正在使用 $PYBIN 重建 .venv ..."
     rm -rf "$ROOT/.venv"
   else
-    echo "创建虚拟环境 .venv（使用 $PYBIN）..."
+    echo "创建虚拟环境 .venv（使用 ${PYBIN}）..."
   fi
   "$PYBIN" -m venv "$ROOT/.venv"
 fi
