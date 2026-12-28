@@ -7,6 +7,9 @@ from typing import Any
 from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel
 
+from ..services.pipeline.channels import ChannelConfigError
+from ..services.pipeline.rpa import RpaNotInstalledError
+from ..services.pipeline.search import SearchProviderError
 from ..services.robot import (
     build_daily_report,
     get_report_config,
@@ -33,10 +36,14 @@ class InterventionResolveRequest(BaseModel):
 
 
 @router.post("/start")
-def api_robot_start(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+def api_robot_start(payload: Any = Body(default=None)) -> dict[str, Any]:
+    if payload is not None and not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     try:
         return start_robot(payload or {})
-    except ValueError as exc:
+    except RpaNotInstalledError as exc:
+        raise HTTPException(status_code=400, detail=exc.install_guide) from exc
+    except (ChannelConfigError, SearchProviderError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

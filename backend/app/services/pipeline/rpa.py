@@ -204,7 +204,8 @@ def detect_rpa_runtime() -> dict[str, Any]:
 
 def build_rpa_install_guide(channel: str) -> dict[str, Any]:
     runtime = detect_rpa_runtime()
-    chrome_note = f"（已检测到本机浏览器：{runtime['chrome_binary']}）" if runtime["chrome_binary"] else ""
+    chrome_bin = runtime.get("chrome_binary") or ""
+    chrome_note = f"（已检测到本机浏览器：{chrome_bin}）" if chrome_bin else ""
     guide: dict[str, Any] = {
         "code": "rpa_not_installed",
         "channel": channel,
@@ -213,8 +214,8 @@ def build_rpa_install_guide(channel: str) -> dict[str, Any]:
             f"请先在服务端虚拟环境执行：{PLAYWRIGHT_INSTALL_CMD}"
         ),
         "pip_command": PLAYWRIGHT_INSTALL_CMD,
-        "chrome_detected": bool(runtime["chrome_binary"]),
-        "chrome_binary": runtime["chrome_binary"],
+        "chrome_detected": bool(chrome_bin),
+        "chrome_binary": chrome_bin,
     }
     if channel == "google_maps_rpa":
         guide["cli_alternative"] = GMAPS_CLI_INSTALL_HINT

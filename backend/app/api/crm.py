@@ -4,9 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
+
+from .followups import (
+    SuppressionCreate,
+    SuppressionImport,
+    api_add_suppression,
+    api_import_suppression,
+    api_import_suppression_file,
+    api_list_suppression,
+    api_remove_suppression,
+)
 
 from ..services.crm.customers import (
     add_note,
@@ -510,16 +520,26 @@ def api_reject_sample_draft(draft_id: int, profile_id: int | None = None) -> dic
 
 @router.get("/suppression")
 def api_crm_list_suppression(workspace_id: str = "default", q: str | None = None, profile_id: int | None = None) -> dict[str, Any]:
-    from .followups import api_list_suppression
-
     return api_list_suppression(workspace_id=workspace_id, q=q, profile_id=profile_id)
 
 
 @router.post("/suppression")
-def api_crm_add_suppression(payload: dict[str, Any]) -> dict[str, Any]:
-    from .followups import SuppressionCreate, api_add_suppression
+def api_crm_add_suppression(payload: SuppressionCreate) -> dict[str, Any]:
+    return api_add_suppression(payload)
 
-    return api_add_suppression(SuppressionCreate(**payload))
+
+@router.post("/suppression/import")
+def api_crm_import_suppression(payload: SuppressionImport) -> dict[str, Any]:
+    return api_import_suppression(payload)
+
+
+@router.post("/suppression/import-file")
+async def api_crm_import_suppression_file(
+    workspace_id: str = "default",
+    profile_id: int | None = None,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    return await api_import_suppression_file(workspace_id=workspace_id, profile_id=profile_id, file=file)
 
 
 @router.delete("/suppression/{entry_id}")
@@ -529,8 +549,6 @@ def api_crm_remove_suppression(
     profile_id: int | None = None,
     confirm_shared: bool = False,
 ) -> dict[str, Any]:
-    from .followups import api_remove_suppression
-
     return api_remove_suppression(
         entry_id=entry_id,
         workspace_id=workspace_id,

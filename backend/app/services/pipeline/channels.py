@@ -400,11 +400,23 @@ def resolve_pipeline_channels(
     channels: list[str] | str | None = None,
 ) -> list[str]:
     """解析单渠道或多渠道勾选/全选请求，返回按序去重的有效渠道列表（空列表代表使用默认 web_search）。"""
+    if channel is not None and not isinstance(channel, str):
+        raise ChannelConfigError("channel 参数必须是字符串")
     raw_items: list[str] = []
-    if isinstance(channels, str) and channels.strip():
-        raw_items.extend(part.strip() for part in channels.split(",") if part.strip())
-    elif isinstance(channels, list):
-        raw_items.extend(str(item).strip() for item in channels if str(item).strip())
+    if channels is None:
+        pass
+    elif isinstance(channels, str):
+        if channels.strip():
+            raw_items.extend(part.strip() for part in channels.split(",") if part.strip())
+    elif isinstance(channels, (list, tuple)):
+        for item in channels:
+            if not isinstance(item, str):
+                raise ChannelConfigError("channels 列表元素必须是字符串")
+            if item.strip():
+                raw_items.append(item.strip())
+    else:
+        raise ChannelConfigError("channels 参数必须是字符串或字符串列表")
+
     if not raw_items and channel and channel.strip():
         raw_items.append(channel.strip())
 

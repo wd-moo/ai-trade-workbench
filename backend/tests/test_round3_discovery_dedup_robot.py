@@ -681,3 +681,260 @@ def test_module_registry_converged_names_and_subfeature_metadata(client):
     # /api/v1/crm/suppression 向后兼容接口可用
     crm_sup = client.get("/api/v1/crm/suppression")
     assert crm_sup.status_code == 200 and "items" in crm_sup.json()
+
+
+# ---------- 6. 独立审查 Must-Fix (MF-1 ~ MF-4) 专项回归单测 ----------
+
+
+def test_mf1_robot_start_channel_whitelist_type_safety_and_dirty_state_rollback(client, monkeypatch):
+    from app.services.pipeline.channels import ChannelConfigError
+
+    client.put("/api/v1/settings", json={"serper_api_key": ""})
+    monkeypatch.setattr(
+        rpa,
+        "detect_rpa_runtime",
+        lambda: {
+            "playwright_installed": False,
+            "browser_ready": False,
+            "gmaps_scraper_cli_ready": False,
+            "gmaps_scraper_cli_path": "",
+            "google_maps_rpa_ready": False,
+            "google_search_rpa_ready": False,
+        },
+    )
+
+    ddg_calls: list[str] = []
+    monkeypatch.setattr(
+        runner,
+        "search_public_web",
+        lambda q, limit=4: ddg_calls.append(q) or [],
+    )
+
+    # 1) _search_single_channel_query 对非就绪/未知渠道显式拒绝，绝不静默降级到 DuckDuckGo
+    with pytest.raises(ChannelConfigError):
+        runner._search_single_channel_query(
+            "linkedin_search",
+            query="pool",
+            country="United States",
+            profile_id=None,
+            serper_key="",
+            limit=4,
+        )
+    assert ddg_calls == []
+
+    # 2) 待接入/未配 Key/解耦导入/未知渠道调用 robot/start 必须返回 400，绝不冒充发起 DuckDuckGo，且状态保持 idle
+    for bad_ch in ("linkedin_search", "b2b_directory", "customer_import", "google_search", "google_maps", "unknown_xyz"):
+        r = client.post(
+            "/api/v1/robot/start",
+            json={"channels": [bad_ch], "keywords": ["pool"], "execute_now": True},
+        )
+        assert r.status_code == 400, f"{bad_ch} 必须被拦截返回 400"
+        assert ddg_calls == []
+        assert client.get("/api/v1/robot/status").json()["status"] == "idle"
+
+    # 3) 未安装 RPA 渠道返回 400 且保留结构化 install_guide 字典，状态保持 idle
+    r_rpa = client.post(
+        "/api/v1/robot/start",
+        json={"channels": ["google_maps_rpa"], "keywords": ["pool"], "execute_now": True},
+    )
+    assert r_rpa.status_code == 400
+    assert isinstance(r_rpa.json()["detail"], dict)
+    assert r_rpa.json()["detail"]["code"] == "rpa_not_installed"
+    assert client.get("/api/v1/robot/status").json()["status"] == "idle"
+
+    # 4) 不存在的 profile_id 与各类非法参数类型均返回 400（绝不 500），且不遗留 running 脏状态
+    bad_payloads = [
+        {"profile_id": 999999, "execute_now": True},
+        {"profile_id": [1], "execute_now": True},
+        {"profile_id": True, "execute_now": True},
+        {"channels": 123},
+        {"channels": [123]},
+        {"channel": 456},
+        {"countries": 123},
+        {"countries": [123]},
+        {"target_market": 789},
+        {"keywords": 123},
+        {"keywords": [123]},
+        {"task_name": ["bad"]},
+    ]
+    for bad in bad_payloads:
+        res = client.post("/api/v1/robot/start", json=bad)
+        assert res.status_code == 400, f"非法负载应返回 400 而非 {res.status_code}: {bad}"
+        assert client.get("/api/v1/robot/status").json()["status"] == "idle"
+
+    res_non_dict = client.post("/api/v1/robot/start", json=["not", "an", "object"])
+    assert res_non_dict.status_code == 400
+    assert client.get("/api/v1/robot/status").json()["status"] == "idle"
+
+    # 5) execute_now 运行期抛错（如上游搜索源异常）必须回滚状态为 idle，不残留 running
+    def boom_search(q: str, limit: int = 4):
+        raise search.SearchProviderError("模拟上游检索服务超时")
+
+    monkeypatch.setattr(runner, "search_public_web", boom_search)
+    res_boom = client.post(
+        "/api/v1/robot/start",
+        json={"channels": ["duckduckgo"], "keywords": ["pool"], "execute_now": True},
+    )
+    assert res_boom.status_code == 400
+    assert client.get("/api/v1/robot/status").json()["status"] == "idle"
+
+    # 6) 合法单字符串 channels / countries 正确按渠道名解析，绝不按字符拆解成 ['d','u','c',...]
+    res_str = client.post(
+        "/api/v1/robot/start",
+        json={"channels": "duckduckgo, osm_overpass", "countries": "United States, Germany", "execute_now": False},
+    )
+    assert res_str.status_code == 200, res_str.text
+    cfg = res_str.json()["config"]
+    assert cfg["channels"] == ["duckduckgo", "osm_overpass"]
+    assert cfg["countries"] == ["United States", "Germany"]
+
+
+def test_mf2_webhook_url_blocks_nonstandard_ports_empty_userinfo_and_preserves_ipv6_brackets(client, monkeypatch):
+    from urllib.parse import urlparse
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    # 1) 非标准端口与空用户名/密码 @ 凭证语法必须全部拒绝返回 400
+    rejected_urls = [
+        "https://93.184.216.34:22/hook/secret",
+        "https://93.184.216.34:6379/hook/secret",
+        "https://93.184.216.34:8080/hook/secret",
+        "https://open.feishu.cn:8443/hook/secret",
+        "https://@93.184.216.34/hook/secret",
+        "https://:@93.184.216.34/hook/secret",
+        "https://user@93.184.216.34/hook/secret",
+        "https://@open.feishu.cn/hook/secret",
+    ]
+    for bad_url in rejected_urls:
+        r = client.put("/api/v1/robot/report-config", json={"webhook_url": bad_url})
+        assert r.status_code == 400, f"应拦截非法端口或 @ 凭证语法: {bad_url}"
+
+    # 2) 标准 443 端口允许并规范化
+    norm_v4 = validate_report_webhook_url("https://93.184.216.34:443/hook/tok123456789", resolve_dns=False)
+    assert norm_v4 == "https://93.184.216.34/hook/tok123456789"
+
+    # 3) 公网字面量 IPv6 规范化必须保留方括号 [ ]，且接口保存与脱敏展示均合法且不泄漏密钥
+    ipv6_hook = "https://[2606:4700:4700::1111]/hook/ipv6_secret_token_9988"
+    norm_v6 = validate_report_webhook_url(ipv6_hook, resolve_dns=False)
+    assert norm_v6 == ipv6_hook
+    assert urlparse(norm_v6).hostname == "2606:4700:4700::1111"
+
+    r_ok = client.put("/api/v1/robot/report-config", json={"webhook_url": ipv6_hook})
+    assert r_ok.status_code == 200, r_ok.text
+    body = client.get("/api/v1/robot/report-config").json()
+    assert body["webhook_configured"] is True
+    assert body["webhook_url_masked"].startswith("https://[2606:4700:4700::1111]/")
+    assert "ipv6_secret_token_9988" not in json.dumps(body)
+
+
+def test_mf3_crm_suppression_invalid_payload_returns_4xx_not_500(client):
+    # 非法字段类型必须返回 4xx（422），绝不抛未捕获 ValidationError 导致 500
+    for invalid_body in (
+        {"domain": ["not-a-string"]},
+        {"profile_id": "bad"},
+        {"email": {"nested": 1}},
+    ):
+        res = client.post("/api/v1/crm/suppression", json=invalid_body)
+        assert 400 <= res.status_code < 500, f"应返回 4xx 而非 {res.status_code}: {invalid_body}"
+
+    bad_imp = client.post("/api/v1/crm/suppression/import", json={"csv_text": ["not-a-string"]})
+    assert 400 <= bad_imp.status_code < 500
+
+    # 合法请求正常入库与导入
+    ok_add = client.post(
+        "/api/v1/crm/suppression",
+        json={"domain": "compat-block.example.test", "reason": "unsubscribed", "note": "兼容路由测试"},
+    )
+    assert ok_add.status_code == 200 and ok_add.json()["ok"] is True
+
+    ok_imp = client.post(
+        "/api/v1/crm/suppression/import",
+        json={"csv_text": "email,reason\nnoreply@compat-imp.example.test,unsubscribed\n"},
+    )
+    assert ok_imp.status_code == 200 and ok_imp.json()["created"] == 1
+
+
+def test_mf4_daily_report_does_not_double_count_enriched_or_multi_source_customer(client):
+    prof = client.post("/api/v1/profiles", json={"name": "日报防双计回归画像"}).json()
+    pid = prof["id"]
+    client.post(f"/api/v1/profiles/{pid}/activate")
+
+    # 1) 先导入 1 家海关提单 CRM 老客户（无电话，lead_id 为 NULL，sources=['customs_import']）
+    c_imp = client.post(
+        "/api/v1/crm/import/customs",
+        json={
+            "profile_id": pid,
+            "rows": [
+                {
+                    "buyer_name": "Nordic Leisure Supply GmbH",
+                    "hs_code": "9506.99",
+                    "website": "https://nordic-leisure.example.test",
+                    "country": "Germany",
+                    "product_desc": "Inflatable Pool",
+                    "amount_usd": "18000",
+                }
+            ],
+        },
+    )
+    assert c_imp.status_code == 200 and c_imp.json()["created"] == 1
+
+    # 2) 通过找客入库（osm_overpass）非破坏性补全该客户 1 个电话（同时写入 leads.matched_customer_id 与更新 crm_customers）
+    imp = runner.import_rows(
+        pid,
+        [
+            {
+                "company_name": "Nordic Leisure Supply GmbH",
+                "website": "https://www.nordic-leisure.example.test/contact",
+                "phone": "+49 30 99887766",
+                "country": "Germany",
+                "acquisition_channel": "osm_overpass",
+                "_from_discovery": True,
+            }
+        ],
+        filter_noise=True,
+    )
+    assert imp["merged_enriched"] == 1
+
+    # 日报统计中该老客户只能计为 1 家补全、1 家多源交叉验证，绝不能跨表翻倍计为 2！
+    report1 = client.get("/api/v1/robot/daily-report", params={"profile_id": pid}).json()
+    assert report1["enriched_customers_count"] == 1
+    assert report1["multi_source_verified_count"] == 1
+
+    # 3) 再通过纯 CRM 海关+名录双导入新建并补全另 1 家无关联 lead 的客户，验证纯 CRM 补全与多源验证也能准确计入 +1（总计 2）
+    client.post(
+        "/api/v1/crm/import/customs",
+        json={
+            "profile_id": pid,
+            "rows": [
+                {
+                    "buyer_name": "Pacific Decking Pty Ltd",
+                    "hs_code": "9506.99",
+                    "website": "https://pacific-deck.example.test",
+                    "country": "Australia",
+                }
+            ],
+        },
+    )
+    client.post(
+        "/api/v1/crm/import/customers",
+        json={
+            "profile_id": pid,
+            "source_channel": "yellowpages",
+            "rows": [
+                {
+                    "company_name": "Pacific Decking Pty Ltd",
+                    "website": "https://pacific-deck.example.test",
+                    "phone": "+61 2 5550 1234",
+                    "country": "Australia",
+                }
+            ],
+        },
+    )
+    report2 = client.get("/api/v1/robot/daily-report", params={"profile_id": pid}).json()
+    assert report2["enriched_customers_count"] == 2
+    assert report2["multi_source_verified_count"] == 2
+

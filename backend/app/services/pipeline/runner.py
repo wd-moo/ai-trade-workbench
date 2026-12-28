@@ -25,6 +25,7 @@ from ..crm.store import list_customers, update_customer
 from ..jobs import create_contract_job, transition_job
 from ..profiles import get_profile
 from ..settings_store import get_public_settings, get_serper_api_key
+from .channels import ChannelConfigError
 from .crawl import crawl_site
 from .emails import verify_email
 from .fetch import fetch_url
@@ -639,8 +640,14 @@ def normalize_keywords(value: Any) -> list[str]:
         return []
     if isinstance(value, str):
         parts = re.split(r"[,，;；\n]+", value)
+    elif isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("keywords 列表元素必须是字符串")
+            parts.append(item)
     else:
-        parts = [str(item) for item in value]
+        raise ValueError("keywords 参数必须是字符串或字符串列表")
     seen: list[str] = []
     for part in parts:
         text = part.strip()
@@ -651,14 +658,23 @@ def normalize_keywords(value: Any) -> list[str]:
 
 def normalize_countries(countries: Any, target_market: str | None = None) -> list[str]:
     out: list[str] = []
-    if isinstance(countries, str):
-        parts = re.split(r"[,，;；\n]+", countries)
-    elif isinstance(countries, list):
-        parts = [str(x) for x in countries]
-    else:
+    if countries is None:
         parts = []
-    if target_market and str(target_market).strip():
-        parts.append(str(target_market).strip())
+    elif isinstance(countries, str):
+        parts = re.split(r"[,，;；\n]+", countries)
+    elif isinstance(countries, (list, tuple)):
+        parts = []
+        for item in countries:
+            if not isinstance(item, str):
+                raise ValueError("countries 列表元素必须是字符串")
+            parts.append(item)
+    else:
+        raise ValueError("countries 参数必须是字符串或字符串列表")
+    if target_market is not None:
+        if not isinstance(target_market, str):
+            raise ValueError("target_market/country 参数必须是字符串")
+        if target_market.strip():
+            parts.append(target_market.strip())
     for p in parts:
         cleaned = p.strip()
         if cleaned and cleaned not in out:
@@ -699,14 +715,15 @@ def _search_single_channel_query(
         except Exception as exc:
             logger.warning("Bing 公开搜索失败 query=%s err=%s", full, exc.__class__.__name__)
             return []
-    # 默认 web_search / duckduckgo
-    try:
-        return search_public_web(full, limit=limit)
-    except SearchProviderError:
-        raise
-    except Exception as exc:
-        logger.warning("公开搜索失败 query=%s err=%s", full, exc)
-        return []
+    if active_channel in {"", "web_search", "duckduckgo"}:
+        try:
+            return search_public_web(full, limit=limit)
+        except SearchProviderError:
+            raise
+        except Exception as exc:
+            logger.warning("公开搜索失败 query=%s err=%s", full, exc)
+            return []
+    raise ChannelConfigError(f"获客渠道未就绪或暂不支持在线检索：{active_channel}")
 
 
 def intake_from_keywords(

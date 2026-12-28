@@ -320,17 +320,55 @@ def get_robot_status(workspace_id: str = "default") -> dict[str, Any]:
 
 
 def start_robot(payload: dict[str, Any] | None = None, *, workspace_id: str = "default") -> dict[str, Any]:
+    if payload is not None and not isinstance(payload, dict):
+        raise ValueError("请求体必须是 JSON 对象")
     data = dict(payload or {})
-    if data.get("auto_send") is True:
+    if data.get("auto_send") not in (None, False):
         raise ValueError("安全红线拦截：严禁开启自动发信（auto_send=true），所有开发信必须由人工审核确认")
-    _ensure_state_row(workspace_id)
+    if data.get("task_name") is not None and not isinstance(data.get("task_name"), str):
+        raise ValueError("task_name 必须是字符串")
+
+    from .pipeline.channels import resolve_pipeline_channels
+    from .pipeline.runner import (
+        current_profile_id,
+        get_or_create_quick_profile,
+        normalize_countries,
+        normalize_keywords,
+        run_pipeline,
+    )
+    from .profiles import get_profile, list_profiles
+
+    # 1. 写库前先严格校验 profile_id、channels 白名单/密钥/安装态、countries 与 keywords，杜绝非法参数留脏状态
+    raw_pid = data.get("profile_id")
+    explicit_pid: int | None = None
+    if raw_pid is not None and raw_pid != "":
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)):
+            raise ValueError("profile_id 必须是有效的正整数 ID")
+        try:
+            explicit_pid = int(raw_pid)
+        except ValueError as exc:
+            raise ValueError("profile_id 必须是有效的正整数 ID") from exc
+        if explicit_pid <= 0 or get_profile(explicit_pid) is None:
+            raise ValueError("指定的客户画像不存在")
+
+    resolved_channels = resolve_pipeline_channels(
+        channel=data.get("channel"),
+        channels=data.get("channels"),
+    )
+    effective_channels = resolved_channels or ["duckduckgo"]
+
+    raw_market = data.get("target_market") if data.get("target_market") is not None else data.get("country")
+    resolved_countries = normalize_countries(data.get("countries"), raw_market)
+    kws = normalize_keywords(data.get("keywords"))
+
+    prev_state = _ensure_state_row(workspace_id)
     stamp = now_iso()
 
     config = {
-        "profile_id": data.get("profile_id"),
-        "channels": list(data.get("channels") or (["duckduckgo"] if not data.get("channel") else [data["channel"]])),
-        "countries": list(data.get("countries") or ([data["target_market"]] if data.get("target_market") else [])),
-        "keywords": data.get("keywords") or [],
+        "profile_id": explicit_pid,
+        "channels": effective_channels,
+        "countries": resolved_countries,
+        "keywords": kws,
         "auto_clean": bool(data.get("auto_clean", True)),
         "auto_research": bool(data.get("auto_research", True)),
         "auto_draft": bool(data.get("auto_draft", True)),
@@ -360,15 +398,8 @@ def start_robot(payload: dict[str, Any] | None = None, *, workspace_id: str = "d
 
     run_result: dict[str, Any] | None = None
     if data.get("execute_now"):
-        from .pipeline.runner import current_profile_id, get_or_create_quick_profile, normalize_keywords, run_pipeline
-        from .profiles import get_profile, list_profiles
-
-        kws = normalize_keywords(data.get("keywords"))
-        explicit_pid = data.get("profile_id")
-        if explicit_pid:
-            if get_profile(int(explicit_pid)) is None:
-                raise ValueError("指定的客户画像不存在")
-            pid = int(explicit_pid)
+        if explicit_pid is not None:
+            pid = explicit_pid
         else:
             active_pid = current_profile_id()
             if active_pid and get_profile(int(active_pid)) is not None:
@@ -377,13 +408,45 @@ def start_robot(payload: dict[str, Any] | None = None, *, workspace_id: str = "d
                 existing = list_profiles()
                 pid = int(existing[0]["id"]) if existing else int(get_or_create_quick_profile(kws or ["B2B importer"])["id"])
 
-        run_result = run_pipeline(
-            pid,
-            use_keyword_search=bool(not kws),
-            keywords=kws or None,
-            channels=config["channels"],
-            countries=config["countries"] or None,
-        )
+        try:
+            run_result = run_pipeline(
+                pid,
+                use_keyword_search=bool(not kws),
+                keywords=kws or None,
+                channels=config["channels"],
+                countries=config["countries"] or None,
+            )
+        except Exception as exc:
+            rollback_status = str(prev_state.get("status") or "idle")
+            if rollback_status not in ROBOT_STATES or rollback_status == "running":
+                rollback_status = "idle"
+            with get_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE robot_state
+                    SET status = ?, is_alert = ?, current_task = ?, config_json = ?,
+                        started_at = ?, paused_at = ?, updated_at = ?
+                    WHERE workspace_id = ?
+                    """,
+                    (
+                        rollback_status,
+                        int(prev_state.get("is_alert") or 0),
+                        str(prev_state.get("current_task") or ""),
+                        str(prev_state.get("config_json") or "{}"),
+                        prev_state.get("started_at"),
+                        prev_state.get("paused_at"),
+                        now_iso(),
+                        workspace_id,
+                    ),
+                )
+            append_robot_log(
+                f"AI 机器人启动执行失败，已回滚至 {rollback_status} 状态：{exc.__class__.__name__}",
+                level="error",
+                category="lifecycle",
+                workspace_id=workspace_id,
+            )
+            raise
+
         run_id = (run_result.get("run") or {}).get("run_id")
         stats = run_result.get("stats") or {}
         needs_review_cnt = int(stats.get("needs_review") or 0)
@@ -462,8 +525,8 @@ def validate_report_webhook_url(raw_url: str | None, *, resolve_dns: bool = True
     parsed = urlparse(text)
     if (parsed.scheme or "").lower() != "https":
         raise ValueError("Webhook URL 必须使用 https:// 协议")
-    if parsed.username or parsed.password:
-        raise ValueError("Webhook URL 不得包含认证用户名或密码字段")
+    if "@" in (parsed.netloc or "") or parsed.username is not None or parsed.password is not None:
+        raise ValueError("安全拦截：Webhook URL 不得包含认证用户名、密码或 @ 凭证语法")
     host = (parsed.hostname or "").strip().rstrip(".").lower()
     if not host:
         raise ValueError("Webhook URL 缺少有效域名")
@@ -476,6 +539,8 @@ def validate_report_webhook_url(raw_url: str | None, *, resolve_dns: bool = True
         port = parsed.port
     except ValueError as exc:
         raise ValueError("Webhook URL 端口无效") from exc
+    if port not in (None, 443):
+        raise ValueError("安全拦截：Webhook URL 仅允许标准 HTTPS 443 端口")
 
     # 若主机本身是字面量 IP，直接做严格公网校验；若是域名，解析全部 A/AAAA 记录并逐一校验防 DNS 绑定内网
     is_literal_ip = False
@@ -489,7 +554,7 @@ def validate_report_webhook_url(raw_url: str | None, *, resolve_dns: bool = True
         _assert_public_webhook_ip(host)
     elif resolve_dns:
         try:
-            infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
             raise ValueError(f"Webhook 域名无法解析：{host}") from exc
         if not infos:
@@ -497,7 +562,7 @@ def validate_report_webhook_url(raw_url: str | None, *, resolve_dns: bool = True
         for info in infos:
             _assert_public_webhook_ip(str(info[4][0]))
 
-    netloc = f"{host}:{port}" if port and port != 443 else host
+    netloc = f"[{host}]" if ":" in host else host
     return urlunparse(("https", netloc, parsed.path or "/", "", parsed.query, ""))
 
 
@@ -508,13 +573,14 @@ def mask_webhook_url(raw_url: str | None) -> str:
     try:
         parsed = urlparse(text)
         host = (parsed.hostname or "").lower()
+        host_disp = f"[{host}]" if ":" in host else host
         port = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
         tail = (parsed.path or "").rstrip("/").rsplit("/", 1)[-1]
         if len(tail) > 8:
             masked_tail = f"{tail[:2]}****{tail[-3:]}"
         else:
             masked_tail = "****"
-        return f"https://{host}{port}/.../{masked_tail}"
+        return f"https://{host_disp}{port}/.../{masked_tail}"
     except Exception:
         return "https://****"
 
@@ -646,8 +712,14 @@ def build_daily_report(
     duplicate_unchanged = 0
     multi_verified = 0
     channels_breakdown: dict[str, int] = {}
+    counted_lead_ids: set[int] = set()
+    counted_customer_ids: set[int] = set()
 
     for lead in leads_today:
+        if lead.get("id"):
+            counted_lead_ids.add(int(lead["id"]))
+        if lead.get("matched_customer_id"):
+            counted_customer_ids.add(int(lead["matched_customer_id"]))
         created_today = str(lead.get("created_at") or "")[:10] == day
         d_status = str(lead.get("dedup_status") or "new")
         if created_today and d_status == "new":
@@ -662,9 +734,16 @@ def build_daily_report(
         channels_breakdown[ch] = channels_breakdown.get(ch, 0) + 1
 
     for cust in customers_today:
-        if str(cust.get("dedup_status") or "") == "merged_enriched":
+        cid = int(cust["id"]) if cust.get("id") else 0
+        linked_lid = int(cust["lead_id"]) if cust.get("lead_id") else 0
+        if (cid and cid in counted_customer_ids) or (linked_lid and linked_lid in counted_lead_ids):
+            continue
+        c_status = str(cust.get("dedup_status") or "")
+        if c_status == "merged_enriched":
             enriched_count += 1
-        if int(cust.get("multi_source_verified") or 0) == 1 and not cust.get("lead_id"):
+        elif c_status == "duplicate_unchanged":
+            duplicate_unchanged += 1
+        if int(cust.get("multi_source_verified") or 0) == 1:
             multi_verified += 1
 
     suppressed_skipped = 0
