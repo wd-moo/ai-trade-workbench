@@ -28,8 +28,8 @@ export default function CompletenessBanner({ profileId, completeness }: Props) {
   return (
     <div className="soft-warn">
       <div>
-        <strong>当前品类还可以更完整</strong>
-        <p>这些信息会影响精准度，但不阻止找客、清洗、抓取、分级或生成草稿。</p>
+        <strong>当前客户画像还可以更完整</strong>
+        <p>补充以下信息有助于提高找客精准度与开发信针对性，但不阻止搜索、清洗、背调或生成草稿。</p>
         <ul>
           {warnings.map((item) => (
             <li key={item.field}>
@@ -38,7 +38,7 @@ export default function CompletenessBanner({ profileId, completeness }: Props) {
             </li>
           ))}
         </ul>
-        <Link to="/profiles">去补全档案</Link>
+        <Link to="/pipeline?tab=profiles">去完善客户画像</Link>
       </div>
       <button
         type="button"

@@ -29,8 +29,8 @@ const paths: Record<string, ReactNode> = {
   ),
   pipeline: (
     <>
-      <path d="M4 7h6v4H4zM14 13h6v4h-6z" />
-      <path d="M10 9h4M12 9v6" />
+      <circle cx="11" cy="11" r="6" />
+      <path d="M16 16l4.2 4.2" />
     </>
   ),
   research: (
@@ -81,6 +81,27 @@ const paths: Record<string, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="8" />
       <path d="M7 7l10 10" />
+    </>
+  ),
+  robot: (
+    <>
+      <rect x="4" y="7" width="16" height="12" rx="2.5" />
+      <path d="M12 3v4M9 3h6M2 12h2M20 12h2" />
+      <circle cx="9.5" cy="12.5" r="1" />
+      <circle cx="14.5" cy="12.5" r="1" />
+      <path d="M9 16h6" />
+    </>
+  ),
+  sparkles: (
+    <>
+      <path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15.2l-1.8-4.6L5.5 9l4.7-1.4L12 3z" />
+      <path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z" />
+    </>
+  ),
+  upload: (
+    <>
+      <path d="M12 15V4M7.5 8.5L12 4l4.5 4.5" />
+      <path d="M4 16v3h16v-3" />
     </>
   ),
   settings: (

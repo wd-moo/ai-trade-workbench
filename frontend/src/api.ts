@@ -1,10 +1,15 @@
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  const headers: Record<string, string> = isFormData
+    ? { ...(init?.headers as Record<string, string> | undefined) }
+    : {
+        "Content-Type": "application/json",
+        ...(init?.headers as Record<string, string> | undefined),
+      };
+
   const response = await fetch(path, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
     ...init,
+    headers,
   });
   if (!response.ok) {
     let message = `请求失败（${response.status}）`;
@@ -33,7 +38,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 function queryString(params: Record<string, string | undefined>): string {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
-    if (value) query.set(key, value);
+    if (value !== undefined && value !== "") query.set(key, value);
   });
   const text = query.toString();
   return text ? `?${text}` : "";
@@ -41,6 +46,8 @@ function queryString(params: Record<string, string | undefined>): string {
 
 export const api = {
   dashboard: () => request<import("./types").Dashboard>("/api/v1/dashboard"),
+
+  // ---------- 客户画像 ----------
   listProfiles: () =>
     request<{ items: import("./types").Profile[]; current_profile_id: number | null }>(
       "/api/v1/profiles",
@@ -57,17 +64,28 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteProfile: (id: number) =>
-    request<{ ok: boolean }>(`/api/v1/profiles/${id}`, { method: "DELETE" }),
+    request<{ ok: boolean; deleted_id: number }>(`/api/v1/profiles/${id}`, { method: "DELETE" }),
   activateProfile: (id: number) =>
-    request<{ ok: boolean }>(`/api/v1/profiles/${id}/activate`, { method: "POST" }),
-  importBaoyang: () =>
-    request<{ action: string; profile: import("./types").Profile; conflict_items: unknown[] }>(
-      "/api/v1/profiles/import-seed/baoyang",
-      { method: "POST", body: JSON.stringify({ overwrite: true }) },
+    request<{ ok: boolean; current_profile_id: number; profile: import("./types").Profile }>(
+      `/api/v1/profiles/${id}/activate`,
+      { method: "POST" },
     ),
+  profileAiChat: (payload: import("./types").ProfileAssistantChatRequest) =>
+    request<import("./types").ProfileAssistantChatResponse>("/api/v1/profiles/ai-assistant/chat", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // ---------- 设置与模块开关 ----------
   getSettings: () => request<import("./types").Settings>("/api/v1/settings"),
   saveSettings: (payload: Record<string, unknown>) =>
     request<import("./types").Settings>("/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  getModules: () => request<import("./types").ModulesConfigResponse>("/api/v1/settings/modules"),
+  updateModules: (payload: Record<string, boolean>) =>
+    request<import("./types").ModulesConfigResponse>("/api/v1/settings/modules", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
@@ -89,6 +107,8 @@ export const api = {
     }),
   resetTemplates: () =>
     request<{ ok: boolean }>("/api/v1/prompt-templates/reset", { method: "POST" }),
+
+  // ---------- AI 节点 ----------
   prepareNode: (node: string, payload: Record<string, unknown>) =>
     request<import("./types").PrepareResult>(`/api/v1/ai-nodes/${node}/prepare`, {
       method: "POST",
@@ -104,6 +124,12 @@ export const api = {
       `/api/v1/ai-nodes/${node}/execute`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
+
+  // ---------- 找客户与获客流水线 ----------
+  pluggableChannels: () =>
+    request<{ items: import("./types").PluggableChannel[] }>("/api/v1/channels"),
+  pipelineChannels: () =>
+    request<{ items: import("./types").AcquisitionChannel[] }>("/api/v1/pipeline/channels"),
   pipelineOverview: (runId?: string, profileId?: number | null) =>
     request<import("./types").PipelineOverview>(
       `/api/v1/pipeline/overview${queryString({
@@ -120,11 +146,19 @@ export const api = {
     request<{ stats: import("./types").PipelineStats }>(`/api/v1/pipeline/runs/${runId}/resume`, {
       method: "POST",
     }),
+  latestRunResults: (params: Record<string, string | undefined> = {}) =>
+    request<import("./types").LatestRunResults>(
+      `/api/v1/pipeline/runs/latest${queryString(params)}`,
+    ),
+  runProgress: (runId: string, afterSeq = 0) =>
+    request<import("./types").RunProgress>(
+      `/api/v1/pipeline/runs/${encodeURIComponent(runId)}/progress${queryString({
+        after_seq: afterSeq > 0 ? String(afterSeq) : undefined,
+      })}`,
+    ),
   loadTrial: () => request<{ ok: boolean }>("/api/v1/pipeline/load-trial", { method: "POST" }),
   listLeads: (params: Record<string, string | undefined> = {}) =>
     request<{ items: import("./types").Lead[] }>(`/api/v1/leads${queryString(params)}`),
-  pipelineChannels: () =>
-    request<{ items: import("./types").AcquisitionChannel[] }>("/api/v1/pipeline/channels"),
   pipelineStep: (step: string, payload: Record<string, unknown>) =>
     request<import("./types").StepResult>(`/api/v1/pipeline/step/${step}`, {
       method: "POST",
@@ -165,6 +199,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // ---------- 开发信（人工审核） ----------
   reviewQueue: () =>
     request<{
       items: import("./types").ReviewItem[];
@@ -196,13 +232,65 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+
+  // ---------- 客户管理（CRM）与导入 ----------
   crmOverview: (params: Record<string, string | undefined> = {}) =>
     request<import("./types").CrmOverview>(`/api/v1/crm/overview${queryString(params)}`),
-  importCrmLeads: () =>
+  crmCustomers: (params: Record<string, string | undefined> = {}) =>
+    request<{
+      items: import("./types").CrmCustomer[];
+      funnel: import("./types").CrmFunnel;
+      profile_scope: "all" | "profile" | "current";
+      selected_profile_id: number | null;
+      needs_profile: boolean;
+      auto_send: boolean;
+    }>(`/api/v1/crm/customers${queryString(params)}`),
+  importCrmLeads: (profileId?: number | string | null) =>
     request<{ created: number; skipped: number; ineligible: number; auto_send: boolean }>(
-      "/api/v1/crm/import-leads",
+      `/api/v1/crm/import-leads${queryString({
+        profile_id: profileId != null ? String(profileId) : undefined,
+      })}`,
       { method: "POST" },
     ),
+  importCustomsFile: (file: File, options?: { profileId?: number | null; sourceLabel?: string }) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (options?.profileId) form.append("profile_id", String(options.profileId));
+    if (options?.sourceLabel) form.append("source_label", options.sourceLabel);
+    return request<import("./types").CrmImportCustomsResult>("/api/v1/crm/import/customs", {
+      method: "POST",
+      body: form,
+    });
+  },
+  importCustomsText: (payload: { csv_text: string; profile_id?: number | null; source_label?: string }) =>
+    request<import("./types").CrmImportCustomsResult>("/api/v1/crm/import/customs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importCustomersFile: (
+    file: File,
+    options?: { profileId?: number | null; sourceLabel?: string; sourceChannel?: string },
+  ) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (options?.profileId) form.append("profile_id", String(options.profileId));
+    if (options?.sourceLabel) form.append("source_label", options.sourceLabel);
+    if (options?.sourceChannel) form.append("source_channel", options.sourceChannel);
+    return request<import("./types").CrmImportCustomersResult>("/api/v1/crm/import/customers", {
+      method: "POST",
+      body: form,
+    });
+  },
+  importCustomersText: (payload: {
+    csv_text: string;
+    profile_id?: number | null;
+    source_label?: string;
+    source_channel?: string;
+  }) =>
+    request<import("./types").CrmImportCustomersResult>("/api/v1/crm/import/customers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   createCrmCustomer: (payload: Record<string, unknown>) =>
     request<import("./types").CrmCustomer>("/api/v1/crm/customers", {
       method: "POST",
@@ -224,6 +312,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content }),
     }),
+
+  // ---------- 样品寄送与回访 ----------
   listSamples: () => request<import("./types").SampleBoard>("/api/v1/crm/samples"),
   createSample: (payload: Record<string, unknown>) =>
     request<import("./types").SampleOrder>("/api/v1/crm/samples", {
@@ -265,6 +355,8 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+
+  // ---------- 跟进排期 ----------
   followupWorkbench: () => request<import("./types").FollowupWorkbench>("/api/v1/followups/workbench"),
   markFirstSent: (payload: Record<string, unknown>) =>
     request<{ ok: boolean; workbench: import("./types").FollowupWorkbench; auto_send: boolean }>(
@@ -302,25 +394,90 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+
+  // ---------- 退订与黑名单（CRM 子模块） ----------
   listSuppression: (query?: string) =>
     request<{ items: import("./types").SuppressionEntry[]; reasons: { id: string; label: string }[] }>(
-      query ? `/api/v1/suppression?q=${encodeURIComponent(query)}` : "/api/v1/suppression",
+      query ? `/api/v1/crm/suppression?q=${encodeURIComponent(query)}` : "/api/v1/crm/suppression",
     ),
   addSuppression: (payload: Record<string, unknown>) =>
-    request<{ ok: boolean; item: import("./types").SuppressionEntry }>("/api/v1/suppression", {
+    request<{ ok: boolean; item: import("./types").SuppressionEntry }>("/api/v1/crm/suppression", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   importSuppressionCsv: (csvText: string) =>
-    request<{ ok: boolean; created: number; updated: number; errors: string[] }>("/api/v1/suppression/import", {
-      method: "POST",
-      body: JSON.stringify({ csv_text: csvText }),
-    }),
+    request<{ ok: boolean; created: number; updated: number; errors: string[] }>(
+      "/api/v1/crm/suppression/import",
+      {
+        method: "POST",
+        body: JSON.stringify({ csv_text: csvText }),
+      },
+    ),
+  importSuppressionFile: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<{ ok: boolean; created: number; updated: number; errors: string[] }>(
+      "/api/v1/crm/suppression/import-file",
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+  },
   removeSuppression: (id: number, confirmShared = false) =>
     request<{ ok: boolean }>(
-      `/api/v1/suppression/${id}${confirmShared ? "?confirm_shared=true" : ""}`,
+      `/api/v1/crm/suppression/${id}${confirmShared ? "?confirm_shared=true" : ""}`,
       { method: "DELETE" },
     ),
+
+  // ---------- AI 机器人自动运行 ----------
+  robotStatus: () => request<import("./types").RobotStatus>("/api/v1/robot/status"),
+  robotStart: (payload: Record<string, unknown> = {}) =>
+    request<import("./types").RobotStatus>("/api/v1/robot/start", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, auto_send: false }),
+    }),
+  robotStop: (mode: "paused" | "idle" = "paused", reason = "") =>
+    request<import("./types").RobotStatus>("/api/v1/robot/stop", {
+      method: "POST",
+      body: JSON.stringify({ mode, reason }),
+    }),
+  robotLogs: (params: { limit?: number; after_id?: number; level?: string } = {}) =>
+    request<{ items: import("./types").RobotLog[]; latest_id: number; count: number }>(
+      `/api/v1/robot/logs${queryString({
+        limit: params.limit != null ? String(params.limit) : undefined,
+        after_id: params.after_id != null && params.after_id > 0 ? String(params.after_id) : undefined,
+        level: params.level,
+      })}`,
+    ),
+  robotResolveIntervention: (
+    interventionId: number,
+    payload: { action: "resume" | "skip_channel" | "pause"; resolution?: string; note?: string },
+  ) =>
+    request<{
+      ok: boolean;
+      intervention: import("./types").RobotIntervention;
+      robot: import("./types").RobotStatus;
+    }>(`/api/v1/robot/interventions/${interventionId}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  robotDailyReport: (date?: string, profileId?: number | null) =>
+    request<import("./types").RobotDailyReport>(
+      `/api/v1/robot/daily-report${queryString({
+        date,
+        profile_id: profileId != null ? String(profileId) : undefined,
+      })}`,
+    ),
+  robotGetReportConfig: () =>
+    request<import("./types").RobotReportConfig>("/api/v1/robot/report-config"),
+  robotUpdateReportConfig: (payload: Record<string, unknown>) =>
+    request<import("./types").RobotReportConfig>("/api/v1/robot/report-config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  // ---------- 询盘与报价 ----------
   inquiryOverview: () => request<import("./types").InquiryOverview>("/api/v1/inquiries/overview"),
   saveInquirySettings: (settings: Record<string, unknown>) =>
     request<Record<string, unknown>>("/api/v1/inquiries/settings", {

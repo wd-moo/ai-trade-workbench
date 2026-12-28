@@ -115,7 +115,7 @@ export default function FollowupsPage() {
     try {
       const saved = await api.saveFollowup(activeTask.id, { subject, body_en: body });
       if (saved.review_result?.decision === "block") {
-        setError("跟进草稿触发红线拦截。请先清除档案冲突词或承诺类红线。");
+        setError("跟进草稿触发红线拦截。请先清除客户画像冲突词或承诺类红线。");
       } else {
         setMessage("跟进草稿已保存，仍须人工确认后自行发出。");
       }
@@ -176,7 +176,7 @@ export default function FollowupsPage() {
         <div>
           <h2>跟进排期工作台</h2>
           <p>
-            当前档案 {profile?.name || "未选择"}
+            当前客户画像 {profile?.name || "未选择"}
             {profile?.sender_signature && profile.sender_signature !== profile.name
               ? ` · ${profile.sender_signature}`
               : ""}
@@ -224,7 +224,7 @@ export default function FollowupsPage() {
           <input value={channelNote} onChange={(event) => setChannelNote(event.target.value)} />
         </label>
         <p className="muted" style={{ marginTop: 8 }}>
-          署名读取当前档案：{signature || profile?.sender_signature || "未填写署名"}。对外任务 requires_human_gate = true。
+          署名读取当前客户画像：{signature || profile?.sender_signature || "未填写署名"}。对外任务 requires_human_gate = true。
         </p>
       </div>
       <div className="review-layout">
@@ -327,7 +327,7 @@ export default function FollowupsPage() {
                   checked={addRepliedSuppression}
                   onChange={(event) => setAddRepliedSuppression(event.target.checked)}
                 />
-                客户已回复时加入 replied 抑制名单
+                客户已回复时加入退订黑名单（停止后续自动跟进提醒）
               </label>
               <div className="btn-row" style={{ marginTop: 12 }}>
                 <button disabled={busy} onClick={() => saveTask()}>

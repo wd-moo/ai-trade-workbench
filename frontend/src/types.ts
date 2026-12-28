@@ -94,6 +94,42 @@ export interface Profile {
   pending_tags: string[];
   completeness?: Completeness;
   display_label?: string;
+  linked_customer_count?: number;
+  linked_lead_count?: number;
+  associated_leads_count?: number;
+  customer_count?: number;
+  lead_count?: number;
+}
+
+export interface ProfileChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface ProfileAssistantChatRequest {
+  session_id?: string | null;
+  message?: string | null;
+  messages?: ProfileChatMessage[] | null;
+  current_profile?: Partial<Profile> | null;
+  draft_profile?: Partial<Profile> | null;
+  profile_id?: number | null;
+  mode?: string | null;
+}
+
+export interface ProfileAssistantChatResponse {
+  session_id: string;
+  reply: string;
+  next_step: string;
+  next_question: string;
+  completion_pct: number;
+  completed_steps: string[];
+  missing_steps: string[];
+  is_complete: boolean;
+  extracted_in_turn: string[];
+  engine: string;
+  draft_profile: Partial<Profile>;
+  messages: ProfileChatMessage[];
+  auto_send: boolean;
 }
 
 export interface WebAiTarget {
@@ -114,6 +150,8 @@ export interface Settings {
   api_key_set: boolean;
   hunter_key_masked: string;
   hunter_key_set: boolean;
+  serper_api_key_masked?: string;
+  serper_api_key_set?: boolean;
   cli_name: string;
   cli_path: string;
   local_cli_provider: string;
@@ -124,6 +162,33 @@ export interface Settings {
   current_profile_id: number | null;
   mode_c_available: boolean;
   mode_c_note: string;
+  module_toggles?: Record<string, boolean>;
+  noise_filter_domains?: string[];
+  gmaps_scraper_cli_path?: string;
+}
+
+export interface ModuleConfigItem {
+  id: string;
+  key: string;
+  name: string;
+  description: string;
+  group: string;
+  routes: string[];
+  order: number;
+  default_enabled: boolean;
+  locked: boolean;
+  is_sub_feature: boolean;
+  parent_module: string | null;
+  nav_visible: boolean;
+  embed_in: string | null;
+  tab_parent: string | null;
+  enabled: boolean;
+}
+
+export interface ModulesConfigResponse {
+  items: ModuleConfigItem[];
+  modules: Record<string, boolean>;
+  enabled_map: Record<string, boolean>;
 }
 
 export interface PromptTemplate {
@@ -155,6 +220,7 @@ export interface Dashboard {
 
 export interface Contact {
   id: number;
+  full_name?: string | null;
   email?: string | null;
   mx_status?: string;
   verify_status?: string;
@@ -200,12 +266,36 @@ export interface Draft {
   status?: string;
 }
 
+export type DedupStatus =
+  | "new"
+  | "merged_enriched"
+  | "duplicate_unchanged"
+  | "suppressed_skipped";
+
+export interface DedupCounts {
+  new: number;
+  merged_enriched: number;
+  duplicate_unchanged: number;
+  suppressed_skipped: number;
+  multi_source_verified: number;
+  low_completeness?: number;
+  noise_filtered?: number;
+}
+
 export interface Lead {
   id: number;
+  profile_id?: number | null;
+  profile_ids?: number[];
+  profile_names?: string[];
   company_name: string;
   website: string;
   domain?: string;
   country?: string;
+  city?: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  contact_name?: string;
   exclusion_flag?: string;
   exclusion_reason?: string;
   pipeline_status: string;
@@ -232,8 +322,16 @@ export interface Lead {
   status?: string;
   acquisition_channel?: string;
   acquisition_channel_label?: string;
+  sources?: string[];
   source_note?: string;
+  dedup_status?: DedupStatus | string;
+  multi_source_verified?: boolean | number;
+  low_completeness?: boolean | number;
+  enriched_fields?: string[];
+  matched_customer_id?: number | null;
+  workflow_run_id?: string | null;
   created_at?: string;
+  updated_at?: string;
 }
 
 export interface PeerReviewItem {
@@ -267,14 +365,86 @@ export interface PipelineStats {
   failed: number;
   needs_review: number;
   isolated_failures?: number;
+  suppressed_skipped?: number;
+  merged_enriched?: number;
+  duplicate_unchanged?: number;
+  multi_source_verified?: number;
   auto_send: boolean;
 }
 
 export interface WorkflowRun {
   run_id: string;
+  profile_id?: number | null;
   status: string;
   error_message?: string | null;
+  progress_pct?: number;
+  current_channel?: string;
+  current_country?: string;
+  channels?: string[];
+  countries?: string[];
+  needs_human_intervention?: boolean;
+  intervention_id?: number | null;
   stats?: PipelineStats;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface RunProgressEvent {
+  id: number;
+  run_id: string;
+  seq: number;
+  level: string;
+  stage: string;
+  channel: string;
+  country: string;
+  progress_pct: number;
+  found_count: number;
+  message: string;
+  detail?: JsonMap | null;
+  needs_human_intervention: boolean;
+  created_at: string;
+}
+
+export interface RunProgress {
+  run_id: string;
+  status: string;
+  progress_pct: number;
+  current_channel: string;
+  current_country: string;
+  channels: string[];
+  countries: string[];
+  found_count: number;
+  needs_human_intervention: boolean;
+  intervention_id?: number | null;
+  stats: PipelineStats;
+  events: RunProgressEvent[];
+  latest_seq: number;
+  auto_send: boolean;
+}
+
+export interface SkippedRecord {
+  company_name?: string;
+  website?: string;
+  domain?: string;
+  email?: string;
+  reason?: string;
+  dedup_status?: string;
+  channel?: string;
+}
+
+export interface LatestRunResults {
+  run: WorkflowRun | null;
+  run_id: string | null;
+  status?: string;
+  channels?: string[];
+  countries?: string[];
+  needs_human_intervention: boolean;
+  intervention_id?: number | null;
+  dedup_counts: DedupCounts;
+  items: Lead[];
+  total: number;
+  skipped_records?: SkippedRecord[];
+  auto_send: boolean;
 }
 
 export interface PipelineOverview {
@@ -288,6 +458,19 @@ export interface PipelineOverview {
   selected_run_id?: string | null;
   needs_profile?: boolean;
   completeness?: Completeness | null;
+}
+
+export interface PluggableChannel {
+  id: string;
+  name: string;
+  category: string;
+  requires_api_key: boolean;
+  configured: boolean;
+  status: "ready" | "needs_config" | "needs_install" | "pending";
+  quality_note: string;
+  recommended: boolean;
+  config_hint: string;
+  install_guide?: JsonMap;
 }
 
 export interface ReviewFlag {
@@ -330,18 +513,29 @@ export interface ReviewItem {
 
 export interface CrmCustomer {
   id: number;
-  profile_id: number;
+  profile_id: number | null;
+  profile_ids?: number[];
+  profile_names?: string[];
   lead_id?: number | null;
   company_name: string;
   domain?: string;
   website?: string;
   country?: string;
+  city?: string;
+  phone?: string;
+  contact_name?: string;
   tier?: string;
   email?: string;
   mx_status?: string;
   stage: string;
   acquisition_channel?: string;
   acquisition_channel_label?: string;
+  sources?: string[];
+  source_note?: string;
+  dedup_status?: DedupStatus | string;
+  multi_source_verified?: boolean | number;
+  low_completeness?: boolean | number;
+  enriched_fields?: string[];
   expected_amount_usd?: number | null;
   next_action?: string;
   next_action_due?: string;
@@ -367,7 +561,45 @@ export interface CrmOverview {
   profile: Profile | null;
   customers: CrmCustomer[];
   funnel: CrmFunnel;
+  profile_scope?: "all" | "profile" | "current";
+  selected_profile_id?: number | null;
+  needs_profile?: boolean;
   compliance: { auto_send: boolean; note: string };
+}
+
+export interface CrmImportCustomsResult {
+  ok?: boolean;
+  source_label: string;
+  input_rows: number;
+  merged_groups: number;
+  created: number;
+  updated: number;
+  skipped_rows: number;
+  suppressed_skipped: number;
+  customer_ids: number[];
+  groups?: {
+    buyer_name?: string;
+    hs_code?: string;
+    shipment_count?: number;
+    total_amount_usd?: number;
+    latest_date?: string;
+    products?: string[];
+  }[];
+  auto_send: boolean;
+}
+
+export interface CrmImportCustomersResult {
+  ok: boolean;
+  channel: string;
+  source_label: string;
+  input_rows: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  suppressed_skipped: number;
+  noise_filtered: number;
+  customer_ids: number[];
+  auto_send: boolean;
 }
 
 export interface CrmActivity {
@@ -690,7 +922,16 @@ export interface StepResult {
   failed?: number;
   auto_prepared?: number;
   lead_ids?: number[];
-  imported?: { created: number; duplicates: number; input_count: number; lead_ids: number[] };
+  imported?: {
+    created: number;
+    duplicates: number;
+    merged_enriched?: number;
+    duplicate_unchanged?: number;
+    suppressed_skipped?: number;
+    multi_verified_count?: number;
+    input_count?: number;
+    lead_ids: number[];
+  };
   stats: PipelineStats;
 }
 
@@ -700,4 +941,94 @@ export interface LocalCliTestResult {
   elapsed_ms: number;
   output: string;
   error: string;
+}
+
+export interface RobotIntervention {
+  id: number;
+  workspace_id?: string;
+  run_id?: string | null;
+  channel?: string;
+  kind?: string;
+  status: "pending" | "resolved" | string;
+  title: string;
+  detail?: string;
+  resolution?: string;
+  resolved_action?: string;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface RobotLog {
+  id: number;
+  run_id?: string | null;
+  level: "info" | "warn" | "error" | "alert" | "success" | string;
+  category: string;
+  message: string;
+  detail?: JsonMap | null;
+  created_at: string;
+}
+
+export interface RobotStatus {
+  status: "idle" | "running" | "needs_human" | "paused";
+  is_alert: boolean;
+  red_light: boolean;
+  needs_human: boolean;
+  current_task: string;
+  current_run_id?: string | null;
+  config: {
+    profile_id?: number | null;
+    channels?: string[];
+    countries?: string[];
+    keywords?: string[];
+    auto_clean?: boolean;
+    auto_research?: boolean;
+    auto_draft?: boolean;
+    requires_human_gate: true;
+    auto_send: false;
+  };
+  stats: Record<string, unknown>;
+  pending_interventions_count: number;
+  pending_interventions: RobotIntervention[];
+  started_at?: string | null;
+  paused_at?: string | null;
+  updated_at?: string | null;
+  compliance: {
+    auto_send: false;
+    requires_human_gate: true;
+    note: string;
+  };
+  last_execution?: {
+    run?: WorkflowRun;
+    stats?: PipelineStats;
+  };
+}
+
+export interface RobotReportConfig {
+  enabled: boolean;
+  recipient_email: string;
+  webhook_type: "" | "feishu" | "dingtalk" | "wecom" | "slack" | "generic" | string;
+  push_time: string;
+  webhook_configured: boolean;
+  webhook_url_masked: string;
+}
+
+export interface RobotDailyReport {
+  date: string;
+  batches_count: number;
+  new_leads_count: number;
+  enriched_customers_count: number;
+  duplicate_unchanged_count: number;
+  suppressed_skipped_count: number;
+  multi_source_verified_count: number;
+  interventions_count: number;
+  pending_interventions_count: number;
+  interventions: RobotIntervention[];
+  pending_review_drafts_count: number;
+  channels_breakdown: Record<string, number>;
+  summary_text: string;
+  report_config: RobotReportConfig;
+  compliance: {
+    auto_send: false;
+    requires_human_gate: true;
+  };
 }

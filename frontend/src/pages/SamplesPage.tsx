@@ -38,7 +38,7 @@ function productMismatchWarning(sampleName: string, profile: Profile | null) {
     return token.length >= 3 && (name.includes(token) || token.includes(name));
   });
   if (matched) return "";
-  return `样品名与当前档案产品「${labels[0]}」不一致，请核对后再安排寄送。该提示不阻止保存。`;
+  return `样品名与当前客户画像产品「${labels[0]}」不一致，请核对后再安排寄送。该提示不阻止保存。`;
 }
 
 export default function SamplesPage() {

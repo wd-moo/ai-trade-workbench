@@ -12,7 +12,7 @@ export type ProfileCtx = {
 type Props = {
   label?: string;
   hint?: string;
-  /** 受控模式：不切换全局当前档案，只回传选择（用于「可选关联档案」）。 */
+  /** 受控模式：不切换全局当前客户画像，只回传选择。 */
   value?: number | null;
   onSelect?: (id: number | null) => void;
   noneLabel?: string;
@@ -20,7 +20,7 @@ type Props = {
 };
 
 export default function ProfileContextBar({
-  label = "当前品类 / 档案",
+  label = "当前客户画像",
   hint,
   value,
   onSelect,
@@ -48,7 +48,9 @@ export default function ProfileContextBar({
         <span className="muted">{label}</span>
         <select value={selected ?? ""} onChange={(event) => change(event.target.value)}>
           {noneLabel !== undefined ? <option value="">{noneLabel}</option> : null}
-          {noneLabel === undefined && profiles.length === 0 ? <option value="">还没有品类</option> : null}
+          {noneLabel === undefined && profiles.length === 0 ? (
+            <option value="">还没有客户画像</option>
+          ) : null}
           {profiles.map((profile) => (
             <option key={profile.id} value={profile.id}>
               {profileTitle(profile)}
@@ -60,7 +62,7 @@ export default function ProfileContextBar({
       {hint ? <span className="muted">{hint}</span> : null}
       {showCreate ? (
         <button type="button" onClick={() => ctx.openCreateCategory?.()}>
-          + 新建品类
+          + 新增客户画像
         </button>
       ) : null}
     </div>

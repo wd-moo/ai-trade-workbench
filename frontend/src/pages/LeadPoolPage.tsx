@@ -3,13 +3,19 @@ import { useOutletContext, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import CollapsibleSection from "../components/CollapsibleSection";
 import ProfileContextBar from "../components/ProfileContextBar";
+import { ALL_CHANNEL_FILTER_OPTIONS, DEDUP_LABEL_MAP, profileLinkedCount } from "../constants";
+import { profileTitle } from "../profileLabel";
 import { safeHttpUrl } from "../safeUrl";
-import type { Lead } from "../types";
+import type { Lead, Profile } from "../types";
 import LeadsPage from "./LeadsPage";
 import PeerReviewPage from "./PeerReviewPage";
 import ResearchPage from "./ResearchPage";
 
-type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
+type Ctx = {
+  profiles?: Profile[];
+  currentProfileId?: number | null;
+  profileEpoch?: number;
+};
 
 const TABS = [
   { key: "all", label: "全部线索" },
@@ -18,31 +24,32 @@ const TABS = [
   { key: "research", label: "背调与 A/B/C 分级" },
 ] as const;
 
-export const CHANNEL_OPTIONS = [
-  { key: "web_search", label: "网页搜索" },
-  { key: "manual_url", label: "手动网址" },
-  { key: "csv_import", label: "CSV 导入" },
-  { key: "trial", label: "试跑样本" },
-  { key: "google_maps", label: "Google Maps" },
-  { key: "unknown", label: "未知来源" },
-];
+export const CHANNEL_OPTIONS = ALL_CHANNEL_FILTER_OPTIONS;
 
 function AllLeadsTab() {
-  const ctx = useOutletContext<Ctx>();
+  const ctx = useOutletContext<Ctx>() || {};
+  const profiles = ctx.profiles || [];
   const [items, setItems] = useState<Lead[]>([]);
+  const [profileFilter, setProfileFilter] = useState<string>("all");
   const [tier, setTier] = useState("");
   const [channel, setChannel] = useState("");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const filters = { tier, channel, status, run_id: "all" };
+  const filters = {
+    profile_id: profileFilter,
+    tier: tier || undefined,
+    channel: channel || undefined,
+    status: status || undefined,
+    run_id: "all",
+  };
 
   useEffect(() => {
     api
       .listLeads(filters)
       .then((data) => setItems(data.items))
       .catch((err: Error) => setError(err.message));
-  }, [ctx.currentProfileId, ctx.profileEpoch, tier, channel, status]);
+  }, [ctx.currentProfileId, ctx.profileEpoch, profileFilter, tier, channel, status]);
 
   async function exportAs(format: "csv" | "xlsx") {
     setBusy(true);
@@ -61,10 +68,21 @@ function AllLeadsTab() {
       {error ? <div className="error">{error}</div> : null}
       <div className="card">
         <div className="btn-row" style={{ alignItems: "flex-end" }}>
+          <label className="field" style={{ minWidth: 210 }}>
+            <span>客户画像</span>
+            <select value={profileFilter} onChange={(e) => setProfileFilter(e.target.value)}>
+              <option value="all">全部客户画像</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={String(p.id)}>
+                  {profileTitle(p)}（{profileLinkedCount(p)}）
+                </option>
+              ))}
+            </select>
+          </label>
           <label className="field">
-            <span>获客途径</span>
+            <span>来源数据源</span>
             <select value={channel} onChange={(e) => setChannel(e.target.value)}>
-              <option value="">全部途径</option>
+              <option value="">全部数据源</option>
               {CHANNEL_OPTIONS.map((opt) => (
                 <option key={opt.key} value={opt.key}>
                   {opt.label}
@@ -100,32 +118,36 @@ function AllLeadsTab() {
             导出 Excel
           </button>
         </div>
-        <p className="muted">导出的是当前筛选结果。CSV 为 UTF-8 带 BOM，可直接用 Excel 打开。</p>
-        <table className="table">
+        <p className="muted" style={{ marginTop: 8 }}>
+          导出的是当前筛选结果。CSV 为 UTF-8 带 BOM，可直接用 Excel 打开。
+        </p>
+        <table className="ecs-table" style={{ marginTop: 10 }}>
           <thead>
             <tr>
-              <th>公司</th>
-              <th>获客途径</th>
+              <th>买家公司</th>
+              <th>关联客户画像</th>
+              <th>去重状态 / 来源</th>
               <th>国家</th>
               <th>邮箱 / MX</th>
               <th>分级</th>
-              <th>状态</th>
+              <th>流程状态</th>
             </tr>
           </thead>
           <tbody>
             {items.length === 0 ? (
               <tr>
-                <td colSpan={6} className="muted">
-                  暂无线索。去「快速获客」输入关键词或网址即可开始。
+                <td colSpan={7} className="muted" style={{ textAlign: "center", padding: "28px 16px" }}>
+                  暂无线索。去「找客户」选择客户画像或输入关键词即可开始。
                 </td>
               </tr>
             ) : null}
             {items.map((lead) => {
               const contact = (lead.contacts || []).find((c) => c.email) || lead.contacts?.[0];
+              const dMeta = lead.dedup_status ? DEDUP_LABEL_MAP[lead.dedup_status] : null;
               return (
                 <tr key={lead.id}>
                   <td>
-                    <div>{lead.company_name}</div>
+                    <div style={{ fontWeight: 600 }}>{lead.company_name}</div>
                     {safeHttpUrl(lead.website) ? (
                       <a href={safeHttpUrl(lead.website)} target="_blank" rel="noreferrer">
                         {lead.website}
@@ -135,14 +157,33 @@ function AllLeadsTab() {
                     )}
                   </td>
                   <td>
+                    {(lead.profile_names || []).length > 0 ? (
+                      (lead.profile_names || []).map((pn, i) => (
+                        <span className="profile-badge" key={`${pn}-${i}`}>
+                          {pn}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="muted">未关联画像</span>
+                    )}
+                  </td>
+                  <td>
                     <span className="tag" title={lead.source_note || ""}>
                       {lead.acquisition_channel_label || "未知来源"}
                     </span>
+                    {dMeta ? <span className={dMeta.className}>{dMeta.label}</span> : null}
+                    {lead.multi_source_verified ? (
+                      <span className={DEDUP_LABEL_MAP.multi_source_verified.className}>
+                        {DEDUP_LABEL_MAP.multi_source_verified.label}
+                      </span>
+                    ) : null}
                   </td>
                   <td>{lead.country || "—"}</td>
                   <td>
-                    {contact?.email || "—"}
-                    {contact?.email ? <span className="muted"> · {contact.mx_status}</span> : null}
+                    {lead.email || contact?.email || "—"}
+                    {contact?.email && contact?.mx_status ? (
+                      <span className="muted"> · {contact.mx_status}</span>
+                    ) : null}
                   </td>
                   <td>{lead.tier || "—"}</td>
                   <td>{lead.status || lead.pipeline_status}</td>
@@ -166,10 +207,10 @@ export default function LeadPoolPage() {
       <div className="page-head">
         <div>
           <h2>客户线索池</h2>
-          <p>所有渠道获取的线索集中在这里：清洗与邮箱校验、同行复核、背调分级都在上方标签页内完成。</p>
+          <p>所有数据源发现的线索汇总于此：清洗与邮箱校验、同行复核、背调分级均在上方标签页内完成。</p>
         </div>
       </div>
-      <ProfileContextBar />
+      {tab !== "all" ? <ProfileContextBar /> : null}
       <div className="pool-tabs" role="tablist">
         {TABS.map((item) => (
           <button

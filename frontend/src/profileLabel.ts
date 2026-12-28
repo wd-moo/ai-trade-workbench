@@ -1,7 +1,7 @@
 import type { Profile } from "./types";
 
 export function profileTitle(profile: Pick<Profile, "name"> | null | undefined): string {
-  return (profile?.name || "").trim() || "未命名品类";
+  return (profile?.name || "").trim() || "未命名客户画像";
 }
 
 export function profileSubtitle(profile: Pick<Profile, "company_name" | "is_seed"> | null | undefined): string {

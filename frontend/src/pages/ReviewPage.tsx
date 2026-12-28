@@ -134,8 +134,8 @@ export default function ReviewPage() {
     <div>
       <div className="page-head">
         <div>
-          <h2>待确认开发信</h2>
-          <p>每条草稿都经过独立{reviewLabel}，并强制人工闸门。通过后仍不会自动发信。</p>
+          <h2>开发信</h2>
+          <p>每条开发信草稿均经过独立{reviewLabel}，并强制人工审核门禁（requires_human_gate = true）。通过后仍不会自动发信。</p>
         </div>
         <div className="btn-row">
           <button className="primary" onClick={() => api.exportReviewCsv().catch((err: Error) => setError(err.message))}>
@@ -161,7 +161,7 @@ export default function ReviewPage() {
               </span>
             </button>
           ))}
-          {items.length === 0 ? <p className="muted">待确认队列为空。</p> : null}
+          {items.length === 0 ? <p className="muted">开发信草稿队列为空。</p> : null}
         </div>
         {active ? (
           <div className="card">

@@ -1,12 +1,27 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import CollapsibleSection from "../components/CollapsibleSection";
-import type { LocalCliInfo, LocalCliScan, LocalCliTestResult, PromptTemplate, Settings, WebAiTarget } from "../types";
+import type {
+  LocalCliScan,
+  LocalCliTestResult,
+  ModuleConfigItem,
+  PromptTemplate,
+  Settings,
+  WebAiTarget,
+} from "../types";
 
 function statusText(status?: string): string {
   return (
-    { ready: "已发现", missing: "未安装", untrusted: "路径不可信", desktop_only: "仅桌面版", not_runnable: "暂不可用" } as Record<string, string>
-  )[status || ""] || "未知";
+    (
+      {
+        ready: "已发现",
+        missing: "未安装",
+        untrusted: "路径不可信",
+        desktop_only: "仅桌面版",
+        not_runnable: "暂不可用",
+      } as Record<string, string>
+    )[status || ""] || "未知"
+  );
 }
 
 function statusTagClass(status?: string): string {
@@ -15,14 +30,18 @@ function statusTagClass(status?: string): string {
 
 function sourceText(source?: string): string {
   return (
-    {
-      custom: "自定义路径",
-      PATH: "PATH",
-      shell_path: "登录 shell PATH",
-      common_dir: "常见安装目录",
-      codex_app: "Codex 桌面版内置",
-    } as Record<string, string>
-  )[source || ""] || source || "—";
+    (
+      {
+        custom: "自定义路径",
+        PATH: "PATH",
+        shell_path: "登录 shell PATH",
+        common_dir: "常见安装目录",
+        codex_app: "Codex 桌面版内置",
+      } as Record<string, string>
+    )[source || ""] ||
+    source ||
+    "—"
+  );
 }
 
 function shellText(scan: LocalCliScan | null): string {
@@ -34,9 +53,12 @@ function shellText(scan: LocalCliScan | null): string {
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [modules, setModules] = useState<ModuleConfigItem[]>([]);
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
   const [activeCode, setActiveCode] = useState("P1");
   const [apiKey, setApiKey] = useState("");
+  const [serperKey, setSerperKey] = useState("");
+  const [noiseDomainsText, setNoiseDomainsText] = useState("");
   const [error, setError] = useState("");
   const [ok, setOk] = useState("");
   const [busy, setBusy] = useState(false);
@@ -47,8 +69,8 @@ export default function SettingsPage() {
   async function scanClis(refresh = false) {
     try {
       setScan(await api.listLocalClis(refresh));
-    } catch (err) {
-      setError((err as Error).message);
+    } catch {
+      /* 发布环境禁用 local_cli 时静默忽略扫描提示 */
     }
   }
 
@@ -66,9 +88,15 @@ export default function SettingsPage() {
   }
 
   async function reload() {
-    const [st, tpls] = await Promise.all([api.getSettings(), api.listTemplates()]);
+    const [st, tpls, modRes] = await Promise.all([
+      api.getSettings(),
+      api.listTemplates(),
+      api.getModules(),
+    ]);
     setSettings(st);
     setTemplates(tpls.items);
+    setModules(modRes.items);
+    setNoiseDomainsText((st.noise_filter_domains || []).join("\n"));
   }
 
   useEffect(() => {
@@ -77,16 +105,34 @@ export default function SettingsPage() {
   }, []);
 
   if (!settings) {
-    return <div className="card">正在加载设置…</div>;
+    return <div className="card">正在加载系统设置…</div>;
   }
 
   const currentTemplate = templates.find((t) => t.code === activeCode) || templates[0];
+
+  async function toggleModule(mod: ModuleConfigItem, nextEnabled: boolean) {
+    if (mod.locked) return;
+    setError("");
+    setOk("");
+    try {
+      const res = await api.updateModules({ [mod.id]: nextEnabled });
+      setModules(res.items);
+      window.dispatchEvent(new CustomEvent("haiyu:modules-updated"));
+      setOk(`模块「${mod.name}」已${nextEnabled ? "开启显示" : "隐藏"}。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "模块开关更新失败");
+    }
+  }
 
   async function save(partial: Record<string, unknown> = {}) {
     setBusy(true);
     setError("");
     setOk("");
     try {
+      const noiseList = noiseDomainsText
+        .split(/[\n,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const payload: Record<string, unknown> = {
         ai_mode: settings!.ai_mode,
         web_ai_targets: settings!.web_ai_targets,
@@ -99,13 +145,17 @@ export default function SettingsPage() {
         local_cli_provider: settings!.local_cli_provider,
         local_cli_model: settings!.local_cli_model,
         local_cli_timeout_sec: settings!.local_cli_timeout_sec,
+        noise_filter_domains: noiseList,
         ...partial,
       };
       if (apiKey.trim()) payload.api_key = apiKey.trim();
+      if (serperKey.trim()) payload.serper_api_key = serperKey.trim();
       const saved = await api.saveSettings(payload);
       setSettings(saved);
+      setNoiseDomainsText((saved.noise_filter_domains || []).join("\n"));
       setApiKey("");
-      setOk("设置已保存。API Key 仅保存在本机，界面以掩码显示。");
+      setSerperKey("");
+      setOk("设置已保存。所有密钥仅保存在本机，界面以掩码显示。");
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -127,8 +177,8 @@ export default function SettingsPage() {
     <div>
       <div className="page-head">
         <div>
-          <h2>设置</h2>
-          <p>默认使用网页 AI 一键联动，无需填写 API Key。密钥只存在本机，备份不含 Key。</p>
+          <h2>系统设置</h2>
+          <p>管理功能模块显示开关、AI 模型模式、获客数据源密钥与本地数据备份。系统全程保持零自动发信。</p>
         </div>
       </div>
       {error || ok ? (
@@ -138,7 +188,109 @@ export default function SettingsPage() {
         </div>
       ) : null}
 
+      {/* 功能模块独立显示开关 */}
+      <div className="card">
+        <h3>功能模块显示开关</h3>
+        <p className="muted">
+          按团队分工自由定制左侧导航栏与页面子功能标签页的显示，关闭显示不会删除已有业务数据。
+        </p>
+        <div className="module-toggle-list">
+          {modules.map((mod) => (
+            <div
+              key={mod.id}
+              className={`module-toggle-item ${!mod.enabled ? "is-disabled" : ""}`}
+            >
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <strong>{mod.name}</strong>
+                  {mod.locked ? (
+                    <span className="tag" style={{ margin: 0 }}>
+                      核心常驻
+                    </span>
+                  ) : mod.is_sub_feature ? (
+                    <span className="tag" style={{ margin: 0 }}>
+                      客户管理子页
+                    </span>
+                  ) : mod.embed_in ? (
+                    <span className="tag" style={{ margin: 0 }}>
+                      找客户顶部标签页
+                    </span>
+                  ) : null}
+                </div>
+                <div className="muted" style={{ fontSize: 12, marginTop: 4, lineHeight: 1.45 }}>
+                  {mod.description}
+                </div>
+              </div>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  cursor: mod.locked ? "not-allowed" : "pointer",
+                  whiteSpace: "nowrap",
+                  fontSize: 12,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={mod.enabled}
+                  disabled={mod.locked}
+                  onChange={(e) => toggleModule(mod, e.target.checked)}
+                />
+                <span>{mod.enabled ? "显示" : "隐藏"}</span>
+              </label>
+            </div>
+          ))}
+        </div>
+      </div>
 
+      {/* 获客数据源密钥与噪音过滤 */}
+      <CollapsibleSection
+        title="获客数据源加速密钥与平台域名过滤"
+        summary={`Serper 高速搜索：${settings.serper_api_key_set ? `已配置 (${settings.serper_api_key_masked})` : "未配置（默认免 Key 搜索可用）"}`}
+      >
+        <div className="grid-2">
+          <label className="field">
+            <span>
+              Serper API Key（可选，启用 Google 搜索 / Maps 高速 API 通道）
+              {settings.serper_api_key_set ? ` · 已保存 ${settings.serper_api_key_masked}` : ""}
+            </span>
+            <input
+              type="password"
+              value={serperKey}
+              placeholder={
+                settings.serper_api_key_set
+                  ? "留空保持不变，输入新 Key 可覆盖"
+                  : "选填：不填也可正常使用免 Key 搜索、Overpass POI 与海关数据"
+              }
+              onChange={(e) => setSerperKey(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>自定义过滤噪音平台域名（每行或逗号分隔，找客户自动跳过）</span>
+            <textarea
+              value={noiseDomainsText}
+              onChange={(e) => setNoiseDomainsText(e.target.value)}
+              placeholder="例如：example-directory.com"
+              style={{ minHeight: 68 }}
+            />
+          </label>
+        </div>
+        <div className="btn-row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => save()} disabled={busy}>
+            保存数据源配置
+          </button>
+          {settings.serper_api_key_set ? (
+            <button
+              type="button"
+              onClick={() => save({ serper_api_key: "" })}
+              disabled={busy}
+            >
+              清除 Serper Key
+            </button>
+          ) : null}
+        </div>
+      </CollapsibleSection>
 
       <div className="card">
         <h3>AI 默认模式</h3>
@@ -147,8 +299,8 @@ export default function SettingsPage() {
             className={`mode-card ${settings.ai_mode === "A" ? "active" : ""}`}
             onClick={() => setSettings({ ...settings, ai_mode: "A" })}
           >
-            <h4>模式 A · 网页 AI 联动</h4>
-            <p>免 API Key。复制提示词，打开 DeepSeek / 通义 / ChatGPT / Gemini，再粘贴 JSON 回填。</p>
+            <h4>模式 A · 网页 AI 联动 / 内置离线顾问</h4>
+            <p>免 API Key。客户画像 AI 对话顾问开箱可用；深度节点支持复制提示词与网页 AI 联动。</p>
           </div>
           <div
             className={`mode-card ${settings.ai_mode === "B" ? "active" : ""}`}
@@ -162,7 +314,7 @@ export default function SettingsPage() {
             onClick={() => setSettings({ ...settings, ai_mode: "local_cli" })}
           >
             <h4>本机 CLI 订阅模式</h4>
-            <p>使用本机已登录的 Gemini / Codex / Claude / Grok CLI，优先本地订阅。（Antigravity CLI 暂未开放）</p>
+            <p>使用本机已登录的 Gemini / Codex / Claude / Grok CLI，优先本地订阅。</p>
           </div>
           <div
             className={`mode-card ${settings.ai_mode === "C" ? "active" : ""}`}
@@ -207,12 +359,17 @@ export default function SettingsPage() {
                 }}
               >
                 <h4>
-                  {cli.name} <span className={`tag ${statusTagClass(cli.status)}`}>{statusText(cli.status)}</span>
+                  {cli.name}{" "}
+                  <span className={`tag ${statusTagClass(cli.status)}`}>
+                    {statusText(cli.status)}
+                  </span>
                 </h4>
                 <p>{cli.found ? `${cli.path}（来源：${sourceText(cli.source)}）` : cli.notes}</p>
                 {cli.found ? <p>版本：{cli.version || "未知"}</p> : null}
                 {cli.desktop_app_found ? <p className="muted">桌面版：{cli.desktop_app_path}</p> : null}
-                {!cli.found && cli.install_hint ? <p className="muted">安装提示：{cli.install_hint}</p> : null}
+                {!cli.found && cli.install_hint ? (
+                  <p className="muted">安装提示：{cli.install_hint}</p>
+                ) : null}
                 <div className="btn-row">
                   <button
                     disabled={!runnable || test === "running"}
@@ -270,8 +427,7 @@ export default function SettingsPage() {
             自动发现本机已登录的 Gemini / Codex / Claude Code / Grok CLI，直接使用你的订阅额度，无需 API Key。仍需人工审核，系统不会自动发信。
           </p>
           <p className="muted">
-            发现顺序：当前 PATH → 登录 shell PATH（{shellText(scan)}）→ 常见安装目录（Homebrew、~/.local/bin、Volta、asdf/mise shims、nvm/fnm、pnpm/yarn/bun、~/.grok/bin）→ Codex / ChatGPT 桌面版内置 CLI。
-            真实路径不在可信安装目录内的可执行文件会被忽略。Antigravity 仅检测，不会作为执行后端。
+            发现顺序：当前 PATH → 登录 shell PATH（{shellText(scan)}）→ 常见安装目录 → Codex / ChatGPT 桌面版内置 CLI。
           </p>
           <p className="muted">已扫描目录 {scan?.scanned_dirs?.length ?? 0} 个：</p>
           <ul className="muted">
@@ -351,7 +507,9 @@ export default function SettingsPage() {
             />
           </label>
           <label className="field">
-            <span>API Key {settings.api_key_set ? `（已保存 ${settings.api_key_masked}）` : "（未设置）"}</span>
+            <span>
+              API Key {settings.api_key_set ? `（已保存 ${settings.api_key_masked}）` : "（未设置）"}
+            </span>
             <input
               type="password"
               value={apiKey}
@@ -364,42 +522,10 @@ export default function SettingsPage() {
           <button className="primary" onClick={() => save()} disabled={busy}>
             保存 API 配置
           </button>
-          <button
-            onClick={() => save({ api_key: "" })}
-            disabled={busy || !settings.api_key_set}
-          >
+          <button onClick={() => save({ api_key: "" })} disabled={busy || !settings.api_key_set}>
             清除本机 Key
           </button>
         </div>
-      </CollapsibleSection>
-
-      <CollapsibleSection
-        title="模式 C 占位"
-        summary="预留，当前不调用"
-        defaultOpen={settings.ai_mode === "C"}
-      >
-        <div className="grid-2">
-          <label className="field">
-            <span>CLI 名称</span>
-            <input
-              value={settings.cli_name || ""}
-              onChange={(e) => setSettings({ ...settings, cli_name: e.target.value })}
-              placeholder="例如 gemini / qwen"
-            />
-          </label>
-          <label className="field">
-            <span>CLI 路径</span>
-            <input
-              value={settings.cli_path || ""}
-              onChange={(e) => setSettings({ ...settings, cli_path: e.target.value })}
-              placeholder="本机可执行文件路径（M1 不调用）"
-            />
-          </label>
-        </div>
-        <p className="muted">M1 仅保留抽象 Provider 接口与设置位，不会实际调用本机 CLI。</p>
-        <button onClick={() => save()} disabled={busy}>
-          保存 CLI 占位
-        </button>
       </CollapsibleSection>
 
       <CollapsibleSection title="提示词模板 P1–P6" summary="查看与编辑内置提示词">
@@ -424,7 +550,9 @@ export default function SettingsPage() {
               value={currentTemplate.body}
               onChange={(e) =>
                 setTemplates((prev) =>
-                  prev.map((t) => (t.code === currentTemplate.code ? { ...t, body: e.target.value } : t)),
+                  prev.map((t) =>
+                    t.code === currentTemplate.code ? { ...t, body: e.target.value } : t,
+                  ),
                 )
               }
             />
@@ -460,7 +588,7 @@ export default function SettingsPage() {
       </CollapsibleSection>
 
       <CollapsibleSection title="一键备份" summary="导出本地数据 zip">
-        <p className="muted">导出 zip，包含本地数据库与公开设置。默认不含 API Key。</p>
+        <p className="muted">导出 zip，包含本地数据库与公开设置。默认不含任何 API Key 或 Webhook 密文。</p>
         <button
           className="navy"
           onClick={async () => {

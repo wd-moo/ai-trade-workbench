@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { api } from "../api";
 import {
   NAV_GROUPS,
   SIDEBAR_COLLAPSED_KEY,
   SIDEBAR_GROUPS_KEY,
+  filterNavGroups,
   findNav,
 } from "../nav";
-import type { Dashboard, Profile } from "../types";
+import type { Dashboard, Profile, RobotStatus } from "../types";
 import CompletenessBanner from "./CompletenessBanner";
 import CreateCategoryModal from "./CreateCategoryModal";
 import Icon from "./Icons";
+import RobotDrawer from "./RobotDrawer";
 
 function readCollapsed(): boolean {
   try {
@@ -34,18 +36,70 @@ function readOpenGroups(): Record<string, boolean> {
 export default function Layout() {
   const [dash, setDash] = useState<Dashboard | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [enabledModules, setEnabledModules] = useState<Record<string, boolean> | null>(null);
+  const [robotStatus, setRobotStatus] = useState<RobotStatus | null>(null);
+  const [robotOpen, setRobotOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(readOpenGroups);
   const [profileEpoch, setProfileEpoch] = useState(0);
   const [createOpen, setCreateOpen] = useState(false);
   const location = useLocation();
-  const currentNav = findNav(location.pathname);
+  const navigate = useNavigate();
+
+  const visibleNavGroups = useMemo(() => filterNavGroups(enabledModules), [enabledModules]);
+  const currentNav = findNav(location.pathname, visibleNavGroups) || findNav(location.pathname);
+
+  async function refreshModules() {
+    try {
+      const res = await api.getModules();
+      setEnabledModules(res.enabled_map);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function refreshRobot() {
+    try {
+      const st = await api.robotStatus();
+      setRobotStatus(st);
+    } catch {
+      /* ignore */
+    }
+  }
 
   async function refreshDash() {
     const [nextDash, list] = await Promise.all([api.dashboard(), api.listProfiles()]);
     setDash(nextDash);
     setProfiles(list.items);
   }
+
+  useEffect(() => {
+    refreshModules();
+    refreshRobot();
+  }, []);
+
+  useEffect(() => {
+    function onModulesUpdated() {
+      refreshModules();
+    }
+    function onOpenRobot() {
+      refreshRobot();
+      setRobotOpen(true);
+    }
+    window.addEventListener("haiyu:modules-updated", onModulesUpdated);
+    window.addEventListener("haiyu:open-robot", onOpenRobot);
+    return () => {
+      window.removeEventListener("haiyu:modules-updated", onModulesUpdated);
+      window.removeEventListener("haiyu:open-robot", onOpenRobot);
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      refreshRobot();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     refreshDash().catch(() => {
@@ -64,18 +118,6 @@ export default function Layout() {
 
   const currentProfile = dash?.current_profile ?? null;
   const currentProfileId = currentProfile?.id ?? null;
-  const outletContext = useMemo(
-    () => ({
-      refreshDash,
-      currentProfileId,
-      currentProfile,
-      profileEpoch,
-      profiles,
-      switchProfile,
-      openCreateCategory: () => setCreateOpen(true),
-    }),
-    [currentProfileId, currentProfile, profileEpoch, profiles],
-  );
 
   async function switchProfile(id: number) {
     await api.activateProfile(id);
@@ -90,9 +132,48 @@ export default function Layout() {
     setProfileEpoch((value) => value + 1);
   }
 
+  function openCreateProfileDrawer() {
+    if (location.pathname === "/pipeline") {
+      navigate("/pipeline?tab=profiles&create=1");
+    } else {
+      setCreateOpen(true);
+    }
+  }
+
+  const outletContext = useMemo(
+    () => ({
+      refreshDash,
+      refreshModules,
+      refreshRobot,
+      openRobotPanel: () => setRobotOpen(true),
+      enabledModules,
+      currentProfileId,
+      currentProfile,
+      profileEpoch,
+      profiles,
+      switchProfile,
+      openCreateCategory: openCreateProfileDrawer,
+    }),
+    [currentProfileId, currentProfile, profileEpoch, profiles, enabledModules, location.pathname],
+  );
+
   function toggleGroup(id: string) {
     setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
   }
+
+  const robotIsAlert = Boolean(
+    robotStatus?.is_alert ||
+      robotStatus?.needs_human ||
+      (robotStatus?.pending_interventions_count ?? 0) > 0,
+  );
+  const robotIsRunning = robotStatus?.status === "running" && !robotIsAlert;
+  const robotDotClass = robotIsAlert
+    ? "alert"
+    : robotIsRunning
+      ? "running"
+      : robotStatus?.status === "paused"
+        ? "paused"
+        : "";
 
   return (
     <div className={`console-shell ${collapsed ? "is-collapsed" : ""}`}>
@@ -107,7 +188,7 @@ export default function Layout() {
           ) : null}
         </div>
         <nav className="sidebar-nav">
-          {NAV_GROUPS.map((group) => {
+          {visibleNavGroups.map((group) => {
             const opened = collapsed || openGroups[group.id] !== false;
             return (
               <div className="nav-group" key={group.id}>
@@ -132,7 +213,9 @@ export default function Layout() {
                       >
                         <Icon name={item.icon} />
                         {!collapsed ? <span className="nav-label">{item.label}</span> : null}
-                        {!collapsed && item.stage ? <span className="nav-stage">{item.stage}</span> : null}
+                        {!collapsed && item.stage ? (
+                          <span className="nav-stage">{item.stage}</span>
+                        ) : null}
                       </NavLink>
                     ))
                   : null}
@@ -171,26 +254,34 @@ export default function Layout() {
             </nav>
           </div>
           <div className="topbar-right">
+            <button
+              type="button"
+              className={`robot-topbar-btn ${
+                robotIsAlert ? "is-alert" : robotIsRunning ? "is-running" : ""
+              }`}
+              onClick={() => setRobotOpen(true)}
+              title="打开 AI 机器人自动运行与工作日报面板"
+            >
+              <span className={`robot-dot ${robotDotClass}`} />
+              <Icon name="robot" />
+              <span>
+                AI 机器人
+                {robotIsAlert
+                  ? ` · 需人工介入(${robotStatus?.pending_interventions_count || 1})`
+                  : robotIsRunning
+                    ? " · 运行中"
+                    : ""}
+              </span>
+            </button>
             <span className="status-chip">AI 模式 {dash?.ai_mode || "A"}</span>
-            <NavLink className="status-chip muted-chip" to="/followups">
-              待跟进 {dash?.follow_up_due_today ?? 0}
-            </NavLink>
+            {enabledModules?.followups !== false ? (
+              <NavLink className="status-chip muted-chip" to="/followups">
+                待跟进 {dash?.follow_up_due_today ?? 0}
+              </NavLink>
+            ) : null}
           </div>
         </header>
-        {currentNav && currentNav.group.items.length > 1 ? (
-          <div className="module-tabs">
-            {currentNav.group.items.map((item) => (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                className={({ isActive }) => `module-tab ${isActive ? "active" : ""}`}
-              >
-                {item.label}
-                {item.stage ? <em>{item.stage}</em> : null}
-              </NavLink>
-            ))}
-          </div>
-        ) : null}
+
         <div className="console-content">
           {dash?.data_dir_ephemeral ? (
             <div className="flash-bar">
@@ -199,19 +290,38 @@ export default function Layout() {
           ) : null}
           {profiles.length === 0 ? (
             <div className="soft-hint muted">
-              还没有产品档案，也可以直接去「快速获客」输入关键词开始；需要精准模式时再
-              <button type="button" className="link-btn" onClick={() => setCreateOpen(true)}>
-                新建品类
+              还没有客户画像，可直接去「找客户」输入关键词开始，或
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => navigate("/pipeline?tab=profiles&create=1")}
+              >
+                新增客户画像
               </button>
-              。
+              （支持 AI 对话一键生成）。
             </div>
           ) : (
-            <CompletenessBanner profileId={currentProfileId} completeness={currentProfile?.completeness} />
+            <CompletenessBanner
+              profileId={currentProfileId}
+              completeness={currentProfile?.completeness}
+            />
           )}
           <Outlet context={outletContext} />
         </div>
       </div>
-      <CreateCategoryModal open={createOpen} onClose={() => setCreateOpen(false)} onCreated={afterCreated} />
+
+      <CreateCategoryModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onCreated={afterCreated}
+      />
+      <RobotDrawer
+        open={robotOpen}
+        onClose={() => setRobotOpen(false)}
+        profiles={profiles}
+        initialStatus={robotStatus}
+        onStatusChange={setRobotStatus}
+      />
     </div>
   );
 }

@@ -7,7 +7,7 @@ import type { CostCalcResult, InquiryOverview, InquiryParsed, QuoteDraft } from 
 type Ctx = { currentProfileId?: number | null; profileEpoch?: number };
 
 const COST_FIELDS: { key: string; label: string; type?: string }[] = [
-  { key: "product_name", label: "品类/产品" },
+  { key: "product_name", label: "目标产品名称" },
   { key: "quantity", label: "报价数量", type: "number" },
   { key: "moq", label: "MOQ 起订量", type: "number" },
   { key: "purchase_unit_price_cny", label: "采购/出厂单价 CNY", type: "number" },
@@ -78,7 +78,7 @@ export default function InquiryQuotePage() {
   }, [ctx.currentProfileId, ctx.profileEpoch]);
 
   const drafts = overview?.drafts || [];
-  const profileName = overview?.profile?.name || "未选择档案";
+  const profileName = overview?.profile?.name || "未选择客户画像";
 
   const calcInputs = useMemo(() => ({ ...settings }), [settings]);
 
@@ -129,7 +129,7 @@ export default function InquiryQuotePage() {
     try {
       const saved = await api.saveInquirySettings(settings);
       setSettings(saved);
-      setMessage("当前档案的成本参数已保存。");
+      setMessage("当前客户画像的成本参数已保存。");
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败");
     } finally {
@@ -149,7 +149,7 @@ export default function InquiryQuotePage() {
       const result = await api.calculateInquiryCost(calcInputs);
       setCalc(result);
       if (result.below_margin_floor) {
-        setError("测算毛利率低于当前档案的最低毛利红线，生成报价后将进入拦截初审。");
+        setError("测算毛利率低于当前客户画像的最低毛利红线，生成报价后将进入拦截初审。");
       } else {
         setMessage("成本核算已更新。");
       }
@@ -273,7 +273,7 @@ export default function InquiryQuotePage() {
         <div>
           <h2>{reviewFocus ? "报价审核台" : "询盘解读与报价"}</h2>
           <p>
-            当前档案：{profileName}。支持规则解读与可选模型解读，报价和回复必须人工确认。系统不会自动发信。
+            当前客户画像：{profileName}。支持规则解读与可选模型解读，报价和回复必须人工确认。系统不会自动发信。
           </p>
         </div>
         <div className="btn-row">
@@ -330,8 +330,8 @@ export default function InquiryQuotePage() {
       </div>
 
       <div className="card">
-        <h3>档案成本参数与实时核算</h3>
-        <p className="muted">采购成本、退税率和毛利红线按当前企业档案保存，切换档案后互不影响。</p>
+        <h3>客户画像成本参数与实时核算</h3>
+        <p className="muted">采购成本、退税率和毛利红线按当前客户画像独立保存，切换画像后互不影响。</p>
         <div className="grid-3">
           {COST_FIELDS.map((field) => (
             <label className="field" key={field.key}>
@@ -389,7 +389,7 @@ export default function InquiryQuotePage() {
         </div>
         <div className="btn-row" style={{ marginTop: 12 }}>
           <button disabled={busy} onClick={() => saveSettings()}>
-            保存档案成本参数
+            保存成本参数
           </button>
           <button disabled={busy} onClick={() => fillSpecExample().catch((err: Error) => setError(err.message))}>
             填入公式示例数字
