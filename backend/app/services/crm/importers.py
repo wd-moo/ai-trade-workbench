@@ -18,6 +18,7 @@ from typing import Any
 from ..export import safe_cell
 from ..pipeline.safe_url import UnsafeURL, normalize_public_website
 from ..pipeline.textutil import normalize_domain, normalize_name
+from ..profile_links import merge_profile_ids, safe_optional_profile_id
 from .dedup import (
     build_nondestructive_merge_patch,
     check_suppression_hit,
@@ -431,12 +432,13 @@ _NOTE_ALIASES = ("notes", "note", "remark", "remarks", "booth", "address", "备�
 
 
 def import_customs_records(
-    profile_id: int,
+    profile_id: int | None,
     rows: list[dict[str, Any]],
     *,
     source_label: str = "海关提单数据",
     workspace_id: str = WORKSPACE_ID,
 ) -> dict[str, Any]:
+    eff_pid = safe_optional_profile_id(profile_id)
     if not rows:
         raise ValueError("没有可导入的海关数据行")
     if len(rows) > MAX_CRM_IMPORT_ROWS:
@@ -513,7 +515,10 @@ def import_customs_records(
     suppressed_skipped = 0
     customer_ids: list[int] = []
     merged_groups_out: list[dict[str, Any]] = []
-    existing_pool = list_customers(profile_id, workspace_id=workspace_id)
+    existing_pool = sorted(
+        list_customers(None, workspace_id=workspace_id),
+        key=lambda c: 0 if (eff_pid and eff_pid in (c.get("profile_ids") or [])) else 1,
+    )
 
     for buyer_key, buckets in buyers.items():
         first = buckets[0]
@@ -523,7 +528,7 @@ def import_customs_records(
         email = next((b["email"] for b in buckets if b["email"]), "")
 
         if check_suppression_hit(
-            profile_id=profile_id,
+            profile_id=eff_pid,
             domain=domain,
             emails=[email] if email else [],
             workspace_id=workspace_id,
@@ -544,9 +549,9 @@ def import_customs_records(
         )
         existing, _ = find_matching_record(cand, existing_pool)
         if existing is None and domain:
-            existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id)
+            existing = find_customer_by_domain(eff_pid, domain, workspace_id=workspace_id)
         if existing is None:
-            existing = find_customer_by_name(profile_id, first["company_name"], workspace_id=workspace_id)
+            existing = find_customer_by_name(eff_pid, first["company_name"], workspace_id=workspace_id)
 
         prev_summary: list[dict[str, Any]] = list((existing or {}).get("customs_summary") or [])
         summary_by_hs: dict[str, dict[str, Any]] = {
@@ -589,10 +594,11 @@ def import_customs_records(
 
         if existing:
             merge_patch, _, _ = build_nondestructive_merge_patch(existing, cand, is_customer=True)
-            # 非破坏性合并：绝不覆盖人工改过的 stage / tier / 人工 notes
+            # 非破坏性合并：绝不覆盖人工改过的 stage / tier / 人工 notes，并保留追加客户画像关联
             customer = update_customer(
                 int(existing["id"]),
                 **merge_patch,
+                add_profile_ids=merge_profile_ids(eff_pid),
                 expected_amount_usd=(
                     total_usd
                     if total_usd > 0 and (existing.get("acquisition_channel") == "customs_import" or existing.get("expected_amount_usd") is None)
@@ -610,7 +616,8 @@ def import_customs_records(
             customer = insert_customer(
                 {
                     "workspace_id": workspace_id,
-                    "profile_id": profile_id,
+                    "profile_id": eff_pid,
+                    "profile_ids": merge_profile_ids(eff_pid),
                     "company_name": first["company_name"],
                     "domain": cand["domain"],
                     "website": cand["website"],
@@ -634,7 +641,7 @@ def import_customs_records(
         cid = int(customer["id"])
         customer_ids.append(cid)
         add_activity(
-            profile_id=profile_id,
+            profile_id=eff_pid,
             customer_id=cid,
             activity_type="customs_import",
             title="海关数据导入归并",
@@ -659,13 +666,14 @@ def import_customs_records(
 
 
 def import_customer_directory(
-    profile_id: int,
+    profile_id: int | None,
     rows: list[dict[str, Any]],
     *,
     source_label: str = "客户名单导入",
     source_channel: str = "customer_import",
     workspace_id: str = WORKSPACE_ID,
 ) -> dict[str, Any]:
+    eff_pid = safe_optional_profile_id(profile_id)
     if not rows:
         raise ValueError("没有可导入的客户名单行")
     if len(rows) > MAX_CRM_IMPORT_ROWS:
@@ -684,7 +692,10 @@ def import_customer_directory(
     suppressed_skipped = 0
     noise_filtered = 0
     customer_ids: list[int] = []
-    existing_pool = list_customers(profile_id, workspace_id=workspace_id)
+    existing_pool = sorted(
+        list_customers(None, workspace_id=workspace_id),
+        key=lambda c: 0 if (eff_pid and eff_pid in (c.get("profile_ids") or [])) else 1,
+    )
 
     for raw_row in rows:
         if not isinstance(raw_row, dict):
@@ -722,7 +733,7 @@ def import_customer_directory(
             continue
 
         if check_suppression_hit(
-            profile_id=profile_id,
+            profile_id=eff_pid,
             domain=cand["domain"],
             emails=[cand["email"]] if cand["email"] else [],
             workspace_id=workspace_id,
@@ -741,15 +752,16 @@ def import_customer_directory(
 
         existing, _ = find_matching_record(cand, existing_pool)
         if existing is None and cand["domain"]:
-            existing = find_customer_by_domain(profile_id, cand["domain"], workspace_id=workspace_id)
+            existing = find_customer_by_domain(eff_pid, cand["domain"], workspace_id=workspace_id)
         if existing is None:
-            existing = find_customer_by_name(profile_id, company_name, workspace_id=workspace_id)
+            existing = find_customer_by_name(eff_pid, company_name, workspace_id=workspace_id)
 
         if existing:
             merge_patch, _, _ = build_nondestructive_merge_patch(existing, cand, is_customer=True)
             customer = update_customer(
                 int(existing["id"]),
                 **merge_patch,
+                add_profile_ids=merge_profile_ids(eff_pid),
                 expected_amount_usd=amount if amount is not None and existing.get("expected_amount_usd") is None else existing.get("expected_amount_usd"),
                 acquisition_channel=existing.get("acquisition_channel") or normalized_ch,
                 source_label=existing.get("source_label") or row_source,
@@ -761,7 +773,8 @@ def import_customer_directory(
             customer = insert_customer(
                 {
                     "workspace_id": workspace_id,
-                    "profile_id": profile_id,
+                    "profile_id": eff_pid,
+                    "profile_ids": merge_profile_ids(eff_pid),
                     "company_name": company_name,
                     "domain": cand["domain"],
                     "website": cand["website"],
@@ -788,7 +801,7 @@ def import_customer_directory(
         if cid not in customer_ids:
             customer_ids.append(cid)
         add_activity(
-            profile_id=profile_id,
+            profile_id=eff_pid,
             customer_id=cid,
             activity_type="customer_import",
             title=f"客户名录导入（{row_source}）",

@@ -7,7 +7,9 @@ from typing import Any
 from ...timeutil import today_iso
 from ..pipeline.store import get_lead, list_leads
 from ..pipeline.textutil import normalize_domain
+from ..profile_links import merge_profile_ids, safe_optional_profile_id
 from ..profiles import get_profile
+from .dedup import build_nondestructive_merge_patch, find_matching_record, prepare_candidate
 from .store import (
     NEXT_STAGE,
     STAGE_LABELS,
@@ -44,43 +46,101 @@ def _eligible_lead(lead: dict[str, Any]) -> bool:
     return pipeline_status in ELIGIBLE_PIPELINE or status == "approved"
 
 
-def import_eligible_leads(profile_id: int, workspace_id: str = "default") -> dict[str, Any]:
+def import_eligible_leads(
+    profile_id: int | None,
+    workspace_id: str = "default",
+    *,
+    include_all: bool = False,
+) -> dict[str, Any]:
     created = 0
     skipped = 0
     ineligible = 0
     customer_ids: list[int] = []
+    all_existing = list_customers(None, workspace_id=workspace_id)
     for lead in list_leads(profile_id, workspace_id=workspace_id):
-        if not _eligible_lead(lead):
+        if include_all:
+            if (lead.get("exclusion_flag") or "none") != "none" or lead.get("status") == "suppressed":
+                ineligible += 1
+                continue
+        elif not _eligible_lead(lead):
             ineligible += 1
             continue
         domain = normalize_domain(lead.get("domain") or lead.get("website") or "")
-        existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id) if domain else None
-        if existing:
-            skipped += 1
-            customer_ids.append(int(existing["id"]))
-            continue
         email, mx_status = _mx_email(lead)
+        if not email:
+            for contact in lead.get("contacts") or []:
+                if contact.get("email"):
+                    email = str(contact["email"]).strip()
+                    mx_status = str(contact.get("mx_status") or "")
+                    break
+        cand = prepare_candidate(
+            {
+                "company_name": lead.get("company_name") or domain,
+                "website": lead.get("website") or "",
+                "domain": domain,
+                "email": email,
+                "phone": lead.get("phone") or "",
+                "city": lead.get("city") or "",
+                "country": lead.get("country") or "",
+                "address": lead.get("address") or "",
+                "contact_name": lead.get("contact_name") or "",
+                "social_links": lead.get("social_links") or [],
+                "acquisition_channel": lead.get("acquisition_channel") or "web_search",
+            },
+            default_channel=str(lead.get("acquisition_channel") or "web_search"),
+        )
+        prioritized_pool = sorted(
+            all_existing,
+            key=lambda c: 0 if (profile_id and int(profile_id) in (c.get("profile_ids") or [])) else 1,
+        )
+        existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id) if (domain and profile_id) else None
+        if existing is None:
+            existing, _ = find_matching_record(cand, prioritized_pool)
+
+        new_pids = merge_profile_ids(profile_id, lead.get("profile_ids"), lead.get("profile_id"))
+        if existing:
+            merge_patch, _, _ = build_nondestructive_merge_patch(existing, cand, is_customer=True)
+            updated = update_customer(
+                int(existing["id"]),
+                **merge_patch,
+                lead_id=existing.get("lead_id") or lead["id"],
+                add_profile_ids=new_pids,
+            )
+            all_existing = [updated if int(x["id"]) == int(updated["id"]) else x for x in all_existing]
+            skipped += 1
+            customer_ids.append(int(updated["id"]))
+            continue
+
         customer = insert_customer(
             {
                 "workspace_id": workspace_id,
                 "profile_id": profile_id,
+                "profile_ids": new_pids,
                 "lead_id": lead["id"],
                 "company_name": lead.get("company_name") or domain or "未命名客户",
                 "domain": domain,
                 "website": lead.get("website") or "",
                 "country": lead.get("country") or "",
+                "city": lead.get("city") or "",
+                "phone": lead.get("phone") or "",
+                "address": lead.get("address") or "",
+                "contact_name": lead.get("contact_name") or "",
+                "social_links": lead.get("social_links") or [],
+                "acquisition_channel": lead.get("acquisition_channel") or "",
+                "sources": lead.get("sources") or [],
                 "tier": lead.get("tier") or "",
                 "email": email,
                 "mx_status": mx_status,
                 "stage": "lead",
             }
         )
+        all_existing.append(customer)
         add_activity(
             profile_id=profile_id,
             customer_id=int(customer["id"]),
             activity_type="import",
             title="从获客线索转入客户库",
-            content=f"保留官网、国家、分级 {customer.get('tier') or '未分级'} 与有效 MX 邮箱。",
+            content=f"保留官网、国家、分级 {customer.get('tier') or '未分级'} 与客户画像关联。",
             related_type="lead",
             related_id=int(lead["id"]),
             workspace_id=workspace_id,
@@ -142,7 +202,7 @@ def change_stage(
     customer_id: int,
     stage: str,
     *,
-    profile_id: int,
+    profile_id: int | None = None,
     next_action: str | None = None,
     next_action_due: str | None = None,
     expected_amount_usd: float | None = None,
@@ -152,6 +212,7 @@ def change_stage(
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
+    eff_pid = safe_optional_profile_id(profile_id) or safe_optional_profile_id(customer.get("profile_id"))
     fields: dict[str, Any] = {"stage": stage}
     if next_action is not None:
         fields["next_action"] = next_action
@@ -162,7 +223,7 @@ def change_stage(
     updated = update_customer(customer_id, **fields)
     if customer.get("stage") != stage:
         add_activity(
-            profile_id=profile_id,
+            profile_id=eff_pid,
             customer_id=customer_id,
             activity_type="stage_change",
             title=f"阶段推进：{STAGE_LABELS.get(customer.get('stage') or '', customer.get('stage'))} → {STAGE_LABELS.get(stage, stage)}",
@@ -171,7 +232,7 @@ def change_stage(
     return updated
 
 
-def advance_stage(customer_id: int, profile_id: int) -> dict[str, Any]:
+def advance_stage(customer_id: int, profile_id: int | None = None) -> dict[str, Any]:
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
@@ -182,7 +243,7 @@ def advance_stage(customer_id: int, profile_id: int) -> dict[str, Any]:
     return change_stage(customer_id, nxt, profile_id=profile_id)
 
 
-def patch_customer(customer_id: int, profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+def patch_customer(customer_id: int, profile_id: int | None, payload: dict[str, Any]) -> dict[str, Any]:
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
@@ -215,15 +276,16 @@ def patch_customer(customer_id: int, profile_id: int, payload: dict[str, Any]) -
     return update_customer(customer_id, **fields)
 
 
-def add_note(customer_id: int, profile_id: int, content: str) -> dict[str, Any]:
+def add_note(customer_id: int, profile_id: int | None, content: str) -> dict[str, Any]:
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
     text = (content or "").strip()
     if not text:
         raise ValueError("请填写沟通纪要")
+    eff_pid = safe_optional_profile_id(profile_id) or safe_optional_profile_id(customer.get("profile_id"))
     return add_activity(
-        profile_id=profile_id,
+        profile_id=eff_pid,
         customer_id=customer_id,
         activity_type="note",
         title="沟通纪要",
@@ -231,17 +293,18 @@ def add_note(customer_id: int, profile_id: int, content: str) -> dict[str, Any]:
     )
 
 
-def customer_detail(customer_id: int, profile_id: int) -> dict[str, Any]:
+def customer_detail(customer_id: int, profile_id: int | None = None) -> dict[str, Any]:
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
+    eff_pid = safe_optional_profile_id(profile_id) or safe_optional_profile_id(customer.get("profile_id"))
     activities = list_activities(customer_id)
-    samples = [item for item in list_samples(profile_id) if int(item.get("customer_id") or 0) == customer_id]
-    drafts = list_followup_drafts(profile_id, customer_id=customer_id)
+    samples = [item for item in (list_samples(eff_pid) if eff_pid else []) if int(item.get("customer_id") or 0) == customer_id]
+    drafts = list_followup_drafts(eff_pid, customer_id=customer_id) if eff_pid else []
     outreach: list[dict[str, Any]] = []
     if customer.get("lead_id"):
         lead = get_lead(int(customer["lead_id"]))
-        if lead and int(lead.get("profile_id") or 0) == profile_id:
+        if lead and (eff_pid is None or eff_pid in (lead.get("profile_ids") or []) or safe_optional_profile_id(lead.get("profile_id")) == eff_pid):
             outreach = [
                 {
                     "id": item.get("id"),
@@ -288,8 +351,13 @@ def customer_detail(customer_id: int, profile_id: int) -> dict[str, Any]:
     }
 
 
-def funnel_stats(profile_id: int, workspace_id: str = "default") -> dict[str, Any]:
-    customers = list_customers(profile_id, workspace_id=workspace_id)
+def funnel_stats(
+    profile_id: int | None = None,
+    workspace_id: str = "default",
+    *,
+    customers_override: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    customers = customers_override if customers_override is not None else list_customers(profile_id, workspace_id=workspace_id)
     counts = {stage: 0 for stage in STAGES}
     amounts = {stage: 0.0 for stage in STAGES}
     overdue: list[dict[str, Any]] = []
@@ -394,12 +462,13 @@ def empty_overview() -> dict[str, Any]:
     }
 
 
-def overview(profile_id: int) -> dict[str, Any]:
-    profile = get_profile(profile_id)
+def overview(profile_id: int | None = None) -> dict[str, Any]:
+    profile = get_profile(profile_id) if profile_id is not None else None
+    customers = list_customers(profile_id)
     return {
         "profile": profile,
-        "customers": list_customers(profile_id),
-        "funnel": funnel_stats(profile_id),
+        "customers": customers,
+        "funnel": funnel_stats(profile_id, customers_override=customers),
         "compliance": {
             "auto_send": False,
             "note": "客户跟单只记录阶段与草稿，系统不会发送任何邮件。",

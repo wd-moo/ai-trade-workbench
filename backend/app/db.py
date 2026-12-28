@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS product_profiles (
 
 CREATE TABLE IF NOT EXISTS leads (
     id INTEGER PRIMARY KEY,
-    profile_id INTEGER NOT NULL REFERENCES product_profiles(id) ON DELETE CASCADE,
+    profile_id INTEGER REFERENCES product_profiles(id) ON DELETE CASCADE,
     company_name TEXT NOT NULL,
     normalized_name TEXT,
     domain TEXT,
@@ -445,7 +445,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS crm_customers (
             id INTEGER PRIMARY KEY,
             workspace_id TEXT NOT NULL DEFAULT 'default',
-            profile_id INTEGER NOT NULL,
+            profile_id INTEGER,
             lead_id INTEGER,
             company_name TEXT NOT NULL,
             domain TEXT,
@@ -462,8 +462,9 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_customers_domain
-            ON crm_customers(workspace_id, profile_id, domain)
+        DROP INDEX IF EXISTS idx_crm_customers_domain;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_customers_domain_v9
+            ON crm_customers(workspace_id, IFNULL(profile_id, 0), domain)
             WHERE domain IS NOT NULL AND domain != '';
         CREATE INDEX IF NOT EXISTS idx_crm_customers_scope
             ON crm_customers(workspace_id, profile_id, stage);
@@ -471,7 +472,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS crm_activities (
             id INTEGER PRIMARY KEY,
             workspace_id TEXT NOT NULL DEFAULT 'default',
-            profile_id INTEGER NOT NULL,
+            profile_id INTEGER,
             customer_id INTEGER NOT NULL,
             activity_type TEXT NOT NULL,
             title TEXT,
@@ -565,6 +566,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         ("multi_source_verified", "INTEGER NOT NULL DEFAULT 0"),
         ("low_completeness", "INTEGER NOT NULL DEFAULT 0"),
         ("matched_customer_id", "INTEGER"),
+        ("profile_ids_json", "TEXT"),
     ):
         _add_column(conn, "leads", col, decl)
     for col, decl in (
@@ -579,6 +581,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         ("enriched_fields_json", "TEXT"),
         ("multi_source_verified", "INTEGER NOT NULL DEFAULT 0"),
         ("low_completeness", "INTEGER NOT NULL DEFAULT 0"),
+        ("profile_ids_json", "TEXT"),
     ):
         _add_column(conn, "crm_customers", col, decl)
     for col, decl in (
@@ -661,14 +664,142 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             draft_profile_json TEXT NOT NULL DEFAULT '{}',
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS lead_profile_links (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            lead_id INTEGER NOT NULL,
+            profile_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(workspace_id, lead_id, profile_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_lead_profile_links_profile
+            ON lead_profile_links(workspace_id, profile_id, lead_id);
+
+        CREATE TABLE IF NOT EXISTS customer_profile_links (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            customer_id INTEGER NOT NULL,
+            profile_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(workspace_id, customer_id, profile_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_customer_profile_links_profile
+            ON customer_profile_links(workspace_id, profile_id, customer_id);
         """
     )
 
+    _relax_crm_customers_nullable_profile(conn)
+    _relax_crm_activities_nullable_profile(conn)
+    _backfill_profile_links(conn)
     _migrate_legacy_seed_display_name(conn)
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
-    _raise_schema_version(conn, 8)
+    _raise_schema_version(conn, 9)
+
+
+def _relax_crm_customers_nullable_profile(conn: sqlite3.Connection) -> None:
+    """兼容旧库升级：若 crm_customers.profile_id 仍有 NOT NULL 约束，重建为可空列以兼容历史空画像数据。"""
+    cols = conn.execute("PRAGMA table_info(crm_customers)").fetchall()
+    p_col = next((c for c in cols if c["name"] == "profile_id"), None)
+    if p_col is None or int(p_col["notnull"] or 0) == 0:
+        return
+    col_defs: list[str] = []
+    col_names: list[str] = []
+    for c in cols:
+        name = str(c["name"])
+        col_names.append(name)
+        ctype = str(c["type"] or "TEXT")
+        if int(c["pk"] or 0) == 1:
+            col_defs.append(f"{name} {ctype} PRIMARY KEY")
+        elif name == "profile_id":
+            col_defs.append("profile_id INTEGER")
+        else:
+            nn = " NOT NULL" if int(c["notnull"] or 0) == 1 else ""
+            dflt = f" DEFAULT {c['dflt_value']}" if c["dflt_value"] is not None else ""
+            col_defs.append(f"{name} {ctype}{nn}{dflt}")
+    joined_defs = ", ".join(col_defs)
+    joined_names = ", ".join(col_names)
+    conn.executescript(
+        f"""
+        CREATE TABLE crm_customers_v9 ({joined_defs});
+        INSERT INTO crm_customers_v9 ({joined_names}) SELECT {joined_names} FROM crm_customers;
+        DROP TABLE crm_customers;
+        ALTER TABLE crm_customers_v9 RENAME TO crm_customers;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_customers_domain_v9
+            ON crm_customers(workspace_id, IFNULL(profile_id, 0), domain)
+            WHERE domain IS NOT NULL AND domain != '';
+        CREATE INDEX IF NOT EXISTS idx_crm_customers_scope
+            ON crm_customers(workspace_id, profile_id, stage);
+        """
+    )
+
+
+def _relax_crm_activities_nullable_profile(conn: sqlite3.Connection) -> None:
+    """兼容旧库升级：若 crm_activities.profile_id 仍有 NOT NULL 约束，重建为可空列以支持无主画像客户写入跟进记录。"""
+    cols = conn.execute("PRAGMA table_info(crm_activities)").fetchall()
+    p_col = next((c for c in cols if c["name"] == "profile_id"), None)
+    if p_col is None or int(p_col["notnull"] or 0) == 0:
+        return
+    col_defs: list[str] = []
+    col_names: list[str] = []
+    for c in cols:
+        name = str(c["name"])
+        col_names.append(name)
+        ctype = str(c["type"] or "TEXT")
+        if int(c["pk"] or 0) == 1:
+            col_defs.append(f"{name} {ctype} PRIMARY KEY")
+        elif name == "profile_id":
+            col_defs.append("profile_id INTEGER")
+        else:
+            nn = " NOT NULL" if int(c["notnull"] or 0) == 1 else ""
+            dflt = f" DEFAULT {c['dflt_value']}" if c["dflt_value"] is not None else ""
+            col_defs.append(f"{name} {ctype}{nn}{dflt}")
+    joined_defs = ", ".join(col_defs)
+    joined_names = ", ".join(col_names)
+    conn.executescript(
+        f"""
+        CREATE TABLE crm_activities_v9 ({joined_defs});
+        INSERT INTO crm_activities_v9 ({joined_names}) SELECT {joined_names} FROM crm_activities;
+        DROP TABLE crm_activities;
+        ALTER TABLE crm_activities_v9 RENAME TO crm_activities;
+        CREATE INDEX IF NOT EXISTS idx_crm_activities_customer
+            ON crm_activities(customer_id, id);
+        """
+    )
+
+
+def _backfill_profile_links(conn: sqlite3.Connection) -> None:
+    """将已有 leads / crm_customers 上的非空 profile_id 幂等同步至关联表与 profile_ids_json。"""
+    stamp = now_iso()
+    cust_rows = conn.execute(
+        "SELECT id, workspace_id, profile_id, profile_ids_json FROM crm_customers WHERE profile_id IS NOT NULL AND profile_id > 0"
+    ).fetchall()
+    for row in cust_rows:
+        cid = int(row["id"])
+        ws = str(row["workspace_id"] or "default")
+        pid = int(row["profile_id"])
+        conn.execute(
+            "INSERT OR IGNORE INTO customer_profile_links (workspace_id, customer_id, profile_id, created_at) VALUES (?, ?, ?, ?)",
+            (ws, cid, pid, stamp),
+        )
+        if not row["profile_ids_json"]:
+            conn.execute("UPDATE crm_customers SET profile_ids_json = ? WHERE id = ?", (dumps([pid]), cid))
+
+    lead_rows = conn.execute(
+        "SELECT id, workspace_id, profile_id, profile_ids_json FROM leads WHERE profile_id IS NOT NULL AND profile_id > 0"
+    ).fetchall()
+    for row in lead_rows:
+        lid = int(row["id"])
+        ws = str(row["workspace_id"] or "default")
+        pid = int(row["profile_id"])
+        conn.execute(
+            "INSERT OR IGNORE INTO lead_profile_links (workspace_id, lead_id, profile_id, created_at) VALUES (?, ?, ?, ?)",
+            (ws, lid, pid, stamp),
+        )
+        if not row["profile_ids_json"]:
+            conn.execute("UPDATE leads SET profile_ids_json = ? WHERE id = ?", (dumps([pid]), lid))
 
 
 def _migrate_legacy_seed_display_name(conn: sqlite3.Connection) -> None:

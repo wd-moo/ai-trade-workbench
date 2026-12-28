@@ -491,7 +491,7 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
 
 
 def _filter_leads(
-    pid: int, run_id: str | None, tier: str | None, channel: str | None, status: str | None
+    pid: int | None, run_id: str | None, tier: str | None, channel: str | None, status: str | None
 ) -> list[dict[str, Any]]:
     items = list_leads(pid)
     if run_id:
@@ -509,23 +509,27 @@ def _filter_leads(
 @router.get("/leads/export")
 def api_leads_export(
     format: str = Query("csv"),
-    profile_id: int | None = None,
+    profile_id: int | str | None = None,
     run_id: str | None = None,
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
 ):
-    pid = _optional_profile_id(profile_id)
-    items: list[dict[str, Any]] = []
-    if pid is not None:
-        scoped_run_id, _ = _resolve_run_scope(pid, run_id or "all")
-        items = _filter_leads(pid, scoped_run_id, tier, channel, status)
+    if isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}:
+        scoped_run_id = None if (not run_id or run_id == "all") else run_id
+        items = _filter_leads(None, scoped_run_id, tier, channel, status)
+    else:
+        pid = _optional_profile_id(int(profile_id) if profile_id not in (None, "") else None)
+        items = []
+        if pid is not None:
+            scoped_run_id, _ = _resolve_run_scope(pid, run_id or "all")
+            items = _filter_leads(pid, scoped_run_id, tier, channel, status)
     return export_response(format, "haiyu-leads", CUSTOMER_HEADERS, [lead_export_row(lead) for lead in items])
 
 
 @router.get("/leads")
 def api_leads(
-    profile_id: int | None = None,
+    profile_id: int | str | None = None,
     run_id: str | None = None,
     tier: str | None = None,
     channel: str | None = None,
@@ -535,7 +539,23 @@ def api_leads(
     multi_source_verified: bool | None = None,
     low_completeness: bool | None = None,
 ) -> dict[str, Any]:
-    pid = _optional_profile_id(profile_id)
+    if isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}:
+        scoped_run_id = None if (not run_id or run_id == "all") else run_id
+        items = _filter_leads(None, scoped_run_id, tier, channel, status)
+        items = filter_items_by_dedup_query(
+            items,
+            hide_existing=hide_existing,
+            dedup_status=dedup_status,
+            multi_source_verified=multi_source_verified,
+            low_completeness=low_completeness,
+        )
+        return {
+            "items": items,
+            "stats": collect_stats(0, workflow_run_id=scoped_run_id),
+            "run_scope": "run" if scoped_run_id else "all",
+            "needs_profile": len(list_profiles()) == 0,
+        }
+    pid = _optional_profile_id(int(profile_id) if profile_id not in (None, "") else None)
     if pid is None:
         return {"items": [], "stats": dict(EMPTY_STATS), "run_scope": "all", "needs_profile": True}
     scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")

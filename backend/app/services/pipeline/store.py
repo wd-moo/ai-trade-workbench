@@ -6,33 +6,65 @@ from typing import Any
 
 from ...db import dumps, get_conn, loads, row_to_dict
 from ...timeutil import now_iso
+from ..profile_links import (
+    get_profile_name_map,
+    load_lead_links_map,
+    merge_profile_ids,
+    resolve_record_profiles,
+    safe_optional_profile_id,
+    sync_lead_profile_links,
+)
 from .channels import channel_label, normalize_channel
 from .textutil import normalize_domain, normalize_name
 
 
 def list_leads(profile_id: int | None = None, workspace_id: str = "default") -> list[dict[str, Any]]:
-    sql = "SELECT * FROM leads WHERE workspace_id = ?"
-    params: list[Any] = [workspace_id]
-    if profile_id:
-        sql += " AND profile_id = ?"
-        params.append(profile_id)
-    sql += " ORDER BY id ASC"
+    wanted_pid = safe_optional_profile_id(profile_id)
     with get_conn() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return [serialize_lead(row_to_dict(r) or {}) for r in rows]
+        rows = conn.execute(
+            "SELECT * FROM leads WHERE workspace_id = ? ORDER BY id ASC",
+            (workspace_id,),
+        ).fetchall()
+        links_map = load_lead_links_map(conn, workspace_id=workspace_id)
+        name_map = get_profile_name_map(conn)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        raw = row_to_dict(r) or {}
+        lid = int(raw.get("id") or 0)
+        item = serialize_lead(raw, table_links=links_map.get(lid), name_map=name_map)
+        if wanted_pid is not None and wanted_pid not in (item.get("profile_ids") or []):
+            continue
+        out.append(item)
+    return out
 
 
 def get_lead(lead_id: int) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
-    data = row_to_dict(row)
-    return serialize_lead(data) if data else None
+        data = row_to_dict(row)
+        if not data:
+            return None
+        ws = str(data.get("workspace_id") or "default")
+        links = load_lead_links_map(conn, workspace_id=ws, lead_id=int(lead_id)).get(int(lead_id))
+        name_map = get_profile_name_map(conn)
+    return serialize_lead(data, table_links=links, name_map=name_map)
 
 
-def serialize_lead(data: dict[str, Any]) -> dict[str, Any]:
+def serialize_lead(
+    data: dict[str, Any],
+    *,
+    table_links: list[int] | None = None,
+    name_map: dict[int, str] | None = None,
+) -> dict[str, Any]:
     from ..crm.dedup import compute_low_completeness
 
     item = dict(data)
+    if name_map is None:
+        name_map = get_profile_name_map()
+    primary_pid, pids, pnames = resolve_record_profiles(item, table_links=table_links, name_map=name_map)
+    item["profile_id"] = primary_pid
+    item["profile_ids"] = pids
+    item["profile_names"] = pnames
     item["contacts"] = list_contacts(int(item["id"])) if item.get("id") else []
     item["research"] = get_research(int(item["id"])) if item.get("id") else None
     item["drafts"] = list_drafts(int(item["id"])) if item.get("id") else []
@@ -77,29 +109,39 @@ def _source_note(lead_id: int) -> str:
     return str(row["source_name"] or row["source_url"] or "")
 
 
-def find_duplicate(profile_id: int, domain: str, normalized_name: str) -> dict[str, Any] | None:
+def find_duplicate(profile_id: int | None, domain: str, normalized_name: str) -> dict[str, Any] | None:
+    wanted_pid = safe_optional_profile_id(profile_id)
     with get_conn() as conn:
         if domain:
-            row = conn.execute(
-                "SELECT * FROM leads WHERE profile_id = ? AND domain = ? LIMIT 1",
-                (profile_id, domain),
-            ).fetchone()
+            if wanted_pid is not None:
+                row = conn.execute(
+                    "SELECT * FROM leads WHERE profile_id = ? AND domain = ? LIMIT 1",
+                    (wanted_pid, domain),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM leads WHERE domain = ? LIMIT 1", (domain,)).fetchone()
             if row:
                 return row_to_dict(row)
         if normalized_name:
-            row = conn.execute(
-                "SELECT * FROM leads WHERE profile_id = ? AND normalized_name = ? LIMIT 1",
-                (profile_id, normalized_name),
-            ).fetchone()
+            if wanted_pid is not None:
+                row = conn.execute(
+                    "SELECT * FROM leads WHERE profile_id = ? AND normalized_name = ? LIMIT 1",
+                    (wanted_pid, normalized_name),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM leads WHERE normalized_name = ? LIMIT 1", (normalized_name,)).fetchone()
             if row:
                 return row_to_dict(row)
     return None
 
 
-def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str | None = None) -> dict[str, Any]:
+def insert_lead(profile_id: int | None, payload: dict[str, Any], workflow_run_id: str | None = None) -> dict[str, Any]:
     from ..crm.dedup import compute_low_completeness
 
     stamp = now_iso()
+    eff_pid = safe_optional_profile_id(profile_id)
+    pids = merge_profile_ids(eff_pid, payload.get("profile_ids"), payload.get("profile_ids_json"))
+    primary_pid = eff_pid if eff_pid is not None else (pids[0] if pids else None)
     website = (payload.get("website") or "").strip()
     domain = normalize_domain(payload.get("domain") or website)
     name = (payload.get("company_name") or domain or "未命名公司").strip()
@@ -126,17 +168,18 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
         cur = conn.execute(
             """
             INSERT INTO leads (
-                profile_id, company_name, normalized_name, domain, website, country, buyer_type,
+                profile_id, profile_ids_json, company_name, normalized_name, domain, website, country, buyer_type,
                 product_keywords, source_count, exclusion_flag, status, notes,
                 workspace_id, pipeline_status, workflow_run_id, last_completed_stage,
                 acquisition_channel, phone, city, address, rating, contact_name,
                 social_links_json, extra_contacts_json, sources_json, dedup_status,
                 enriched_fields_json, multi_source_verified, low_completeness, matched_customer_id,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                profile_id,
+                primary_pid,
+                dumps(pids),
                 name,
                 normalize_name(name),
                 domain,
@@ -166,6 +209,8 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
             ),
         )
         lead_id = int(cur.lastrowid)
+        if pids:
+            sync_lead_profile_links(conn, lead_id, pids, workspace_id="default")
         if email:
             conn.execute(
                 """
@@ -199,7 +244,11 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
 
 
 def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
+    add_pids_raw = fields.pop("add_profile_ids", None)
+    explicit_pids_raw = fields.pop("profile_ids", None)
     allowed = {
+        "profile_id",
+        "profile_ids_json",
         "company_name",
         "normalized_name",
         "domain",
@@ -248,6 +297,7 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "matched_customer_id",
     }
     json_fields = {
+        "profile_ids_json",
         "demand_hits_json",
         "supply_hits_json",
         "role_evidence_json",
@@ -265,6 +315,23 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "sources",
         "enriched_fields",
     }
+    extra_links_to_sync: list[int] = []
+    extra_ws = "default"
+    if add_pids_raw is not None or explicit_pids_raw is not None:
+        current = get_lead(lead_id)
+        if current is not None:
+            extra_ws = str(current.get("workspace_id") or "default")
+            merged_pids = merge_profile_ids(
+                current.get("profile_id"),
+                current.get("profile_ids"),
+                explicit_pids_raw,
+                add_pids_raw,
+            )
+            fields["profile_ids_json"] = merged_pids
+            if current.get("profile_id") is None and merged_pids and "profile_id" not in fields:
+                fields["profile_id"] = merged_pids[0]
+            extra_links_to_sync = merged_pids
+
     sets = []
     values: list[Any] = []
     for key, value in fields.items():
@@ -284,15 +351,18 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
             value = dumps(value if value is not None else [])
         sets.append(f"{mapped} = ?")
         values.append(value)
-    if not sets:
+    if not sets and not extra_links_to_sync:
         lead = get_lead(lead_id)
         assert lead is not None
         return lead
-    sets.append("updated_at = ?")
-    values.append(now_iso())
-    values.append(lead_id)
     with get_conn() as conn:
-        conn.execute(f"UPDATE leads SET {', '.join(sets)} WHERE id = ?", values)
+        if sets:
+            sets.append("updated_at = ?")
+            values.append(now_iso())
+            values.append(lead_id)
+            conn.execute(f"UPDATE leads SET {', '.join(sets)} WHERE id = ?", values)
+        if extra_links_to_sync:
+            sync_lead_profile_links(conn, lead_id, extra_links_to_sync, workspace_id=extra_ws)
     lead = get_lead(lead_id)
     assert lead is not None
     return lead

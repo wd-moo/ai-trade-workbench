@@ -6,6 +6,7 @@ from typing import Any
 
 from ..db import dumps, get_conn, loads, row_to_dict
 from ..timeutil import now_iso, today_iso
+from .profile_links import compute_all_profile_counts, detach_deleted_profile
 
 JSON_FIELDS = {
     "product_lines_json": "product_lines",
@@ -71,7 +72,7 @@ def empty_profile_payload() -> dict[str, Any]:
     }
 
 
-def serialize_profile(row: dict[str, Any]) -> dict[str, Any]:
+def serialize_profile(row: dict[str, Any], *, link_counts: dict[str, int] | None = None) -> dict[str, Any]:
     data = dict(row)
     for db_key, api_key in JSON_FIELDS.items():
         default: Any = {} if api_key in {"keywords", "exclusion_rules", "extra"} else []
@@ -91,11 +92,22 @@ def serialize_profile(row: dict[str, Any]) -> dict[str, Any]:
     data["pending_tags"] = collect_pending_tags(data)
     data["completeness"] = profile_completeness(data)
     data["display_label"] = profile_display_label(data)
+    counts = link_counts
+    if counts is None and data.get("id"):
+        counts = compute_all_profile_counts().get(int(data["id"]))
+    c_cnt = int((counts or {}).get("customer_count") or 0)
+    l_cnt = int((counts or {}).get("lead_count") or 0)
+    total_cnt = int((counts or {}).get("linked_lead_count") or 0)
+    data["customer_count"] = c_cnt
+    data["lead_count"] = l_cnt
+    data["linked_lead_count"] = total_cnt
+    data["linked_customer_count"] = total_cnt
+    data["associated_leads_count"] = total_cnt
     return data
 
 
 def profile_display_label(profile: dict[str, Any]) -> str:
-    name = str(profile.get("name") or "").strip() or "未命名品类"
+    name = str(profile.get("name") or "").strip() or "未命名客户画像"
     company = str(profile.get("company_name") or "").strip()
     if company:
         return f"{name} · {company}"
@@ -261,7 +273,14 @@ def list_profiles() -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM product_profiles ORDER BY updated_at DESC, id DESC"
         ).fetchall()
-    return [serialize_profile(row_to_dict(r) or {}) for r in rows]
+    counts_map = compute_all_profile_counts()
+    return [
+        serialize_profile(
+            row_to_dict(r) or {},
+            link_counts=counts_map.get(int(r["id"]), {"customer_count": 0, "lead_count": 0, "linked_lead_count": 0}),
+        )
+        for r in rows
+    ]
 
 
 def get_profile(profile_id: int) -> dict[str, Any] | None:
@@ -270,7 +289,13 @@ def get_profile(profile_id: int) -> dict[str, Any] | None:
             "SELECT * FROM product_profiles WHERE id = ?", (profile_id,)
         ).fetchone()
     data = row_to_dict(row)
-    return serialize_profile(data) if data else None
+    if not data:
+        return None
+    counts = compute_all_profile_counts().get(
+        int(profile_id),
+        {"customer_count": 0, "lead_count": 0, "linked_lead_count": 0},
+    )
+    return serialize_profile(data, link_counts=counts)
 
 
 def _normalize_profile_urls(data: dict[str, Any]) -> None:
@@ -463,6 +488,7 @@ def delete_profile(profile_id: int) -> None:
 
     mark_seed_initialized_for_profile(current)
     with get_conn() as conn:
+        detach_deleted_profile(conn, profile_id)
         cur = conn.execute("DELETE FROM product_profiles WHERE id = ?", (profile_id,))
         if cur.rowcount == 0:
             raise KeyError(profile_id)

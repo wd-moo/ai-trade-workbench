@@ -235,8 +235,11 @@ def test_profile_isolation_and_no_hardcoded_industry_terms(client):
         "Bags Export Desk",
     )
     client.post(f"/api/v1/profiles/{second['id']}/activate")
-    empty = client.get("/api/v1/crm/customers").json()["items"]
+    empty = client.get(f"/api/v1/crm/customers?profile_id={second['id']}").json()["items"]
     assert empty == []
+    all_before = client.get("/api/v1/crm/customers").json()["items"]
+    assert len(all_before) == 1
+    assert all_before[0]["company_name"] == "Peak Drinkware Buyer"
     samples = client.get("/api/v1/crm/samples").json()["items"]
     assert samples == []
     client.post(
@@ -244,9 +247,11 @@ def test_profile_isolation_and_no_hardcoded_industry_terms(client):
         json={"company_name": "Metro Bags Buyer", "website": "https://metro-bags.test"},
     )
     client.post(f"/api/v1/profiles/{first['id']}/activate")
-    back = client.get("/api/v1/crm/customers").json()["items"]
+    back = client.get(f"/api/v1/crm/customers?profile_id={first['id']}").json()["items"]
     assert len(back) == 1
     assert back[0]["company_name"] == "Peak Drinkware Buyer"
+    all_after = client.get("/api/v1/crm/customers").json()["items"]
+    assert {c["company_name"] for c in all_after} == {"Peak Drinkware Buyer", "Metro Bags Buyer"}
     isolated = client.get(f"/api/v1/crm/customers/{customer_a['id']}?profile_id={second['id']}")
     assert isolated.status_code == 404
 

@@ -23,6 +23,7 @@ from ..crm.dedup import (
 from ..crm.importers import search_imported_customs_db
 from ..crm.store import list_customers, update_customer
 from ..jobs import create_contract_job, transition_job
+from ..profile_links import merge_profile_ids, safe_optional_profile_id
 from ..profiles import get_profile
 from ..settings_store import get_public_settings, get_serper_api_key
 from .channels import ChannelConfigError
@@ -307,7 +308,7 @@ def get_latest_run_results(
     rid = str(latest["run_id"])
     r_stats = latest.get("stats") or {}
     touched_ids = {int(x) for x in (r_stats.get("touched_lead_ids") or []) if str(x).isdigit()}
-    all_leads = list_leads(int(latest["profile_id"]) if latest.get("profile_id") else profile_id)
+    all_leads = list_leads(None)
     run_items = [
         lead
         for lead in all_leads
@@ -378,8 +379,15 @@ def import_rows(
     batch_enriched_by_lead: dict[int, list[str]] = {}
 
     custom_noise = set(get_public_settings().get("noise_filter_domains") or [])
-    existing_leads = list_leads(profile_id)
-    existing_customers = list_customers(profile_id)
+    eff_pid = safe_optional_profile_id(profile_id)
+    existing_leads = sorted(
+        list_leads(None),
+        key=lambda x: 0 if (eff_pid and eff_pid in (x.get("profile_ids") or [])) else 1,
+    )
+    existing_customers = sorted(
+        list_customers(None),
+        key=lambda x: 0 if (eff_pid and eff_pid in (x.get("profile_ids") or [])) else 1,
+    )
 
     for raw in rows:
         raw_website = (raw.get("website") or raw.get("url") or "").strip()
@@ -447,7 +455,11 @@ def import_rows(
         cust_multi = False
         if matched_customer is not None:
             c_patch, cust_enriched, _ = build_nondestructive_merge_patch(matched_customer, cand, is_customer=True)
-            updated_cust = update_customer(int(matched_customer["id"]), **c_patch)
+            updated_cust = update_customer(
+                int(matched_customer["id"]),
+                **c_patch,
+                add_profile_ids=merge_profile_ids(eff_pid),
+            )
             cust_multi = bool(updated_cust.get("multi_source_verified"))
             existing_customers = [updated_cust if int(x["id"]) == int(updated_cust["id"]) else x for x in existing_customers]
             matched_customer = updated_cust
@@ -467,6 +479,10 @@ def import_rows(
                 final_status = "merged_enriched" if combined_enriched else l_status
             l_patch["dedup_status"] = final_status
             l_patch["enriched_fields"] = combined_enriched
+            l_patch["add_profile_ids"] = merge_profile_ids(
+                eff_pid,
+                matched_customer.get("profile_ids") if matched_customer else None,
+            )
             if matched_customer is not None:
                 l_patch["matched_customer_id"] = int(matched_customer["id"])
                 if cust_multi:
@@ -506,8 +522,9 @@ def import_rows(
             c_status = "merged_enriched" if cust_enriched else "duplicate_unchanged"
             shadow_sources = list(matched_customer.get("sources") or [cand["source_tag"]])
             lead = insert_lead(
-                profile_id,
+                eff_pid,
                 {
+                    "profile_ids": merge_profile_ids(eff_pid, matched_customer.get("profile_ids")),
                     "company_name": matched_customer.get("company_name") or cand["company_name"],
                     "website": matched_customer.get("website") or cand["website"],
                     "domain": matched_customer.get("domain") or cand["domain"],
@@ -551,8 +568,9 @@ def import_rows(
             continue
 
         lead = insert_lead(
-            profile_id,
+            eff_pid,
             {
+                "profile_ids": merge_profile_ids(eff_pid),
                 "company_name": cand["company_name"] or cand["domain"],
                 "website": cand["website"],
                 "domain": cand["domain"],

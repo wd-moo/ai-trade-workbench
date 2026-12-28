@@ -52,6 +52,7 @@ from ..services.export import CUSTOMER_HEADERS, export_response
 from ..services.pipeline.channels import channel_label, normalize_channel
 from ..services.pipeline.store import get_lead
 from ..services.pipeline.runner import current_profile_id
+from ..services.profile_links import safe_optional_profile_id
 from ..services.profiles import get_profile, list_profiles
 from ..services.settings_store import update_public_settings
 
@@ -161,11 +162,75 @@ def _optional_profile_id(value: int | None = None) -> int | None:
         raise
 
 
+def _resolve_customer_filter_profile_id(
+    profile_id: int | str | None = None,
+    *,
+    scope: str | None = None,
+    default_all: bool = True,
+) -> tuple[int | None, str]:
+    """解析客户列表/概览的客户画像筛选范围：
+    - profile_id 为 'all' / '0' / 0 或 scope='all' -> (None, 'all') 返回全部客户画像下的客户（兼容历史空 profile_id）
+    - scope='current' 且未显式指定 profile_id -> (_optional_profile_id(None), 'current') 向后兼容按当前激活画像查询
+    - profile_id 为具体正整数 -> 校验存在后返回 (pid, 'profile')
+    - 未传 profile_id 且 default_all=True -> (None, 'all') 默认返回全部客户画像下的客户（按最近更新排序）
+    """
+    sc = (scope or "").strip().lower()
+    if isinstance(profile_id, str):
+        raw = profile_id.strip().lower()
+        if not raw or raw in {"all", "*", "0", "any"}:
+            if sc == "current" and not raw:
+                return _optional_profile_id(None), "current"
+            return None, "all"
+        pid_val = safe_optional_profile_id(raw)
+        if pid_val is None:
+            raise HTTPException(status_code=400, detail="profile_id 必须是正整数或 all")
+        if get_profile(pid_val) is None:
+            raise HTTPException(status_code=404, detail="档案不存在")
+        return pid_val, "profile"
+
+    if profile_id is not None:
+        if int(profile_id) <= 0:
+            return None, "all"
+        pid_val = int(profile_id)
+        if get_profile(pid_val) is None:
+            raise HTTPException(status_code=404, detail="档案不存在")
+        return pid_val, "profile"
+
+    if sc == "all":
+        return None, "all"
+    if sc == "current" or not default_all:
+        return _optional_profile_id(None), "current"
+    return None, "all"
+
+
 def _current_write_profile_id(explicit: int | None = None) -> int:
     current = _profile_id(None)
     if explicit is not None and int(explicit) != int(current):
         raise HTTPException(status_code=400, detail="profile_id 与当前档案不一致")
     return current
+
+
+def _resolve_customer_mutation_profile_id(explicit: int | str | None = None) -> int | None:
+    """单条客户详情/修改/推进阶段/写纪要的 profile_id 解析：
+    显式传入正整数时按该画像校验隔离；未传或传 all 时不强制拦截多画像/历史无画像客户。
+    """
+    if explicit is None:
+        return None
+    if isinstance(explicit, str):
+        raw = explicit.strip().lower()
+        if not raw or raw in {"all", "*", "0"}:
+            return None
+        pid_val = safe_optional_profile_id(raw)
+        if pid_val is None:
+            raise HTTPException(status_code=400, detail="profile_id 必须是正整数")
+        if get_profile(pid_val) is None:
+            raise HTTPException(status_code=404, detail="档案不存在")
+        return pid_val
+    if int(explicit) <= 0:
+        return None
+    if get_profile(int(explicit)) is None:
+        raise HTTPException(status_code=404, detail="档案不存在")
+    return int(explicit)
 
 
 def _enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -188,17 +253,20 @@ def _public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @router.get("/overview")
 def api_crm_overview(
-    profile_id: int | None = None,
+    profile_id: int | str | None = None,
+    scope: str | None = None,
     channel: str | None = None,
     hide_existing: bool = False,
     dedup_status: str | None = None,
     multi_source_verified: bool | None = None,
     low_completeness: bool | None = None,
 ) -> dict[str, Any]:
-    pid = _optional_profile_id(profile_id)
-    if pid is None:
-        return empty_overview()
+    pid, resolved_scope = _resolve_customer_filter_profile_id(profile_id, scope=scope, default_all=True)
     data = overview(pid)
+    if pid is None and not data.get("profile"):
+        active_pid = _optional_profile_id(None)
+        if active_pid is not None:
+            data["profile"] = get_profile(active_pid)
     enriched = _enrich_customers(data.get("customers") or [])
     if channel:
         wanted = normalize_channel(channel)
@@ -211,6 +279,9 @@ def api_crm_overview(
         low_completeness=low_completeness,
     )
     data["customers"] = _public(enriched)
+    data["profile_scope"] = resolved_scope
+    data["selected_profile_id"] = pid
+    data["needs_profile"] = len(list_profiles()) == 0
     return data
 
 
@@ -306,23 +377,24 @@ async def api_import_customers_directory(
 
 
 @router.post("/import-leads")
-def api_import_leads(profile_id: int | None = None) -> dict[str, Any]:
-    return import_eligible_leads(_profile_id(profile_id))
+def api_import_leads(profile_id: int | str | None = None, include_all: bool = False) -> dict[str, Any]:
+    if isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}:
+        return import_eligible_leads(None, include_all=include_all)
+    eff_pid = _optional_profile_id(int(profile_id) if profile_id not in (None, "") else None)
+    return import_eligible_leads(eff_pid, include_all=include_all)
 
 
 @router.get("/customers")
 def api_list_customers(
-    profile_id: int | None = None,
+    profile_id: int | str | None = None,
+    scope: str | None = None,
     channel: str | None = None,
     hide_existing: bool = False,
     dedup_status: str | None = None,
     multi_source_verified: bool | None = None,
     low_completeness: bool | None = None,
 ) -> dict[str, Any]:
-    pid = _optional_profile_id(profile_id)
-    if pid is None:
-        empty = empty_overview()
-        return {"items": [], "funnel": empty["funnel"], "auto_send": False, "needs_profile": True}
+    pid, resolved_scope = _resolve_customer_filter_profile_id(profile_id, scope=scope, default_all=True)
     data = overview(pid)
     enriched = _enrich_customers(data.get("customers") or [])
     if channel:
@@ -336,21 +408,29 @@ def api_list_customers(
         low_completeness=low_completeness,
     )
     data["customers"] = _public(enriched)
-    return {"items": data["customers"], "funnel": data["funnel"], "auto_send": False}
+    return {
+        "items": data["customers"],
+        "funnel": data["funnel"],
+        "profile_scope": resolved_scope,
+        "selected_profile_id": pid,
+        "needs_profile": len(list_profiles()) == 0,
+        "auto_send": False,
+    }
 
 
 @router.get("/customers/export")
 def api_export_customers(
     format: str = Query("csv"),
-    profile_id: int | None = None,
+    profile_id: int | str | None = None,
+    scope: str | None = None,
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
     stage: str | None = None,
     run_id: str | None = None,
 ):
-    pid = _optional_profile_id(profile_id)
-    items = _enrich_customers(overview(pid).get("customers") or []) if pid is not None else []
+    pid, _ = _resolve_customer_filter_profile_id(profile_id, scope=scope, default_all=True)
+    items = _enrich_customers(overview(pid).get("customers") or [])
     wanted_stage = stage or status
     rows = []
     for item in items:
@@ -392,24 +472,28 @@ def api_create_customer(payload: CustomerCreate) -> dict[str, Any]:
 
 
 @router.get("/customers/{customer_id}")
-def api_customer_detail(customer_id: int, profile_id: int | None = None) -> dict[str, Any]:
+def api_customer_detail(customer_id: int, profile_id: int | str | None = None) -> dict[str, Any]:
     try:
-        return customer_detail(customer_id, _profile_id(profile_id))
+        return customer_detail(customer_id, _resolve_customer_mutation_profile_id(profile_id))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.patch("/customers/{customer_id}")
-def api_patch_customer(customer_id: int, payload: CustomerPatch, profile_id: int | None = None) -> dict[str, Any]:
+def api_patch_customer(customer_id: int, payload: CustomerPatch, profile_id: int | str | None = None) -> dict[str, Any]:
     try:
-        return patch_customer(customer_id, _profile_id(profile_id), payload.model_dump(exclude_unset=True))
+        return patch_customer(
+            customer_id,
+            _resolve_customer_mutation_profile_id(profile_id),
+            payload.model_dump(exclude_unset=True),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/customers/{customer_id}/stage")
-def api_change_stage(customer_id: int, payload: StageChange, profile_id: int | None = None) -> dict[str, Any]:
-    pid = _profile_id(profile_id)
+def api_change_stage(customer_id: int, payload: StageChange, profile_id: int | str | None = None) -> dict[str, Any]:
+    pid = _resolve_customer_mutation_profile_id(profile_id)
     try:
         if payload.advance:
             return advance_stage(customer_id, pid)
@@ -428,9 +512,9 @@ def api_change_stage(customer_id: int, payload: StageChange, profile_id: int | N
 
 
 @router.post("/customers/{customer_id}/notes")
-def api_add_note(customer_id: int, payload: NoteCreate, profile_id: int | None = None) -> dict[str, Any]:
+def api_add_note(customer_id: int, payload: NoteCreate, profile_id: int | str | None = None) -> dict[str, Any]:
     try:
-        return add_note(customer_id, _profile_id(profile_id), payload.content)
+        return add_note(customer_id, _resolve_customer_mutation_profile_id(profile_id), payload.content)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
