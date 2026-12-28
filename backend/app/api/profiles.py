@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..services.profile_skill import run_profile_assistant_chat
 from ..services.profiles import (
     create_profile,
     delete_profile,
@@ -54,6 +55,16 @@ class SeedImportRequest(BaseModel):
     overwrite: bool = True
 
 
+class ProfileAssistantChatRequest(BaseModel):
+    session_id: str | None = None
+    message: str | None = None
+    messages: list[dict[str, Any]] | None = None
+    current_profile: dict[str, Any] | None = None
+    draft_profile: dict[str, Any] | None = None
+    profile_id: int | None = None
+    mode: str | None = None
+
+
 @router.get("")
 def api_list_profiles() -> dict[str, Any]:
     items = list_profiles()
@@ -86,6 +97,22 @@ def api_import_tumbler(body: SeedImportRequest | None = None) -> dict[str, Any]:
     try:
         return import_tumbler_seed(overwrite=overwrite)
     except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/ai-assistant/chat")
+def api_profile_ai_assistant_chat(payload: ProfileAssistantChatRequest) -> dict[str, Any]:
+    current = payload.current_profile if payload.current_profile is not None else payload.draft_profile
+    try:
+        return run_profile_assistant_chat(
+            session_id=payload.session_id,
+            message=payload.message,
+            messages=payload.messages,
+            current_profile=current,
+            profile_id=payload.profile_id,
+            mode=payload.mode,
+        )
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 SERPER_ALLOWED_HOST = "google.serper.dev"
 SERPER_SEARCH_URL = "https://google.serper.dev/search"
 SERPER_MAPS_URL = "https://google.serper.dev/maps"
+OVERPASS_ALLOWED_HOST = "overpass-api.de"
+OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
 DEFAULT_SEARCH_TIMEOUT = 12.0
 
 SKIP_HOSTS = DIRECTORY_HOSTS | PLATFORM_HOSTS | {
@@ -295,6 +297,141 @@ def parse_bing_results(html: str, limit: int = 8) -> list[dict[str, Any]]:
                 "source_type": "public_search",
                 "source_name": "Bing Public HTML",
                 "notes": "Bing 公开搜索结果",
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
+# ---------- OpenStreetMap Overpass 公共商业 POI 免费通道 ----------
+
+
+def _assert_fixed_overpass_url(endpoint: str) -> None:
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https" or parsed.hostname != OVERPASS_ALLOWED_HOST or parsed.port not in (None, 443):
+        raise SearchProviderError("非法的 Overpass 接口地址，已被 SSRF 安全策略拦截")
+    if endpoint != OVERPASS_API_URL:
+        raise SearchProviderError("不允许访问未注册的 Overpass 路径")
+
+
+def build_overpass_ql(keyword: str, country: str = "", limit: int = 12) -> str:
+    safe_kw = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff\s\-]', " ", (keyword or "")).strip()[:60]
+    tokens = [t for t in safe_kw.split() if len(t) >= 2][:3]
+    pattern = "|".join(re.escape(t) for t in tokens) or "pool|outdoor|wholesale"
+    capped = max(1, min(int(limit or 10), 40))
+    safe_country = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff\s\-]', "", (country or "")).strip()[:40]
+    if safe_country:
+        return (
+            f'[out:json][timeout:12];'
+            f'area["name:en"="{safe_country}"]->.searchArea;'
+            f'('
+            f'nwr["name"~"{pattern}",i]["shop"](area.searchArea);'
+            f'nwr["name"~"{pattern}",i]["office"](area.searchArea);'
+            f'nwr["name"~"{pattern}",i]["craft"](area.searchArea);'
+            f');'
+            f'out center {capped};'
+        )
+    return (
+        f'[out:json][timeout:12];'
+        f'('
+        f'nwr["name"~"{pattern}",i]["shop"]["website"];'
+        f'nwr["name"~"{pattern}",i]["office"]["website"];'
+        f'nwr["name"~"{pattern}",i]["industrial"]["website"];'
+        f');'
+        f'out center {capped};'
+    )
+
+
+def search_osm_overpass(
+    query: str,
+    *,
+    country: str = "",
+    limit: int = 10,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """调用固定官方 HTTPS 接口 https://overpass-api.de/api/interpreter 检索商业 POI。"""
+    _assert_fixed_overpass_url(OVERPASS_API_URL)
+    ql = build_overpass_ql(query, country=country, limit=limit)
+    headers = {
+        "User-Agent": "HaiyuWorkbench/0.2 (B2B POI discovery)",
+        "Accept": "application/json",
+    }
+    client_timeout = httpx.Timeout(timeout, connect=min(5.0, timeout))
+    try:
+        with httpx.Client(follow_redirects=False, timeout=client_timeout, headers=headers) as client:
+            response = client.post(OVERPASS_API_URL, data={"data": ql})
+    except httpx.TimeoutException as exc:
+        logger.warning("OSM Overpass 请求超时")
+        raise SearchProviderError("OpenStreetMap Overpass 检索超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        logger.warning("OSM Overpass 网络异常 err=%s", exc.__class__.__name__)
+        raise SearchProviderError("OpenStreetMap Overpass 网络连接失败") from exc
+
+    if 300 <= response.status_code < 400:
+        raise SearchProviderError("Overpass 接口返回重定向响应，已按防 SSRF 策略中止")
+    if response.status_code >= 400:
+        raise SearchProviderError(f"Overpass 接口返回异常状态（HTTP {response.status_code}）")
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise SearchProviderError("Overpass 接口返回了非 JSON 响应") from exc
+    if not isinstance(data, dict):
+        return []
+    return parse_overpass_elements(data, fallback_country=country, limit=limit)
+
+
+def parse_overpass_elements(
+    data: dict[str, Any],
+    *,
+    fallback_country: str = "",
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for el in data.get("elements") or []:
+        if not isinstance(el, dict):
+            continue
+        tags = el.get("tags")
+        if not isinstance(tags, dict):
+            continue
+        name = str(tags.get("name") or tags.get("brand") or tags.get("operator") or "").strip()
+        raw_site = str(tags.get("website") or tags.get("contact:website") or tags.get("url") or "").strip()
+        phone = str(tags.get("phone") or tags.get("contact:phone") or "").strip()
+        email = str(tags.get("email") or tags.get("contact:email") or "").strip()
+        city = str(tags.get("addr:city") or "").strip()
+        country_val = str(tags.get("addr:country") or fallback_country or "").strip()
+        street = " ".join(
+            p for p in (str(tags.get("addr:housenumber") or "").strip(), str(tags.get("addr:street") or "").strip()) if p
+        )
+        address = ", ".join(p for p in (street, city, country_val) if p)
+
+        domain = normalize_domain(raw_site) if raw_site else ""
+        if domain and _is_skipped_domain(domain):
+            domain = ""
+        website = f"https://{domain}/" if domain else ""
+        if not name and not domain:
+            continue
+        dedup_key = domain or f"osm:{normalize_name(name)}:{city.lower()}:{country_val.lower()}"
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        poi_kind = str(tags.get("shop") or tags.get("office") or tags.get("industrial") or tags.get("craft") or "POI")
+        items.append(
+            {
+                "company_name": name or domain,
+                "website": website,
+                "domain": domain,
+                "phone": phone,
+                "email": email,
+                "city": city,
+                "country": country_val,
+                "address": address,
+                "acquisition_channel": "osm_overpass",
+                "source_type": "osm_overpass",
+                "source_name": "OpenStreetMap Overpass",
+                "notes": f"OSM {poi_kind} · {address}".strip(" ·")[:300],
             }
         )
         if len(items) >= limit:

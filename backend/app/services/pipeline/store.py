@@ -30,6 +30,8 @@ def get_lead(lead_id: int) -> dict[str, Any] | None:
 
 
 def serialize_lead(data: dict[str, Any]) -> dict[str, Any]:
+    from ..crm.dedup import compute_low_completeness
+
     item = dict(data)
     item["contacts"] = list_contacts(int(item["id"])) if item.get("id") else []
     item["research"] = get_research(int(item["id"])) if item.get("id") else None
@@ -38,9 +40,28 @@ def serialize_lead(data: dict[str, Any]) -> dict[str, Any]:
     item["demand_hits"] = loads(item.get("demand_hits_json"), [])
     item["supply_hits"] = loads(item.get("supply_hits_json"), [])
     item["role_evidence"] = loads(item.get("role_evidence_json"), [])
+    item["social_links"] = loads(item.get("social_links_json"), [])
+    item["extra_contacts"] = loads(item.get("extra_contacts_json"), [])
+    item["enriched_fields"] = loads(item.get("enriched_fields_json"), [])
     channel = normalize_channel(item.get("acquisition_channel"))
     item["acquisition_channel"] = channel
     item["acquisition_channel_label"] = channel_label(channel)
+    raw_sources = loads(item.get("sources_json"), [])
+    if not raw_sources and channel and channel != "unknown":
+        raw_sources = [channel]
+    item["sources"] = raw_sources
+    item["dedup_status"] = item.get("dedup_status") or "new"
+    item["multi_source_verified"] = bool(item.get("multi_source_verified") or len(raw_sources) >= 2)
+    if item.get("low_completeness") is None:
+        item["low_completeness"] = compute_low_completeness(
+            website=item.get("website"),
+            domain=item.get("domain"),
+            phone=item.get("phone"),
+            contacts=item["contacts"],
+            extra_contacts=item["extra_contacts"],
+        )
+    else:
+        item["low_completeness"] = bool(item.get("low_completeness"))
     item["source_note"] = _source_note(int(item["id"])) if item.get("id") else ""
     return item
 
@@ -76,10 +97,31 @@ def find_duplicate(profile_id: int, domain: str, normalized_name: str) -> dict[s
 
 
 def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str | None = None) -> dict[str, Any]:
+    from ..crm.dedup import compute_low_completeness
+
     stamp = now_iso()
     website = (payload.get("website") or "").strip()
     domain = normalize_domain(payload.get("domain") or website)
     name = (payload.get("company_name") or domain or "未命名公司").strip()
+    channel = normalize_channel(payload.get("acquisition_channel") or payload.get("source_type"))
+    source_tag = str(payload.get("source_tag") or payload.get("acquisition_channel") or channel).strip() or channel
+    sources = list(payload.get("sources") or ([source_tag] if source_tag != "unknown" else []))
+    social_links = list(payload.get("social_links") or [])
+    extra_contacts = list(payload.get("extra_contacts") or [])
+    enriched_fields = list(payload.get("enriched_fields") or [])
+    phone = (payload.get("phone") or "").strip()
+    email = (payload.get("email") or "").strip()
+    low_comp = payload.get("low_completeness")
+    if low_comp is None:
+        low_comp = compute_low_completeness(
+            website=website,
+            domain=domain,
+            phone=phone,
+            email=email,
+            extra_contacts=extra_contacts,
+        )
+    multi_verified = bool(payload.get("multi_source_verified") or len(sources) >= 2)
+    dedup_status = str(payload.get("dedup_status") or "new")
     with get_conn() as conn:
         cur = conn.execute(
             """
@@ -87,8 +129,11 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
                 profile_id, company_name, normalized_name, domain, website, country, buyer_type,
                 product_keywords, source_count, exclusion_flag, status, notes,
                 workspace_id, pipeline_status, workflow_run_id, last_completed_stage,
-                acquisition_channel, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?)
+                acquisition_channel, phone, city, address, rating, contact_name,
+                social_links_json, extra_contacts_json, sources_json, dedup_status,
+                enriched_fields_json, multi_source_verified, low_completeness, matched_customer_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 profile_id,
@@ -99,14 +144,38 @@ def insert_lead(profile_id: int, payload: dict[str, Any], workflow_run_id: str |
                 payload.get("country") or infer_country(domain),
                 payload.get("buyer_type") or "unknown",
                 payload.get("product_keywords") or "",
+                max(1, len(sources)),
                 payload.get("notes") or "",
                 workflow_run_id,
-                normalize_channel(payload.get("acquisition_channel") or payload.get("source_type")),
+                channel,
+                phone,
+                payload.get("city") or "",
+                payload.get("address") or "",
+                payload.get("rating"),
+                payload.get("contact_name") or "",
+                dumps(social_links),
+                dumps(extra_contacts),
+                dumps(sources),
+                dedup_status,
+                dumps(enriched_fields),
+                1 if multi_verified else 0,
+                1 if low_comp else 0,
+                payload.get("matched_customer_id"),
                 stamp,
                 stamp,
             ),
         )
         lead_id = int(cur.lastrowid)
+        if email:
+            conn.execute(
+                """
+                INSERT INTO contacts (
+                    lead_id, full_name, title, email, is_generic, syntax_ok, mx_status,
+                    verify_status, verify_reason, verified_at, created_at, workspace_id
+                ) VALUES (?, ?, '导入邮箱', ?, 0, 1, 'unchecked', 'pending_mx', '待校验', ?, ?, 'default')
+                """,
+                (lead_id, payload.get("contact_name") or "", email, stamp, stamp),
+            )
         conn.execute(
             """
             INSERT INTO source_records (
@@ -163,6 +232,20 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "veto_reason",
         "role_reason",
         "acquisition_channel",
+        "source_count",
+        "phone",
+        "city",
+        "address",
+        "rating",
+        "contact_name",
+        "social_links_json",
+        "extra_contacts_json",
+        "sources_json",
+        "dedup_status",
+        "enriched_fields_json",
+        "multi_source_verified",
+        "low_completeness",
+        "matched_customer_id",
     }
     json_fields = {
         "demand_hits_json",
@@ -173,6 +256,14 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "supply_hits",
         "role_evidence",
         "pages",
+        "social_links_json",
+        "extra_contacts_json",
+        "sources_json",
+        "enriched_fields_json",
+        "social_links",
+        "extra_contacts",
+        "sources",
+        "enriched_fields",
     }
     sets = []
     values: list[Any] = []
@@ -182,6 +273,10 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
             "supply_hits": "supply_hits_json",
             "role_evidence": "role_evidence_json",
             "pages": "pages_json",
+            "social_links": "social_links_json",
+            "extra_contacts": "extra_contacts_json",
+            "sources": "sources_json",
+            "enriched_fields": "enriched_fields_json",
         }.get(key, key)
         if mapped not in allowed:
             continue

@@ -18,12 +18,21 @@ from typing import Any
 from ..export import safe_cell
 from ..pipeline.safe_url import UnsafeURL, normalize_public_website
 from ..pipeline.textutil import normalize_domain, normalize_name
+from .dedup import (
+    build_nondestructive_merge_patch,
+    check_suppression_hit,
+    find_matching_record,
+    normalize_company_key,
+    normalize_location_token,
+    prepare_candidate,
+)
 from .store import (
     WORKSPACE_ID,
     add_activity,
     find_customer_by_domain,
     find_customer_by_name,
     insert_customer,
+    list_customers,
     update_customer,
 )
 
@@ -415,6 +424,8 @@ _DATE_ALIASES = ("date", "shipmentdate", "arrivaldate", "tradedate", "billdate",
 _WEBSITE_ALIASES = ("website", "url", "homepage", "domain", "官网", "网址", "网站")
 _EMAIL_ALIASES = ("email", "contactemail", "mail", "邮箱", "电子邮箱", "联系邮箱")
 _CONTACT_ALIASES = ("contact", "contactname", "fullname", "person", "联系人", "姓名")
+_PHONE_ALIASES = ("phone", "tel", "telephone", "mobile", "电话", "手机号", "联系电话")
+_CITY_ALIASES = ("city", "城市", "所在城市")
 _SOURCE_ALIASES = ("source", "sourcelabel", "channel", "origin", "exhibition", "来源", "来源渠道", "获客途径", "展会")
 _NOTE_ALIASES = ("notes", "note", "remark", "remarks", "booth", "address", "备注", "展位号", "地址")
 
@@ -499,8 +510,10 @@ def import_customs_records(
 
     created = 0
     updated = 0
+    suppressed_skipped = 0
     customer_ids: list[int] = []
     merged_groups_out: list[dict[str, Any]] = []
+    existing_pool = list_customers(profile_id, workspace_id=workspace_id)
 
     for buyer_key, buckets in buyers.items():
         first = buckets[0]
@@ -509,7 +522,29 @@ def import_customs_records(
         country = next((b["country"] for b in buckets if b["country"]), "")
         email = next((b["email"] for b in buckets if b["email"]), "")
 
-        existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id) if domain else None
+        if check_suppression_hit(
+            profile_id=profile_id,
+            domain=domain,
+            emails=[email] if email else [],
+            workspace_id=workspace_id,
+        ):
+            suppressed_skipped += 1
+            continue
+
+        cand = prepare_candidate(
+            {
+                "company_name": first["company_name"],
+                "website": website,
+                "domain": domain,
+                "country": country,
+                "email": email,
+                "acquisition_channel": "customs_import",
+            },
+            default_channel="customs_import",
+        )
+        existing, _ = find_matching_record(cand, existing_pool)
+        if existing is None and domain:
+            existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id)
         if existing is None:
             existing = find_customer_by_name(profile_id, first["company_name"], workspace_id=workspace_id)
 
@@ -553,19 +588,23 @@ def import_customs_records(
         summary_note = _safe_text(f"[{safe_source}] 归并 {total_shipments} 票提单（{hs_note}），累计采购额 {total_usd} USD", 300)
 
         if existing:
+            merge_patch, _, _ = build_nondestructive_merge_patch(existing, cand, is_customer=True)
+            # 非破坏性合并：绝不覆盖人工改过的 stage / tier / 人工 notes
             customer = update_customer(
                 int(existing["id"]),
-                website=existing.get("website") or website,
-                domain=existing.get("domain") or domain,
-                country=existing.get("country") or country,
-                email=existing.get("email") or email,
-                expected_amount_usd=total_usd if total_usd > 0 else existing.get("expected_amount_usd"),
+                **merge_patch,
+                expected_amount_usd=(
+                    total_usd
+                    if total_usd > 0 and (existing.get("acquisition_channel") == "customs_import" or existing.get("expected_amount_usd") is None)
+                    else existing.get("expected_amount_usd")
+                ),
                 acquisition_channel=existing.get("acquisition_channel") or "customs_import",
-                source_label=safe_source,
+                source_label=existing.get("source_label") or safe_source,
                 hs_codes=hs_codes,
                 customs_summary=merged_summary,
-                notes=summary_note if not existing.get("notes") else _safe_text(f"{existing['notes']}；{summary_note}", 500),
+                notes=existing.get("notes") if existing.get("notes") else summary_note,
             )
+            existing_pool = [customer if int(x["id"]) == int(customer["id"]) else x for x in existing_pool]
             updated += 1
         else:
             customer = insert_customer(
@@ -573,8 +612,8 @@ def import_customs_records(
                     "workspace_id": workspace_id,
                     "profile_id": profile_id,
                     "company_name": first["company_name"],
-                    "domain": domain,
-                    "website": website,
+                    "domain": cand["domain"],
+                    "website": cand["website"],
                     "country": country,
                     "email": email,
                     "stage": "lead",
@@ -584,8 +623,12 @@ def import_customs_records(
                     "source_label": safe_source,
                     "hs_codes": hs_codes,
                     "customs_summary": merged_summary,
+                    "sources": ["customs_import"],
+                    "dedup_status": "new",
+                    "low_completeness": cand["low_completeness"],
                 }
             )
+            existing_pool.append(customer)
             created += 1
 
         cid = int(customer["id"])
@@ -608,6 +651,7 @@ def import_customs_records(
         "created": created,
         "updated": updated,
         "skipped_rows": skipped_rows,
+        "suppressed_skipped": suppressed_skipped,
         "customer_ids": customer_ids,
         "groups": merged_groups_out,
         "auto_send": False,
@@ -637,7 +681,10 @@ def import_customer_directory(
     created = 0
     updated = 0
     skipped = 0
+    suppressed_skipped = 0
+    noise_filtered = 0
     customer_ids: list[int] = []
+    existing_pool = list_customers(profile_id, workspace_id=workspace_id)
 
     for raw_row in rows:
         if not isinstance(raw_row, dict):
@@ -645,40 +692,70 @@ def import_customer_directory(
             continue
         mapped = {_norm_col_key(str(k)): v for k, v in raw_row.items() if k is not None}
         raw_name = _pick_field(mapped, _BUYER_ALIASES)
-        website, domain = _optional_clean_website(_pick_field(mapped, _WEBSITE_ALIASES))
+        raw_site = _pick_field(mapped, _WEBSITE_ALIASES)
         email = _optional_clean_email(_pick_field(mapped, _EMAIL_ALIASES))
-        if not raw_name and domain:
-            raw_name = domain
-        if not normalize_name(raw_name):
+        phone = _pick_field(mapped, _PHONE_ALIASES)
+        city = _pick_field(mapped, _CITY_ALIASES)
+        country_raw = _pick_field(mapped, _COUNTRY_ALIASES)
+        contact_raw = _pick_field(mapped, _CONTACT_ALIASES)
+        raw_note = _pick_field(mapped, _NOTE_ALIASES)
+
+        cand = prepare_candidate(
+            {
+                "company_name": raw_name,
+                "website": raw_site,
+                "email": email,
+                "phone": phone,
+                "city": city,
+                "country": country_raw,
+                "contact_name": contact_raw,
+                "address": raw_note,
+                "acquisition_channel": normalized_ch,
+            },
+            default_channel=normalized_ch,
+        )
+        if cand["noise_filtered"] and not normalize_company_key(raw_name):
+            noise_filtered += 1
+            continue
+        if not cand["company_key"] and not cand["domain"]:
             skipped += 1
             continue
 
-        company_name = _safe_text(raw_name, 160)
-        country = _safe_text(_pick_field(mapped, _COUNTRY_ALIASES), 64)
-        contact = _safe_text(_pick_field(mapped, _CONTACT_ALIASES), 80)
+        if check_suppression_hit(
+            profile_id=profile_id,
+            domain=cand["domain"],
+            emails=[cand["email"]] if cand["email"] else [],
+            workspace_id=workspace_id,
+        ):
+            suppressed_skipped += 1
+            continue
+
+        company_name = _safe_text(cand["company_name"], 160)
+        country = _safe_text(country_raw, 64)
+        contact = _safe_text(contact_raw, 80)
         row_source = _safe_text(_pick_field(mapped, _SOURCE_ALIASES), 80) or default_label
-        raw_note = _pick_field(mapped, _NOTE_ALIASES)
         amount = _parse_amount(_pick_field(mapped, _AMOUNT_ALIASES))
 
         note_parts = [p for p in (f"来源：{row_source}", f"联系人：{contact}" if contact else "", _clean_raw(raw_note)) if p]
         combined_note = _safe_text(" · ".join(note_parts), 400)
 
-        existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id) if domain else None
+        existing, _ = find_matching_record(cand, existing_pool)
+        if existing is None and cand["domain"]:
+            existing = find_customer_by_domain(profile_id, cand["domain"], workspace_id=workspace_id)
         if existing is None:
             existing = find_customer_by_name(profile_id, company_name, workspace_id=workspace_id)
 
         if existing:
+            merge_patch, _, _ = build_nondestructive_merge_patch(existing, cand, is_customer=True)
             customer = update_customer(
                 int(existing["id"]),
-                website=existing.get("website") or website,
-                domain=existing.get("domain") or domain,
-                country=existing.get("country") or country,
-                email=existing.get("email") or email,
+                **merge_patch,
                 expected_amount_usd=amount if amount is not None and existing.get("expected_amount_usd") is None else existing.get("expected_amount_usd"),
                 acquisition_channel=existing.get("acquisition_channel") or normalized_ch,
-                source_label=row_source,
-                notes=combined_note if not existing.get("notes") else existing.get("notes"),
+                source_label=existing.get("source_label") or row_source,
+                notes=existing.get("notes") if existing.get("notes") else combined_note,
             )
+            existing_pool = [customer if int(x["id"]) == int(customer["id"]) else x for x in existing_pool]
             updated += 1
         else:
             customer = insert_customer(
@@ -686,17 +763,25 @@ def import_customer_directory(
                     "workspace_id": workspace_id,
                     "profile_id": profile_id,
                     "company_name": company_name,
-                    "domain": domain,
-                    "website": website,
+                    "domain": cand["domain"],
+                    "website": cand["website"],
                     "country": country,
-                    "email": email,
+                    "city": _safe_text(city, 64),
+                    "phone": _safe_text(cand["phone"], 40),
+                    "contact_name": contact,
+                    "social_links": cand["social_links"],
+                    "email": cand["email"],
                     "stage": "lead",
                     "expected_amount_usd": amount,
                     "notes": combined_note,
                     "acquisition_channel": normalized_ch,
                     "source_label": row_source,
+                    "sources": [normalized_ch],
+                    "dedup_status": "new",
+                    "low_completeness": cand["low_completeness"],
                 }
             )
+            existing_pool.append(customer)
             created += 1
 
         cid = int(customer["id"])
@@ -711,7 +796,7 @@ def import_customer_directory(
             workspace_id=workspace_id,
         )
 
-    if created == 0 and updated == 0:
+    if created == 0 and updated == 0 and suppressed_skipped == 0:
         raise ValueError("未识别到有效的客户公司名称列（支持 company_name / name / 公司名 / 客户名称 等列名）")
 
     return {
@@ -722,6 +807,85 @@ def import_customer_directory(
         "created": created,
         "updated": updated,
         "skipped": skipped,
+        "suppressed_skipped": suppressed_skipped,
+        "noise_filtered": noise_filtered,
         "customer_ids": customer_ids,
         "auto_send": False,
     }
+
+
+def search_imported_customs_db(
+    profile_id: int | None,
+    *,
+    keywords: list[str] | None = None,
+    countries: list[str] | None = None,
+    limit: int = 30,
+    workspace_id: str = WORKSPACE_ID,
+) -> list[dict[str, Any]]:
+    """从已导入本地海关数据（crm_customers 中 customs_import 记录）按关键词/HS 编码与国家联合检索候选买家。"""
+    from ...db import get_conn, loads, row_to_dict
+
+    sql = "SELECT * FROM crm_customers WHERE workspace_id = ? AND (acquisition_channel = 'customs_import' OR customs_summary_json IS NOT NULL)"
+    params: list[Any] = [workspace_id]
+    if profile_id:
+        # 优先当前档案，同时允许同工作空间已导入的海关提单库被跨轮次检索
+        sql += " ORDER BY CASE WHEN profile_id = ? THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT 500"
+        params.append(int(profile_id))
+    else:
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT 500"
+    with get_conn() as conn:
+        rows = [row_to_dict(r) or {} for r in conn.execute(sql, params).fetchall()]
+
+    norm_countries = {
+        normalize_location_token(c, "")[0]
+        for c in (countries or [])
+        if str(c or "").strip()
+    }
+    kw_tokens = [k.strip().lower() for k in (keywords or []) if str(k or "").strip()]
+
+    matched: list[dict[str, Any]] = []
+    for row in rows:
+        if norm_countries:
+            row_country = normalize_location_token(row.get("country") or "", "")[0]
+            if row_country and row_country not in norm_countries:
+                continue
+            if not row_country:
+                continue
+        summary = loads(row.get("customs_summary_json"), [])
+        hs_list = loads(row.get("hs_codes_json"), [])
+        searchable_blob = " ".join(
+            [
+                str(row.get("company_name") or ""),
+                " ".join(str(x) for x in hs_list),
+                str(row.get("notes") or ""),
+                " ".join(
+                    " ".join(str(p) for p in (g.get("products") or [])) + " " + str(g.get("hs_code") or "")
+                    for g in summary
+                    if isinstance(g, dict)
+                ),
+            ]
+        ).lower()
+        if kw_tokens:
+            # 任一关键词或词根命中公司名/货描/HS 编码
+            words = [w for kw in kw_tokens for w in re.split(r"[\s,/]+", kw) if len(w) >= 2]
+            if words and not any(w in searchable_blob for w in words):
+                continue
+        matched.append(
+            {
+                "company_name": str(row.get("company_name") or "").lstrip("'"),
+                "website": row.get("website") or "",
+                "domain": row.get("domain") or "",
+                "country": str(row.get("country") or "").lstrip("'"),
+                "city": str(row.get("city") or "").lstrip("'"),
+                "phone": str(row.get("phone") or "").lstrip("'"),
+                "email": row.get("email") or "",
+                "address": str(row.get("address") or "").lstrip("'"),
+                "acquisition_channel": "customs_import",
+                "source_type": "customs_import",
+                "source_name": row.get("source_label") or "本地海关提单库",
+                "notes": str(row.get("notes") or "").lstrip("'"),
+            }
+        )
+        if len(matched) >= limit:
+            break
+    return matched

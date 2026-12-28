@@ -1,10 +1,12 @@
 """多数据源获客可插拔渠道注册表与元数据层。
 
-说明：
-- leads.acquisition_channel / crm_customers.acquisition_channel 统一使用本模块规范化渠道键，与 leads.source_type（站点类型）解耦。
-- 需配置密钥的渠道（google_search / google_maps）未配 Key 时明确返回需配置状态，绝不伪造数据。
-- 待接入渠道（linkedin_search / b2b_directory）仅注册完整元数据与接口占位，绝不伪造数据。
-- 海关数据（customs_import）与客户名录/展会/黄页（customer_import）挂在客户管理独立导入路由下，与搜索获客解耦。
+覆盖渠道：
+- 免 Key RPA 浏览器/插件通道：google_maps_rpa、google_search_rpa
+- 免 Key 公共商业 POI / 网页搜索通道：osm_overpass、duckduckgo、bing
+- 本地已导入海关提单库联合检索 / 导入通道：customs_import
+- Serper 高速付费 API 通道：google_search、google_maps
+- 独立名录导入通道：customer_import
+- 诚实占位通道（绝不造假）：linkedin_search、b2b_directory
 """
 
 from __future__ import annotations
@@ -21,40 +23,51 @@ class ChannelConfigError(ValueError):
 class PluggableChannelSpec:
     id: str
     name: str
-    category: str  # search | maps | import | social | directory
+    category: str  # search | maps | poi | import | social | directory
     requires_api_key: bool
     implemented: bool
     recommended: bool
     quality_note: str
     config_hint_ready: str
     config_hint_unconfigured: str
-    key_provider: str = ""  # "serper" | ""
+    key_provider: str = ""  # "serper" | "rpa_maps" | "rpa_search" | ""
 
 
 PLUGGABLE_CHANNELS: tuple[PluggableChannelSpec, ...] = (
     PluggableChannelSpec(
-        id="google_search",
-        name="Google 网页搜索",
-        category="search",
-        requires_api_key=True,
+        id="google_maps_rpa",
+        name="Google Maps 免 Key 本机 RPA",
+        category="maps",
+        requires_api_key=False,
         implemented=True,
         recommended=True,
-        quality_note="全球海外买家官网覆盖最全、关键词精准度最高，推荐作为主力搜索获客渠道。",
-        config_hint_ready="已配置 Serper API Key，固定通过 https://google.serper.dev/search 检索公开网页。",
-        config_hint_unconfigured="请在系统设置中填写 serper_api_key 后启用（未配置时不会生成模拟数据）。",
-        key_provider="serper",
+        quality_note="免费免 API Key，通过本机 Playwright/Chromium 或白名单 google-maps-scraper 提取海外商家名、官网、电话、地址与评分。",
+        config_hint_ready="本机 RPA 抓取组件已就绪，支持随机限速滚动抓取与验证码人工介入联动。",
+        config_hint_unconfigured="免 API Key；请先在本机虚拟环境安装 Playwright（pip install playwright && playwright install chromium）或配置白名单 google-maps-scraper。",
+        key_provider="rpa_maps",
     ),
     PluggableChannelSpec(
-        id="google_maps",
-        name="Google Maps 商家检索",
-        category="maps",
-        requires_api_key=True,
+        id="google_search_rpa",
+        name="Google 搜索免 Key 本机 RPA",
+        category="search",
+        requires_api_key=False,
         implemented=True,
         recommended=True,
-        quality_note="适合寻找海外本地批发商、经销商、工程商与线下门店，包含官网、地址与经营类别。",
-        config_hint_ready="已配置 Serper API Key，固定通过 https://google.serper.dev/maps 检索公开商家。",
-        config_hint_unconfigured="请在系统设置中填写 serper_api_key 后启用（未配置时不会生成模拟数据）。",
-        key_provider="serper",
+        quality_note="免费免 API Key，通过本机 Playwright 浏览器模拟限速检索公开企业官网，遇风控自动转人工介入。",
+        config_hint_ready="本机 Playwright 浏览器已就绪，可免 Key 运行。",
+        config_hint_unconfigured="免 API Key；请先在本机虚拟环境执行 pip install playwright && playwright install chromium。",
+        key_provider="rpa_search",
+    ),
+    PluggableChannelSpec(
+        id="osm_overpass",
+        name="OpenStreetMap Overpass 商业 POI",
+        category="poi",
+        requires_api_key=False,
+        implemented=True,
+        recommended=True,
+        quality_note="免费免 Key 全球开源商业地图 POI 数据源（门店、办公室、批发商官网与电话地址），无验证码困扰。",
+        config_hint_ready="免配置，固定通过官方 https://overpass-api.de/api/interpreter 检索。",
+        config_hint_unconfigured="免配置，默认可用。",
     ),
     PluggableChannelSpec(
         id="duckduckgo",
@@ -80,14 +93,38 @@ PLUGGABLE_CHANNELS: tuple[PluggableChannelSpec, ...] = (
     ),
     PluggableChannelSpec(
         id="customs_import",
-        name="海关提单数据导入",
+        name="海关提单数据库（导入与联合检索）",
         category="import",
         requires_api_key=False,
         implemented=True,
         recommended=True,
-        quality_note="支持导入 CSV / Excel 海关提单数据，按「采购商公司名 + HS 编码」自动归并多批次采购记录。",
-        config_hint_ready="免配置，通过客户管理独立导入接口 POST /api/v1/crm/import/customs 上传 CSV 或 .xlsx。",
-        config_hint_unconfigured="免配置，通过客户管理导入。",
+        quality_note="支持导入 CSV / Excel 海关提单按「采购商 + HS 编码」归并，并可在批量找客中勾选作为本地海关数据源联合检索。",
+        config_hint_ready="免配置：既可通过 POST /api/v1/crm/import/customs 导入提单，也可在多渠道找客中勾选联合检索已入库海关买家。",
+        config_hint_unconfigured="免配置，默认可用。",
+    ),
+    PluggableChannelSpec(
+        id="google_search",
+        name="Google 网页搜索（Serper 高速 API）",
+        category="search",
+        requires_api_key=True,
+        implemented=True,
+        recommended=True,
+        quality_note="可选高速付费通道，全球海外买家官网覆盖全、并发稳定。",
+        config_hint_ready="已配置 Serper API Key，固定通过 https://google.serper.dev/search 检索公开网页。",
+        config_hint_unconfigured="可选付费加速通道：在系统设置中填写 serper_api_key 后启用（未配 Key 绝不生成假数据）。",
+        key_provider="serper",
+    ),
+    PluggableChannelSpec(
+        id="google_maps",
+        name="Google Maps 商家检索（Serper 高速 API）",
+        category="maps",
+        requires_api_key=True,
+        implemented=True,
+        recommended=True,
+        quality_note="可选高速付费通道，批量检索海外本地批发商、经销商与门店。",
+        config_hint_ready="已配置 Serper API Key，固定通过 https://google.serper.dev/maps 检索公开商家。",
+        config_hint_unconfigured="可选付费加速通道：在系统设置中填写 serper_api_key 后启用（未配 Key 绝不生成假数据）。",
+        key_provider="serper",
     ),
     PluggableChannelSpec(
         id="customer_import",
@@ -130,6 +167,9 @@ CHANNEL_LABELS: dict[str, str] = {
     "web_search": "网页搜索",
     "google_search": "Google 搜索",
     "google_maps": "Google Maps",
+    "google_maps_rpa": "Google Maps (免Key RPA)",
+    "google_search_rpa": "Google 搜索 (免Key RPA)",
+    "osm_overpass": "OpenStreetMap POI",
     "duckduckgo": "DuckDuckGo 搜索",
     "bing": "Bing 搜索",
     "manual_url": "手动网址",
@@ -152,6 +192,13 @@ _ALIASES: dict[str, str] = {
     "google_search": "google_search",
     "serper": "google_search",
     "google_maps": "google_maps",
+    "google_maps_rpa": "google_maps_rpa",
+    "gmaps_rpa": "google_maps_rpa",
+    "google_search_rpa": "google_search_rpa",
+    "gsearch_rpa": "google_search_rpa",
+    "osm": "osm_overpass",
+    "overpass": "osm_overpass",
+    "osm_overpass": "osm_overpass",
     "ddg": "duckduckgo",
     "duckduckgo": "duckduckgo",
     "bing": "bing",
@@ -175,6 +222,17 @@ _ALIASES: dict[str, str] = {
     "trial": "trial",
 }
 
+BATCH_SEARCHABLE_ORDER: tuple[str, ...] = (
+    "duckduckgo",
+    "bing",
+    "osm_overpass",
+    "customs_import",
+    "google_maps_rpa",
+    "google_search_rpa",
+    "google_search",
+    "google_maps",
+)
+
 
 def _serper_configured() -> bool:
     from ..settings_store import get_serper_api_key
@@ -191,22 +249,46 @@ def channel_label(value: Any) -> str:
     return CHANNEL_LABELS[normalize_channel(value)]
 
 
-def serialize_pluggable_channel(spec: PluggableChannelSpec, *, serper_ready: bool | None = None) -> dict[str, Any]:
+def serialize_pluggable_channel(
+    spec: PluggableChannelSpec,
+    *,
+    serper_ready: bool | None = None,
+    rpa_runtime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from .rpa import build_rpa_install_guide, detect_rpa_runtime
+
     if serper_ready is None:
         serper_ready = _serper_configured()
+    if rpa_runtime is None and spec.key_provider in {"rpa_maps", "rpa_search"}:
+        rpa_runtime = detect_rpa_runtime()
+
+    install_guide: dict[str, Any] | None = None
     if not spec.implemented:
         configured = False
         status = "pending"
         hint = spec.config_hint_unconfigured
-    elif spec.requires_api_key:
-        configured = bool(serper_ready) if spec.key_provider == "serper" else False
+    elif spec.key_provider == "serper":
+        configured = bool(serper_ready)
         status = "ready" if configured else "needs_config"
         hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
+    elif spec.key_provider == "rpa_maps":
+        configured = bool((rpa_runtime or {}).get("google_maps_rpa_ready"))
+        status = "ready" if configured else "needs_install"
+        hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
+        if not configured:
+            install_guide = build_rpa_install_guide("google_maps_rpa")
+    elif spec.key_provider == "rpa_search":
+        configured = bool((rpa_runtime or {}).get("google_search_rpa_ready"))
+        status = "ready" if configured else "needs_install"
+        hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
+        if not configured:
+            install_guide = build_rpa_install_guide("google_search_rpa")
     else:
         configured = True
         status = "ready"
         hint = spec.config_hint_ready
-    return {
+
+    payload: dict[str, Any] = {
         "id": spec.id,
         "name": spec.name,
         "category": spec.category,
@@ -217,22 +299,46 @@ def serialize_pluggable_channel(spec: PluggableChannelSpec, *, serper_ready: boo
         "recommended": spec.recommended,
         "config_hint": hint,
     }
+    if install_guide is not None:
+        payload["install_guide"] = install_guide
+    return payload
 
 
 def list_pluggable_channels() -> list[dict[str, Any]]:
+    from .rpa import detect_rpa_runtime
+
     serper_ready = _serper_configured()
-    return [serialize_pluggable_channel(spec, serper_ready=serper_ready) for spec in PLUGGABLE_CHANNELS]
+    rpa_runtime = detect_rpa_runtime()
+    return [
+        serialize_pluggable_channel(spec, serper_ready=serper_ready, rpa_runtime=rpa_runtime)
+        for spec in PLUGGABLE_CHANNELS
+    ]
 
 
 def list_channels() -> list[dict[str, Any]]:
     """兼容既有前端 /api/v1/pipeline/channels 卡片结构（key / label / status: live|pending / note）。"""
+    from .rpa import detect_rpa_runtime
+
     serper_ready = _serper_configured()
+    rpa_runtime = detect_rpa_runtime()
     return [
         {
             "key": "web_search",
             "label": "网页搜索",
             "status": "live",
             "note": "默认免费免 Key 使用 DuckDuckGo 公开网页搜索，仅读取公开结果页",
+        },
+        {
+            "key": "osm_overpass",
+            "label": "OpenStreetMap POI",
+            "status": "live",
+            "note": "免费免 Key 全球开源商业地图 POI 数据源",
+        },
+        {
+            "key": "google_maps_rpa",
+            "label": "Google Maps (免Key RPA)",
+            "status": "live" if rpa_runtime["google_maps_rpa_ready"] else "pending",
+            "note": "本机 RPA 已就绪" if rpa_runtime["google_maps_rpa_ready"] else "需安装 Playwright 或 google-maps-scraper",
         },
         {
             "key": "google_search",
@@ -252,14 +358,16 @@ def list_channels() -> list[dict[str, Any]]:
 
 
 def validate_pipeline_channel(channel: str | None) -> str | None:
-    """校验流水线搜索/导入请求的 channel 参数；不可用或未知渠道统一抛 ChannelConfigError。"""
+    """校验单个流水线渠道参数；未安装 RPA 抛 RpaNotInstalledError，未配置/待接入抛 ChannelConfigError。"""
+    from .rpa import RpaNotInstalledError, build_rpa_install_guide, detect_rpa_runtime
+
     raw = (channel or "").strip().lower()
     if not raw:
         return None
     canonical = _ALIASES.get(raw)
     if canonical is None:
         raise ChannelConfigError(f"未知获客途径：{channel}")
-    if canonical in {"web_search", "duckduckgo", "bing", "manual_url", "csv_import"}:
+    if canonical in {"web_search", "duckduckgo", "bing", "osm_overpass", "customs_import", "manual_url", "csv_import"}:
         return canonical
     if canonical == "google_search":
         if not _serper_configured():
@@ -269,10 +377,48 @@ def validate_pipeline_channel(channel: str | None) -> str | None:
         if not _serper_configured():
             raise ChannelConfigError(GOOGLE_MAPS_PENDING)
         return "google_maps"
+    if canonical == "google_maps_rpa":
+        runtime = detect_rpa_runtime()
+        if not runtime["google_maps_rpa_ready"]:
+            raise RpaNotInstalledError("google_maps_rpa", build_rpa_install_guide("google_maps_rpa"))
+        return "google_maps_rpa"
+    if canonical == "google_search_rpa":
+        runtime = detect_rpa_runtime()
+        if not runtime["google_search_rpa_ready"]:
+            raise RpaNotInstalledError("google_search_rpa", build_rpa_install_guide("google_search_rpa"))
+        return "google_search_rpa"
     if canonical in {"linkedin_search", "b2b_directory"}:
         spec = PLUGGABLE_BY_ID[canonical]
         raise ChannelConfigError(f"{spec.name}渠道待接入：{spec.config_hint_unconfigured}")
-    if canonical in {"customs_import", "customer_import"}:
-        endpoint = "/api/v1/crm/import/customs" if canonical == "customs_import" else "/api/v1/crm/import/customers"
-        raise ChannelConfigError(f"{CHANNEL_LABELS[canonical]}与搜索获客解耦，请调用独立导入接口 {endpoint}")
+    if canonical == "customer_import":
+        raise ChannelConfigError("名单/展会/黄页导入与搜索获客解耦，请调用独立导入接口 /api/v1/crm/import/customers")
     raise ChannelConfigError(f"未知获客途径：{channel}")
+
+
+def resolve_pipeline_channels(
+    channel: str | None = None,
+    channels: list[str] | str | None = None,
+) -> list[str]:
+    """解析单渠道或多渠道勾选/全选请求，返回按序去重的有效渠道列表（空列表代表使用默认 web_search）。"""
+    raw_items: list[str] = []
+    if isinstance(channels, str) and channels.strip():
+        raw_items.extend(part.strip() for part in channels.split(",") if part.strip())
+    elif isinstance(channels, list):
+        raw_items.extend(str(item).strip() for item in channels if str(item).strip())
+    if not raw_items and channel and channel.strip():
+        raw_items.append(channel.strip())
+
+    if not raw_items:
+        return []
+
+    if any(item.lower() in {"all", "*"} for item in raw_items):
+        ready_map = {c["id"]: c for c in list_pluggable_channels() if c["status"] == "ready"}
+        selected = [cid for cid in BATCH_SEARCHABLE_ORDER if cid in ready_map]
+        return selected or ["duckduckgo"]
+
+    resolved: list[str] = []
+    for item in raw_items:
+        valid = validate_pipeline_channel(item)
+        if valid and valid not in resolved:
+            resolved.append(valid)
+    return resolved

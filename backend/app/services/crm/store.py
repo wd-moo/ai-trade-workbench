@@ -47,6 +47,13 @@ def _decode_customer(row: dict[str, Any] | None) -> dict[str, Any] | None:
         item["expected_amount_usd"] = float(item["expected_amount_usd"])
     item["hs_codes"] = loads(item.get("hs_codes_json"), [])
     item["customs_summary"] = loads(item.get("customs_summary_json"), [])
+    item["social_links"] = loads(item.get("social_links_json"), [])
+    item["extra_contacts"] = loads(item.get("extra_contacts_json"), [])
+    item["sources"] = loads(item.get("sources_json"), [])
+    item["enriched_fields"] = loads(item.get("enriched_fields_json"), [])
+    item["dedup_status"] = item.get("dedup_status") or "new"
+    item["multi_source_verified"] = bool(item.get("multi_source_verified") or len(item["sources"]) >= 2)
+    item["low_completeness"] = bool(item.get("low_completeness"))
     return item
 
 
@@ -119,6 +126,8 @@ def find_customer_by_name(
 
 
 def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
+    from .dedup import compute_low_completeness
+
     stamp = now_iso()
     hs_json = dumps(payload["hs_codes"]) if "hs_codes" in payload and payload["hs_codes"] is not None else payload.get("hs_codes_json")
     customs_json = (
@@ -126,6 +135,21 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
         if "customs_summary" in payload and payload["customs_summary"] is not None
         else payload.get("customs_summary_json")
     )
+    socials = list(payload.get("social_links") or [])
+    extra_contacts = list(payload.get("extra_contacts") or [])
+    acq = payload.get("acquisition_channel") or ""
+    sources = list(payload.get("sources") or ([acq] if acq and acq != "unknown" else []))
+    enriched_fields = list(payload.get("enriched_fields") or [])
+    multi_verified = bool(payload.get("multi_source_verified") or len(sources) >= 2)
+    low_comp = payload.get("low_completeness")
+    if low_comp is None:
+        low_comp = compute_low_completeness(
+            website=payload.get("website"),
+            domain=payload.get("domain"),
+            phone=payload.get("phone"),
+            email=payload.get("email"),
+            extra_contacts=extra_contacts,
+        )
     with get_conn() as conn:
         cur = conn.execute(
             """
@@ -133,8 +157,10 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
                 workspace_id, profile_id, lead_id, company_name, domain, website, country,
                 tier, email, mx_status, stage, expected_amount_usd, next_action, next_action_due,
                 notes, acquisition_channel, source_label, hs_codes_json, customs_summary_json,
+                phone, city, address, contact_name, social_links_json, extra_contacts_json,
+                sources_json, dedup_status, enriched_fields_json, multi_source_verified, low_completeness,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.get("workspace_id") or WORKSPACE_ID,
@@ -152,10 +178,21 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
                 payload.get("next_action") or "",
                 payload.get("next_action_due") or "",
                 payload.get("notes") or "",
-                payload.get("acquisition_channel") or "",
+                acq,
                 payload.get("source_label") or "",
                 hs_json,
                 customs_json,
+                payload.get("phone") or "",
+                payload.get("city") or "",
+                payload.get("address") or "",
+                payload.get("contact_name") or "",
+                dumps(socials),
+                dumps(extra_contacts),
+                dumps(sources),
+                payload.get("dedup_status") or "new",
+                dumps(enriched_fields),
+                1 if multi_verified else 0,
+                1 if low_comp else 0,
                 stamp,
                 stamp,
             ),
@@ -185,11 +222,28 @@ def update_customer(customer_id: int, **fields: Any) -> dict[str, Any]:
         "source_label",
         "hs_codes_json",
         "customs_summary_json",
+        "phone",
+        "city",
+        "address",
+        "contact_name",
+        "social_links_json",
+        "extra_contacts_json",
+        "sources_json",
+        "dedup_status",
+        "enriched_fields_json",
+        "multi_source_verified",
+        "low_completeness",
     }
-    if "hs_codes" in fields:
-        fields["hs_codes_json"] = dumps(fields.pop("hs_codes"))
-    if "customs_summary" in fields:
-        fields["customs_summary_json"] = dumps(fields.pop("customs_summary"))
+    for alias, db_col in (
+        ("hs_codes", "hs_codes_json"),
+        ("customs_summary", "customs_summary_json"),
+        ("social_links", "social_links_json"),
+        ("extra_contacts", "extra_contacts_json"),
+        ("sources", "sources_json"),
+        ("enriched_fields", "enriched_fields_json"),
+    ):
+        if alias in fields:
+            fields[db_col] = dumps(fields.pop(alias))
     sets = []
     values: list[Any] = []
     for key, value in fields.items():

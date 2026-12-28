@@ -20,6 +20,11 @@ class ModuleSpec:
     order: int
     default_enabled: bool = True
     locked: bool = False
+    is_sub_feature: bool = False
+    parent_module: str | None = None
+    nav_visible: bool = True
+    embed_in: str | None = None
+    tab_parent: str | None = None
 
 
 MODULE_REGISTRY: tuple[ModuleSpec, ...] = (
@@ -34,18 +39,20 @@ MODULE_REGISTRY: tuple[ModuleSpec, ...] = (
     ModuleSpec(
         id="quick_acquire",
         name="找客户（快速获客）",
-        description="关键词多渠道搜索、手动网址与批量导入找客流水线",
+        description="多数据源多国家批量搜索、免 Key RPA、手动网址与海关库联合找客",
         group="acquire",
         routes=("/pipeline", "/acquire"),
         order=20,
     ),
     ModuleSpec(
         id="profiles",
-        name="产品资料与买家画像",
-        description="企业产品线、卖点、目标市场、买家画像与冲突词管理",
+        name="客户画像",
+        description="客户画像与产品卖点管理（可作为找客户顶部标签页挂载，支持 AI 对话引导梳理）",
         group="acquire",
         routes=("/profiles",),
         order=30,
+        embed_in="discovery",
+        tab_parent="discovery",
     ),
     ModuleSpec(
         id="lead_pool",
@@ -57,7 +64,7 @@ MODULE_REGISTRY: tuple[ModuleSpec, ...] = (
     ),
     ModuleSpec(
         id="review",
-        name="待发开发信",
+        name="开发信",
         description="首触开发信草稿人工审核、合规红线拦截与导出",
         group="outreach",
         routes=("/review", "/outreach"),
@@ -73,16 +80,19 @@ MODULE_REGISTRY: tuple[ModuleSpec, ...] = (
     ),
     ModuleSpec(
         id="suppression",
-        name="黑名单与退订",
-        description="退订、退信、已回复与同行域名/邮箱抑制名单",
-        group="outreach",
-        routes=("/suppression",),
+        name="退订与黑名单",
+        description="作为客户管理（CRM）内部子功能：管理退订、退信、已回复与同行抑制名单",
+        group="crm",
+        routes=("/suppression", "/crm/suppression"),
         order=70,
+        is_sub_feature=True,
+        parent_module="crm",
+        nav_visible=False,
     ),
     ModuleSpec(
         id="crm",
         name="客户管理",
-        description="7 阶段外贸客户转化漏斗、海关数据与客户名录导入",
+        description="7 阶段外贸客户转化漏斗、海关数据与客户名录导入（含退订与黑名单子功能）",
         group="crm",
         routes=("/crm",),
         order=80,
@@ -204,6 +214,11 @@ def serialize_modules(toggles: dict[str, bool]) -> dict[str, Any]:
             "order": spec.order,
             "default_enabled": spec.default_enabled,
             "locked": spec.locked,
+            "is_sub_feature": spec.is_sub_feature,
+            "parent_module": spec.parent_module,
+            "nav_visible": spec.nav_visible,
+            "embed_in": spec.embed_in,
+            "tab_parent": spec.tab_parent,
             "enabled": True if spec.locked else bool(normalized.get(spec.id, spec.default_enabled)),
         }
         for spec in MODULE_REGISTRY

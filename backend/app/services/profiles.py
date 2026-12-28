@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..db import dumps, get_conn, loads, row_to_dict
-from ..timeutil import now_iso
+from ..timeutil import now_iso, today_iso
 
 JSON_FIELDS = {
     "product_lines_json": "product_lines",
@@ -299,11 +299,99 @@ def _sync_cleaning_fields(data: dict[str, Any], incoming: dict[str, Any] | None 
     data["extra"] = extra
 
 
+_MARKET_CN_DISPLAY = {
+    "united states": "美国",
+    "usa": "美国",
+    "us": "美国",
+    "canada": "加拿大",
+    "germany": "德国",
+    "united kingdom": "英国",
+    "uk": "英国",
+    "france": "法国",
+    "italy": "意大利",
+    "spain": "西班牙",
+    "netherlands": "荷兰",
+    "europe": "欧洲",
+    "australia": "澳洲",
+    "new zealand": "新西兰",
+    "japan": "日本",
+    "south korea": "韩国",
+    "united arab emirates": "阿联酋",
+    "uae": "阿联酋",
+    "saudi arabia": "沙特",
+    "mexico": "墨西哥",
+    "brazil": "巴西",
+    "southeast asia": "东南亚",
+    "south africa": "南非",
+}
+
+
+def format_auto_profile_name(data: dict[str, Any], *, date_mmdd: str | None = None) -> str:
+    """按「核心产品 + 目标市场 + 月日（如 泳池设备-美国-1227）」生成友好默认名称。"""
+    product_label = ""
+    for line in data.get("product_lines") or []:
+        if isinstance(line, dict):
+            cand = str(line.get("zh") or line.get("name") or "").strip()
+        else:
+            cand = str(line or "").strip()
+        if cand:
+            product_label = cand[:20]
+            break
+    if not product_label:
+        kw_dict = data.get("keywords") or {}
+        if isinstance(kw_dict, dict):
+            for k, vals in kw_dict.items():
+                if isinstance(vals, list) and any(str(v).strip() for v in vals):
+                    product_label = str(k if k and k != "quick" else vals[0]).strip()[:20]
+                    break
+                if str(k).strip() and k != "quick":
+                    product_label = str(k).strip()[:20]
+                    break
+    if not product_label:
+        pos = str(data.get("positioning") or "").strip()
+        product_label = pos[:14] if pos else "客户画像"
+
+    market_label = "全球"
+    for m in data.get("target_markets") or []:
+        raw_m = str(m.get("market") if isinstance(m, dict) else m).strip()
+        if raw_m:
+            market_label = _MARKET_CN_DISPLAY.get(raw_m.lower(), raw_m[:14])
+            break
+
+    mmdd = (date_mmdd or today_iso()[5:10].replace("-", "")).strip() or "0101"
+    return f"{product_label}-{market_label}-{mmdd}"
+
+
+def _ensure_unique_profile_name(
+    base_name: str,
+    *,
+    exclude_id: int | None = None,
+    is_seed: bool = False,
+) -> str:
+    cleaned = base_name.strip()[:80]
+    if is_seed:
+        return cleaned
+    with get_conn() as conn:
+        if exclude_id is None:
+            rows = conn.execute("SELECT name FROM product_profiles").fetchall()
+        else:
+            rows = conn.execute("SELECT name FROM product_profiles WHERE id != ?", (int(exclude_id),)).fetchall()
+    existing = {str(r["name"] or "").strip() for r in rows}
+    if cleaned not in existing:
+        return cleaned
+    seq = 2
+    while f"{cleaned}-{seq}" in existing:
+        seq += 1
+    return f"{cleaned}-{seq}"
+
+
 def create_profile(payload: dict[str, Any]) -> dict[str, Any]:
     data = empty_profile_payload()
     data.update({k: v for k, v in payload.items() if v is not None})
-    if not str(data.get("name") or "").strip():
-        raise ValueError("档案名不能为空")
+    is_seed = bool(int(data.get("is_seed") or 0) == 1)
+    raw_name = str(data.get("name") or "").strip()
+    base_name = raw_name if raw_name else format_auto_profile_name(data)
+    data["name"] = _ensure_unique_profile_name(base_name, is_seed=is_seed)
     _normalize_profile_urls(data)
     _sync_cleaning_fields(data, payload)
     stamp = now_iso()
@@ -338,8 +426,13 @@ def update_profile(profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
             continue
         if value is not None:
             merged[key] = value
-    if not str(merged.get("name") or "").strip():
-        raise ValueError("档案名不能为空")
+    raw_name = str(merged.get("name") or "").strip()
+    base_name = raw_name if raw_name else format_auto_profile_name(merged)
+    merged["name"] = _ensure_unique_profile_name(
+        base_name,
+        exclude_id=profile_id,
+        is_seed=bool(int(merged.get("is_seed") or 0) == 1),
+    )
     _normalize_profile_urls(merged)
     _sync_cleaning_fields(merged, payload)
     stamp = now_iso()

@@ -19,6 +19,7 @@ from ..services.crm.customers import (
     overview,
     patch_customer,
 )
+from ..services.crm.dedup import filter_items_by_dedup_query
 from ..services.crm.importers import (
     MAX_IMPORT_FILE_BYTES,
     import_customer_directory,
@@ -176,7 +177,14 @@ def _public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 @router.get("/overview")
-def api_crm_overview(profile_id: int | None = None, channel: str | None = None) -> dict[str, Any]:
+def api_crm_overview(
+    profile_id: int | None = None,
+    channel: str | None = None,
+    hide_existing: bool = False,
+    dedup_status: str | None = None,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
+) -> dict[str, Any]:
     pid = _optional_profile_id(profile_id)
     if pid is None:
         return empty_overview()
@@ -185,6 +193,13 @@ def api_crm_overview(profile_id: int | None = None, channel: str | None = None) 
     if channel:
         wanted = normalize_channel(channel)
         enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
+    enriched = filter_items_by_dedup_query(
+        enriched,
+        hide_existing=hide_existing,
+        dedup_status=dedup_status,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+    )
     data["customers"] = _public(enriched)
     return data
 
@@ -286,7 +301,14 @@ def api_import_leads(profile_id: int | None = None) -> dict[str, Any]:
 
 
 @router.get("/customers")
-def api_list_customers(profile_id: int | None = None, channel: str | None = None) -> dict[str, Any]:
+def api_list_customers(
+    profile_id: int | None = None,
+    channel: str | None = None,
+    hide_existing: bool = False,
+    dedup_status: str | None = None,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
+) -> dict[str, Any]:
     pid = _optional_profile_id(profile_id)
     if pid is None:
         empty = empty_overview()
@@ -296,6 +318,13 @@ def api_list_customers(profile_id: int | None = None, channel: str | None = None
     if channel:
         wanted = normalize_channel(channel)
         enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
+    enriched = filter_items_by_dedup_query(
+        enriched,
+        hide_existing=hide_existing,
+        dedup_status=dedup_status,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+    )
     data["customers"] = _public(enriched)
     return {"items": data["customers"], "funnel": data["funnel"], "auto_send": False}
 
@@ -474,3 +503,37 @@ def api_reject_sample_draft(draft_id: int, profile_id: int | None = None) -> dic
         return apply_draft_action(draft_id, _profile_id(profile_id), "reject")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------- 退订与黑名单（作为 CRM 子功能的向后兼容挂载点 /api/v1/crm/suppression*） ----------
+
+
+@router.get("/suppression")
+def api_crm_list_suppression(workspace_id: str = "default", q: str | None = None, profile_id: int | None = None) -> dict[str, Any]:
+    from .followups import api_list_suppression
+
+    return api_list_suppression(workspace_id=workspace_id, q=q, profile_id=profile_id)
+
+
+@router.post("/suppression")
+def api_crm_add_suppression(payload: dict[str, Any]) -> dict[str, Any]:
+    from .followups import SuppressionCreate, api_add_suppression
+
+    return api_add_suppression(SuppressionCreate(**payload))
+
+
+@router.delete("/suppression/{entry_id}")
+def api_crm_remove_suppression(
+    entry_id: int,
+    workspace_id: str = "default",
+    profile_id: int | None = None,
+    confirm_shared: bool = False,
+) -> dict[str, Any]:
+    from .followups import api_remove_suppression
+
+    return api_remove_suppression(
+        entry_id=entry_id,
+        workspace_id=workspace_id,
+        profile_id=profile_id,
+        confirm_shared=confirm_shared,
+    )

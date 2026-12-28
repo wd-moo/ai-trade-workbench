@@ -41,6 +41,8 @@ class SettingsUpdate(BaseModel):
     exclusion_keywords: list[str] | None = None
     current_profile_id: int | None = None
     module_toggles: dict[str, Any] | None = None
+    noise_filter_domains: list[str] | None = None
+    gmaps_scraper_cli_path: str | None = None
 
 
 class TemplateUpdate(BaseModel):
@@ -85,6 +87,23 @@ def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
         merged = normalize_stored_toggles(get_public_settings().get("module_toggles"))
         merged.update(patch)
         data["module_toggles"] = normalize_stored_toggles(merged)
+    if "gmaps_scraper_cli_path" in data:
+        raw_cli = (data.get("gmaps_scraper_cli_path") or "").strip()
+        if raw_cli:
+            from ..services.pipeline.rpa import validate_gmaps_scraper_path
+
+            try:
+                data["gmaps_scraper_cli_path"] = validate_gmaps_scraper_path(raw_cli)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            data["gmaps_scraper_cli_path"] = ""
+    if "noise_filter_domains" in data and data["noise_filter_domains"] is not None:
+        from ..services.crm.dedup import normalize_dedup_domain
+
+        data["noise_filter_domains"] = [
+            d for d in (normalize_dedup_domain(x) for x in data["noise_filter_domains"]) if d
+        ][:200]
     # 空字符串表示清除/更新；前端用 "__UNCHANGED__" 表示未改。
     if data.get("api_key") == "__UNCHANGED__":
         data.pop("api_key")

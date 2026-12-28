@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..config import REPO_ROOT, data_dir, db_path
 from ..db import get_conn, init_db
+from ..services.crm.dedup import filter_items_by_dedup_query
 from ..services.export import CUSTOMER_HEADERS, export_response, lead_export_row
 from ..services.jobs import JobStateError, get_contract_job, list_events, transition_job
 from ..services.pipeline.llm import llm_available
@@ -21,12 +22,17 @@ from ..services.pipeline.channels import (
     list_channels,
     list_pluggable_channels,
     normalize_channel,
+    resolve_pipeline_channels,
     validate_pipeline_channel,
 )
+from ..services.pipeline.rpa import RpaNotInstalledError
 from ..services.pipeline.runner import (
     collect_leads,
     collect_stats,
+    get_latest_run_results,
     get_or_create_quick_profile,
+    get_run_progress,
+    normalize_countries,
     normalize_keywords,
     run_step,
     current_profile_id,
@@ -65,18 +71,24 @@ class RunRequest(BaseModel):
     resume_run_id: str | None = None
     keywords: str | list[str] | None = None
     target_market: str | None = None
+    country: str | None = None
+    countries: list[str] | str | None = None
     channel: str | None = None
+    channels: list[str] | str | None = None
 
 
 class StepRequest(BaseModel):
     profile_id: int | None = None
     keywords: str | list[str] | None = None
     target_market: str | None = None
+    country: str | None = None
+    countries: list[str] | str | None = None
     urls: list[str] = Field(default_factory=list)
     csv_text: str | None = None
     rows: list[dict[str, Any]] = Field(default_factory=list)
     use_keyword_search: bool = False
     channel: str | None = None
+    channels: list[str] | str | None = None
     run_id: str | None = None
     lead_ids: list[int] = Field(default_factory=list)
 
@@ -112,9 +124,11 @@ def _profile_id(value: int | None) -> int:
     return int(pid)
 
 
-def _ensure_channel_ok(channel: str | None) -> str | None:
+def _ensure_channels_ok(channel: str | None, channels: list[str] | str | None = None) -> list[str]:
     try:
-        return validate_pipeline_channel(channel)
+        return resolve_pipeline_channels(channel=channel, channels=channels)
+    except RpaNotInstalledError as exc:
+        raise HTTPException(status_code=400, detail=exc.install_guide) from exc
     except ChannelConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -309,32 +323,40 @@ async def api_import_file(profile_id: int | None = None, file: UploadFile = File
 
 @router.post("/pipeline/run")
 def api_run(payload: RunRequest) -> dict[str, Any]:
-    active_channel = _ensure_channel_ok(payload.channel)
+    active_channels = _ensure_channels_ok(payload.channel, payload.channels)
+    active_channel = active_channels[0] if len(active_channels) == 1 else None
+    eff_market = payload.target_market or payload.country
+    countries = normalize_countries(payload.countries, eff_market)
     keywords = normalize_keywords(payload.keywords)
     try:
         rows = _rows_from_payload(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    has_customs_only = bool(active_channels and "customs_import" in active_channels)
     if not payload.resume_run_id and not rows and not keywords:
-        if not payload.use_keyword_search:
+        if not payload.use_keyword_search and not has_customs_only:
             raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
         target_pid = _profile_id(payload.profile_id) if payload.profile_id else _optional_profile_id(None)
-        if target_pid is None or not _profile_has_keywords(get_profile(target_pid)):
+        if not has_customs_only and (target_pid is None or not _profile_has_keywords(get_profile(target_pid))):
             raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
-        pid = target_pid
+        pid = target_pid if target_pid is not None else _resolve_run_profile(payload.profile_id, keywords, eff_market)
     else:
-        pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
+        pid = _resolve_run_profile(payload.profile_id, keywords, eff_market)
     try:
         if payload.resume_run_id:
             return resume_pipeline(payload.resume_run_id)
         return run_pipeline(
             pid,
             rows=rows,
-            use_keyword_search=payload.use_keyword_search,
+            use_keyword_search=payload.use_keyword_search or has_customs_only,
             keywords=keywords or None,
-            target_market=payload.target_market,
+            target_market=eff_market,
             channel=active_channel,
+            channels=active_channels or None,
+            countries=countries if payload.countries else None,
         )
+    except RpaNotInstalledError as exc:
+        raise HTTPException(status_code=400, detail=exc.install_guide) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -353,15 +375,29 @@ def api_channels() -> dict[str, Any]:
 def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
     if step not in {"collect", "clean", "research", "draft"}:
         raise HTTPException(status_code=404, detail="未知步骤，只支持 collect | clean | research | draft")
-    active_channel = _ensure_channel_ok(payload.channel)
+    active_channels = _ensure_channels_ok(payload.channel, payload.channels)
+    active_channel = active_channels[0] if len(active_channels) == 1 else None
+    eff_market = payload.target_market or payload.country
+    countries = normalize_countries(payload.countries, eff_market)
     keywords = normalize_keywords(payload.keywords)
     try:
         if step == "collect":
             rows = _rows_from_payload(payload)
             channel = active_channel or ""
             use_kw = bool(payload.use_keyword_search)
-            if channel in {"web_search", "duckduckgo", "bing", "google_search", "google_maps"}:
-                rows = []
+            if len(active_channels) > 1 or channel in {
+                "web_search",
+                "duckduckgo",
+                "bing",
+                "google_search",
+                "google_maps",
+                "google_maps_rpa",
+                "google_search_rpa",
+                "osm_overpass",
+                "customs_import",
+            }:
+                if len(active_channels) == 1:
+                    rows = []
             elif channel == "manual_url":
                 rows = [r for r in rows if r.get("acquisition_channel") == "manual_url"]
                 keywords = []
@@ -370,30 +406,35 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
                 rows = [r for r in rows if r.get("acquisition_channel") == "csv_import"]
                 keywords = []
                 use_kw = False
+            has_customs_source = bool(active_channels and "customs_import" in active_channels)
             if not rows and not keywords:
-                if not use_kw:
+                if not use_kw and not has_customs_source:
                     raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
                 target_pid = _profile_id(payload.profile_id) if payload.profile_id else _optional_profile_id(None)
-                if target_pid is None or not _profile_has_keywords(get_profile(target_pid)):
+                if not has_customs_source and (target_pid is None or not _profile_has_keywords(get_profile(target_pid))):
                     raise HTTPException(status_code=400, detail=EMPTY_INPUT_MESSAGE)
-                pid = target_pid
+                pid = target_pid if target_pid is not None else _resolve_run_profile(payload.profile_id, keywords, eff_market)
             else:
-                pid = _resolve_run_profile(payload.profile_id, keywords, payload.target_market)
+                pid = _resolve_run_profile(payload.profile_id, keywords, eff_market)
             return {
                 "step": step,
                 **collect_leads(
                     pid,
                     rows=rows,
                     keywords=keywords or None,
-                    target_market=payload.target_market,
-                    use_keyword_search=use_kw,
+                    target_market=eff_market,
+                    use_keyword_search=use_kw or has_customs_source,
                     channel=active_channel,
+                    channels=active_channels or None,
+                    countries=countries if payload.countries else None,
                 ),
             }
         pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)
         if pid is None:
             raise HTTPException(status_code=400, detail="还没有任何线索，请先执行步骤 ① 搜集或导入线索")
         return run_step(step, pid, run_id=payload.run_id, lead_ids=payload.lead_ids or None)
+    except RpaNotInstalledError as exc:
+        raise HTTPException(status_code=400, detail=exc.install_guide) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -407,8 +448,38 @@ def api_resume(run_id: str) -> dict[str, Any]:
 
 
 @router.get("/pipeline/runs")
-def api_runs() -> dict[str, Any]:
-    return {"items": list_runs()}
+def api_runs(profile_id: int | None = None) -> dict[str, Any]:
+    return {"items": list_runs(profile_id=profile_id)}
+
+
+@router.get("/pipeline/runs/latest")
+def api_latest_run(
+    profile_id: int | None = None,
+    dedup_status: str | None = None,
+    hide_existing: bool = False,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
+    channel: str | None = None,
+    country: str | None = None,
+) -> dict[str, Any]:
+    pid = _optional_profile_id(profile_id) if profile_id is not None else None
+    return get_latest_run_results(
+        pid,
+        dedup_status=dedup_status,
+        hide_existing=hide_existing,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+        channel=channel,
+        country=country,
+    )
+
+
+@router.get("/pipeline/runs/{run_id}/progress")
+def api_run_progress_detail(run_id: str, after_seq: int = 0) -> dict[str, Any]:
+    progress = get_run_progress(run_id, after_seq=after_seq)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="流水线任务不存在")
+    return progress
 
 
 @router.get("/pipeline/runs/{run_id}")
@@ -459,12 +530,23 @@ def api_leads(
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
+    hide_existing: bool = False,
+    dedup_status: str | None = None,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
 ) -> dict[str, Any]:
     pid = _optional_profile_id(profile_id)
     if pid is None:
         return {"items": [], "stats": dict(EMPTY_STATS), "run_scope": "all", "needs_profile": True}
     scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")
     items = _filter_leads(pid, scoped_run_id, tier, channel, status)
+    items = filter_items_by_dedup_query(
+        items,
+        hide_existing=hide_existing,
+        dedup_status=dedup_status,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+    )
     return {
         "items": items,
         "stats": collect_stats(pid, workflow_run_id=scoped_run_id),

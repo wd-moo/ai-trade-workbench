@@ -119,6 +119,9 @@ def test_channels_endpoint_metadata_and_serper_key_security(client):
     required_ids = {
         "google_search",
         "google_maps",
+        "google_maps_rpa",
+        "google_search_rpa",
+        "osm_overpass",
         "duckduckgo",
         "bing",
         "customs_import",
@@ -178,11 +181,14 @@ def test_channels_endpoint_metadata_and_serper_key_security(client):
 
 def test_unconfigured_or_pending_channels_never_fabricate_leads(client):
     client.put("/api/v1/settings", json={"serper_api_key": ""})
-    for bad_channel in ("google_search", "google_maps", "linkedin_search", "b2b_directory", "customs_import", "customer_import", "nonexistent"):
+    for bad_channel in ("google_search", "google_maps", "linkedin_search", "b2b_directory", "customer_import", "nonexistent"):
         r1 = client.post("/api/v1/pipeline/step/collect", json={"channel": bad_channel, "keywords": "pool"})
         assert r1.status_code == 400, f"{bad_channel} 应返回 400"
         r2 = client.post("/api/v1/pipeline/run", json={"channel": bad_channel, "keywords": "pool"})
         assert r2.status_code == 400
+    # customs_import 作为可勾选本地海关库检索源：未导入任何海关数据时真实返回 0 条，绝不造假
+    r_customs = client.post("/api/v1/pipeline/step/collect", json={"channel": "customs_import", "keywords": "pool"})
+    assert r_customs.status_code == 200 and r_customs.json()["imported"]["created"] == 0
     assert client.get("/api/v1/leads", params={"run_id": "all"}).json()["items"] == []
 
 

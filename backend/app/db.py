@@ -550,11 +550,125 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "crm_customers", "source_label", "TEXT")
     _add_column(conn, "crm_customers", "hs_codes_json", "TEXT")
     _add_column(conn, "crm_customers", "customs_summary_json", "TEXT")
+    # 二期智能去重、补全、四层过滤与多源交叉验证扩展列
+    for col, decl in (
+        ("phone", "TEXT"),
+        ("city", "TEXT"),
+        ("address", "TEXT"),
+        ("rating", "REAL"),
+        ("contact_name", "TEXT"),
+        ("social_links_json", "TEXT"),
+        ("extra_contacts_json", "TEXT"),
+        ("sources_json", "TEXT"),
+        ("dedup_status", "TEXT"),
+        ("enriched_fields_json", "TEXT"),
+        ("multi_source_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("low_completeness", "INTEGER NOT NULL DEFAULT 0"),
+        ("matched_customer_id", "INTEGER"),
+    ):
+        _add_column(conn, "leads", col, decl)
+    for col, decl in (
+        ("phone", "TEXT"),
+        ("city", "TEXT"),
+        ("address", "TEXT"),
+        ("contact_name", "TEXT"),
+        ("social_links_json", "TEXT"),
+        ("extra_contacts_json", "TEXT"),
+        ("sources_json", "TEXT"),
+        ("dedup_status", "TEXT"),
+        ("enriched_fields_json", "TEXT"),
+        ("multi_source_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("low_completeness", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        _add_column(conn, "crm_customers", col, decl)
+    for col, decl in (
+        ("channels_json", "TEXT"),
+        ("countries_json", "TEXT"),
+        ("progress_pct", "INTEGER NOT NULL DEFAULT 0"),
+        ("current_channel", "TEXT"),
+        ("current_country", "TEXT"),
+        ("needs_human_intervention", "INTEGER NOT NULL DEFAULT 0"),
+        ("intervention_id", "INTEGER"),
+    ):
+        _add_column(conn, "workflow_runs", col, decl)
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS run_progress_events (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            run_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            level TEXT NOT NULL DEFAULT 'info',
+            stage TEXT,
+            channel TEXT,
+            country TEXT,
+            progress_pct INTEGER NOT NULL DEFAULT 0,
+            found_count INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL,
+            detail_json TEXT,
+            needs_human_intervention INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_progress_run ON run_progress_events(run_id, id);
+
+        CREATE TABLE IF NOT EXISTS robot_state (
+            workspace_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'idle',
+            is_alert INTEGER NOT NULL DEFAULT 0,
+            current_task TEXT,
+            current_run_id TEXT,
+            config_json TEXT NOT NULL DEFAULT '{}',
+            stats_json TEXT NOT NULL DEFAULT '{}',
+            started_at TEXT,
+            paused_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS robot_logs (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            run_id TEXT,
+            level TEXT NOT NULL DEFAULT 'info',
+            category TEXT NOT NULL DEFAULT 'system',
+            message TEXT NOT NULL,
+            detail_json TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_robot_logs_ws ON robot_logs(workspace_id, id);
+
+        CREATE TABLE IF NOT EXISTS robot_interventions (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            run_id TEXT,
+            channel TEXT,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            title TEXT NOT NULL,
+            detail TEXT,
+            resolution TEXT,
+            resolved_action TEXT,
+            created_at TEXT NOT NULL,
+            resolved_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_robot_interventions_ws ON robot_interventions(workspace_id, status, id);
+
+        CREATE TABLE IF NOT EXISTS profile_chat_sessions (
+            session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            profile_id INTEGER,
+            messages_json TEXT NOT NULL DEFAULT '[]',
+            draft_profile_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+
     _migrate_legacy_seed_display_name(conn)
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
-    _raise_schema_version(conn, 7)
+    _raise_schema_version(conn, 8)
 
 
 def _migrate_legacy_seed_display_name(conn: sqlite3.Connection) -> None:

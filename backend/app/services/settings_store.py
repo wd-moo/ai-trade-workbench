@@ -88,6 +88,14 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
     "seed_baoyang_initialized": False,
     "seed_tumbler_initialized": False,
     "module_toggles": default_module_toggles(),
+    "noise_filter_domains": [],
+    "gmaps_scraper_cli_path": "",
+    "robot_report_config": {
+        "enabled": False,
+        "recipient_email": "",
+        "webhook_type": "",
+        "push_time": "18:00",
+    },
 }
 
 
@@ -167,6 +175,13 @@ def get_serper_api_key() -> str:
     return key
 
 
+def get_robot_report_webhook_url() -> str:
+    url = str(_read_local_secrets().get("robot_report_webhook_url") or "")
+    if url:
+        get_redacting_filter().add_secret(url)
+    return url
+
+
 def set_api_key(api_key: str | None, base_url: str | None = None) -> None:
     secrets = _read_local_secrets()
     if api_key is None:
@@ -204,6 +219,19 @@ def set_serper_api_key(serper_api_key: str | None) -> None:
         secrets.pop("serper_api_key", None)
     else:
         secrets["serper_api_key"] = cleaned
+        get_redacting_filter().add_secret(cleaned)
+    _write_local_secrets(secrets)
+
+
+def set_robot_report_webhook_url(webhook_url: str | None) -> None:
+    secrets = _read_local_secrets()
+    if webhook_url is None:
+        return
+    cleaned = webhook_url.strip()
+    if cleaned == "":
+        secrets.pop("robot_report_webhook_url", None)
+    else:
+        secrets["robot_report_webhook_url"] = cleaned
         get_redacting_filter().add_secret(cleaned)
     _write_local_secrets(secrets)
 
