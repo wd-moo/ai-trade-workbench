@@ -34,9 +34,9 @@ export default function App() {
         <Route path="/acquire" element={<Navigate to="/pipeline" replace />} />
         <Route path="/profiles" element={<RedirectToProfilesTab />} />
         <Route path="/leads" element={<LeadPoolPage />} />
-        <Route path="/peer-review" element={<Navigate to="/leads?tab=peer" replace />} />
-        <Route path="/contacts" element={<Navigate to="/leads?tab=clean" replace />} />
-        <Route path="/research" element={<Navigate to="/leads?tab=research" replace />} />
+        <Route path="/peer-review" element={<Navigate to="/leads?tab=ai_deep" replace />} />
+        <Route path="/contacts" element={<Navigate to="/leads" replace />} />
+        <Route path="/research" element={<Navigate to="/leads?tab=ai_deep" replace />} />
         <Route path="/review" element={<ReviewPage />} />
         <Route path="/outreach" element={<Navigate to="/review" replace />} />
         <Route path="/crm" element={<CrmPipelinePage />} />

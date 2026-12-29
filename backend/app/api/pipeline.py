@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from ..config import REPO_ROOT, data_dir, db_path
 from ..db import get_conn, init_db
 from ..services.crm.dedup import filter_items_by_dedup_query, normalize_location_token
+from ..services.crm.importers import MAX_IMPORT_FILE_BYTES, parse_tabular_bytes
 from ..services.export import CUSTOMER_HEADERS, export_response, lead_export_row
 from ..services.jobs import JobStateError, get_contract_job, list_events, transition_job
 from ..services.pipeline.llm import llm_available
@@ -129,6 +130,7 @@ class CleanAndEnrichRequest(BaseModel):
     profile_id: int | None = None
     check_mx: bool = True
     enable_ai_deep: bool = False
+    modules: list[str] | None = None
 
 
 class PromoteLeadsRequest(BaseModel):
@@ -918,6 +920,103 @@ def api_leads_analytics(
     return build_leads_analytics(pid, limit=limit)
 
 
+def _normalize_tabular_lead_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for raw in raw_rows:
+        if not isinstance(raw, dict):
+            continue
+        lowered = {str(k).strip().lower(): str(v or "").strip() for k, v in raw.items() if k is not None}
+        company_name = (
+            lowered.get("company_name")
+            or lowered.get("name")
+            or lowered.get("company")
+            or lowered.get("buyer_name")
+            or lowered.get("importer")
+            or lowered.get("公司")
+            or lowered.get("公司名")
+            or lowered.get("公司名称")
+            or lowered.get("客户名称")
+            or lowered.get("采购商")
+            or ""
+        )
+        website = (
+            lowered.get("website")
+            or lowered.get("url")
+            or lowered.get("domain")
+            or lowered.get("官网")
+            or lowered.get("网址")
+            or ""
+        )
+        email = lowered.get("email") or lowered.get("e-mail") or lowered.get("邮箱") or lowered.get("联系邮箱") or ""
+        phone = lowered.get("phone") or lowered.get("tel") or lowered.get("mobile") or lowered.get("电话") or ""
+        country = lowered.get("country") or lowered.get("market") or lowered.get("国家") or lowered.get("国家/地区") or ""
+        city = lowered.get("city") or lowered.get("城市") or ""
+        contact_name = lowered.get("contact_name") or lowered.get("contact") or lowered.get("联系人") or ""
+        address = lowered.get("address") or lowered.get("地址") or ""
+        notes = lowered.get("notes") or lowered.get("note") or lowered.get("product_desc") or lowered.get("备注") or ""
+        if not company_name and not website and not email:
+            continue
+        out.append(
+            _tag(
+                {
+                    "company_name": company_name,
+                    "website": website,
+                    "email": email,
+                    "phone": phone,
+                    "country": country,
+                    "city": city,
+                    "contact_name": contact_name,
+                    "address": address,
+                    "notes": notes,
+                },
+                "csv_import",
+                "csv",
+            )
+        )
+    if len(out) > 200:
+        raise ValueError("一次最多导入 200 条线索")
+    return out
+
+
+@router.post("/leads/import-file")
+async def api_leads_import_file(
+    profile_id: int | None = None,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    if profile_id is not None:
+        if int(profile_id) < 0:
+            raise HTTPException(status_code=400, detail="无效的 profile_id")
+        if int(profile_id) == 0:
+            pid = None
+        else:
+            if get_profile(int(profile_id)) is None:
+                raise HTTPException(status_code=404, detail="档案不存在")
+            pid = int(profile_id)
+    else:
+        pid = _optional_profile_id(None)
+    raw = await file.read(MAX_IMPORT_FILE_BYTES + 1)
+    if len(raw) > MAX_IMPORT_FILE_BYTES:
+        raise HTTPException(status_code=400, detail="导入文件过大（上限 2MB）")
+    try:
+        parsed_rows = parse_tabular_bytes(raw, file.filename or "")
+        rows = _normalize_tabular_lead_rows(parsed_rows)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not rows:
+        raise HTTPException(status_code=400, detail="文件中没有可导入的线索（需含公司名、官网或邮箱列）")
+    try:
+        imported = import_rows(pid, rows, source_type="import")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    items = [lead for lid in imported["lead_ids"] if (lead := get_lead(lid)) is not None]
+    return {
+        **imported,
+        "items": items,
+        "requires_human_gate": True,
+        "auto_send": False,
+    }
+
+
 @router.post("/leads/import")
 def api_leads_import(payload: ImportRequest) -> dict[str, Any]:
     if payload.profile_id is not None:
@@ -968,11 +1067,14 @@ def api_leads_clean_and_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]
 @router.post("/leads/ai-deep-enrich")
 def api_leads_ai_deep_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]:
     try:
-        return ai_deep_enrich_leads(
+        res = ai_deep_enrich_leads(
             payload.lead_ids or None,
             profile_id=payload.profile_id,
             check_mx=payload.check_mx,
         )
+        if payload.modules is not None:
+            res["selected_modules"] = list(payload.modules)
+        return res
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

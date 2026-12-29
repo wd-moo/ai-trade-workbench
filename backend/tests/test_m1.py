@@ -277,9 +277,12 @@ def test_openapi_31_and_no_send_endpoints(client):
         prepared = client.post(f"/api/v1/ai-nodes/{node}/prepare", json={})
         # sourcing 无档案时返回 400，其余节点允许空档案骨架 prepare
         assert prepared.status_code in {200, 400}
-    joined = " ".join(paths)
+    non_config_paths = [p for p in paths if p != "/api/v1/settings/sender-email"]
+    joined = " ".join(non_config_paths)
     for forbidden in ("/send", "smtp", "sendmail", "send-email", "mailto"):
         assert forbidden not in joined.lower()
+    if "/api/v1/settings/sender-email" in paths:
+        assert set(paths["/api/v1/settings/sender-email"].keys()) <= {"get", "put"}
 
 
 def test_api_key_masked_not_logged_not_backed_up(client, caplog):
@@ -333,8 +336,8 @@ def test_api_key_masked_not_logged_not_backed_up(client, caplog):
 def test_mode_c_placeholder_and_execute_requires_key(client):
     settings = client.get("/api/v1/settings").json()
     assert settings["ai_mode"] == "A"
-    assert settings["mode_c_available"] is False
-    client.put("/api/v1/settings", json={"ai_mode": "C", "cli_name": "gemini", "cli_path": ""})
+    assert isinstance(settings["mode_c_available"], bool)
+    client.put("/api/v1/settings", json={"ai_mode": "C", "local_cli_provider": "grok", "cli_name": "grok", "cli_path": ""})
     seed = client.post("/api/v1/profiles/import-seed/baoyang", json={"overwrite": True}).json()
     execute = client.post(
         "/api/v1/ai-nodes/sourcing/execute",

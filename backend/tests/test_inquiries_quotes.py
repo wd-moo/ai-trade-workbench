@@ -187,7 +187,7 @@ def test_parse_generate_review_gate_and_no_send(client):
     html = blocked_html
 
     spec = client.get("/openapi.json").json()
-    joined = " ".join(spec.get("paths", {}))
+    joined = " ".join(p for p in spec.get("paths", {}) if p != "/api/v1/settings/sender-email")
     for forbidden in ("/send", "smtp", "sendmail", "send-email"):
         assert forbidden not in joined.lower()
     assert "/api/v1/inquiries/quotes/generate" in spec.get("paths", {})

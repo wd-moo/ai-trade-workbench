@@ -1158,7 +1158,10 @@ export default function PipelinePage() {
                     ⏱ {busy ? formatTimer(elapsedSeconds) : `完成耗时 ${formatTimer(lastElapsedSeconds || 0)}`}
                   </span>
                 ) : null}
-                <Link className="ecs-op-link" to="/leads">
+                <Link
+                  className="ecs-op-link"
+                  to={hasStartedCurrentRun ? "/leads?run_id=latest" : "/leads"}
+                >
                   前往线索池导入 / 清洗 →
                 </Link>
               </div>
@@ -1294,10 +1297,20 @@ export default function PipelinePage() {
                   </Link>
                 </h3>
                 {latestResults?.run_id ? (
-                  <span className="muted" style={{ fontSize: 12 }}>
-                    批次 #{latestResults.run_id} ·{" "}
-                    {formatDateTimeShort(latestResults.run?.created_at)}
-                  </span>
+                  <>
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      批次 #{latestResults.run_id} ·{" "}
+                      {formatDateTimeShort(latestResults.run?.created_at)}
+                    </span>
+                    <Link
+                      className="ecs-op-link"
+                      to={`/leads?run_id=latest${
+                        selectedProfileId ? `&profile_id=${selectedProfileId}` : ""
+                      }`}
+                    >
+                      在线索池筛选与清洗本批次 →
+                    </Link>
+                  </>
                 ) : null}
               </div>
 
@@ -1580,7 +1593,10 @@ export default function PipelinePage() {
                   断点续跑最近批次（#{overview.runs[0].run_id}）
                 </button>
               ) : null}
-              <Link className="btn" to="/leads">
+              <Link
+                className="btn"
+                to={hasStartedCurrentRun ? "/leads?run_id=latest" : "/leads"}
+              >
                 进入客户线索池
               </Link>
               <Link className="btn" to="/review">

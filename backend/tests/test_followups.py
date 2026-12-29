@@ -310,7 +310,7 @@ def test_zero_auto_send_and_skip(client):
     skipped = client.post(f"/api/v1/followups/tasks/{task['id']}/skip", json={"reason": "本周先不跟"})
     assert skipped.status_code == 200, skipped.text
     spec = client.get("/openapi.json").json()
-    joined = " ".join(spec.get("paths", {}))
+    joined = " ".join(p for p in spec.get("paths", {}) if p != "/api/v1/settings/sender-email")
     for forbidden in ("/send", "smtp", "sendmail", "send-email"):
         assert forbidden not in joined.lower()
     workbench = client.get("/api/v1/followups/workbench").json()

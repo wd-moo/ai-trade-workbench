@@ -268,7 +268,7 @@ def test_crm_zero_auto_send_and_manual_create(client):
     samples = client.get("/api/v1/crm/samples").json()
     assert samples["auto_send"] is False
     spec = client.get("/openapi.json").json()
-    joined = " ".join(spec.get("paths", {}))
+    joined = " ".join(p for p in spec.get("paths", {}) if p != "/api/v1/settings/sender-email")
     for forbidden in ("/send", "smtp", "sendmail", "send-email"):
         assert forbidden not in joined.lower()
     crm_paths = [path for path in spec.get("paths", {}) if path.startswith("/api/v1/crm")]

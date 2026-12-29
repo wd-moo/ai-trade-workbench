@@ -723,8 +723,9 @@ def customer_detail(customer_id: int, profile_id: int | None = None) -> dict[str
                 "created_at": sample.get("created_at") or "",
             }
         )
+    enriched_customer = strip_private_customer_fields(enrich_customers([customer]))[0]
     return {
-        "customer": customer,
+        "customer": enriched_customer,
         "activities": activities,
         "timeline": timeline,
         "samples": samples,

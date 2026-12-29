@@ -176,7 +176,7 @@ export default function OverviewPage() {
         moduleLabel: "客户线索池",
         count: cleanedReadyLeadsCount,
         pct: Math.min(100, Math.round((cleanedReadyLeadsCount / base) * 100)),
-        to: "/leads?tab=clean&lifecycle_status=ready",
+        to: "/leads?tab=all&lifecycle_status=ready",
         hint: `含有效邮箱线索 ${validEmailLeadsCount} 家`,
       },
       {
@@ -548,7 +548,7 @@ export default function OverviewPage() {
               <button
                 type="button"
                 className={peerPendingCount > 0 ? "navy" : ""}
-                onClick={() => navigate("/leads?tab=peer")}
+                onClick={() => navigate("/leads?tab=ai_deep")}
               >
                 去拍板
               </button>

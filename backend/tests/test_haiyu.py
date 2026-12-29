@@ -127,7 +127,7 @@ def test_pipeline_isolation_review_and_resume(client):
     assert "false" in text
 
     spec = client.get("/openapi.json").json()
-    joined = " ".join(spec.get("paths", {}))
+    joined = " ".join(p for p in spec.get("paths", {}) if p != "/api/v1/settings/sender-email")
     for forbidden in ("/send", "smtp", "sendmail", "send-email"):
         assert forbidden not in joined.lower()
 

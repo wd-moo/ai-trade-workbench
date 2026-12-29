@@ -526,8 +526,16 @@ def api_export_customers(
     format: str = Query("csv"),
     profile_id: int | str | None = None,
     scope: str | None = None,
+    product: str | None = None,
+    country: str | None = None,
+    city: str | None = None,
     tier: str | None = None,
+    source_channel: str | None = None,
     channel: str | None = None,
+    has_email: bool | None = None,
+    outreach_status: str | None = None,
+    needs_cleaning: bool | None = None,
+    q: str | None = None,
     status: str | None = None,
     stage: str | None = None,
     run_id: str | None = None,
@@ -535,15 +543,23 @@ def api_export_customers(
     pid, _ = _resolve_customer_filter_profile_id(profile_id, scope=scope, default_all=True)
     items = _enrich_customers(overview(pid).get("customers") or [])
     wanted_stage = stage or status
+    items = filter_enriched_customers(
+        items,
+        country=country,
+        city=city,
+        product=product,
+        stage=wanted_stage,
+        tier=tier,
+        source_channel=source_channel,
+        channel=channel,
+        has_email=has_email,
+        outreach_status=outreach_status,
+        needs_cleaning=needs_cleaning,
+        q=q,
+    )
     rows = []
     for item in items:
         lead = item.get("_lead") or {}
-        if tier and (item.get("tier") or "") != tier:
-            continue
-        if channel and item.get("acquisition_channel") != normalize_channel(channel):
-            continue
-        if wanted_stage and item.get("stage") != wanted_stage:
-            continue
         if run_id and lead.get("workflow_run_id") != run_id:
             continue
         contacts = lead.get("contacts") or []

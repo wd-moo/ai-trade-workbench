@@ -380,11 +380,22 @@ export interface DedupCounts {
   noise_filtered?: number;
 }
 
+export type LeadLifecycleStatus =
+  | "raw"
+  | "cleaning"
+  | "needs_review"
+  | "ready"
+  | "promoted"
+  | "rejected";
+
 export interface Lead {
   id: number;
   profile_id?: number | null;
   profile_ids?: number[];
   profile_names?: string[];
+  target_product?: string;
+  target_products?: string[];
+  normalized_target_product?: string;
   company_name: string;
   website: string;
   domain?: string;
@@ -394,13 +405,21 @@ export interface Lead {
   email?: string;
   address?: string;
   contact_name?: string;
+  product_keywords?: string;
+  notes?: string;
+  social_links?: string[];
   exclusion_flag?: string;
   exclusion_reason?: string;
   pipeline_status: string;
+  lifecycle_status?: LeadLifecycleStatus | string;
+  ai_review_decision?: string | null;
+  enrichment?: JsonMap | null;
+  clean_stage?: JsonMap | null;
   last_completed_stage?: string;
   fail_reason?: string | null;
   tier?: string;
   score?: number | null;
+  match_reason?: string;
   website_title?: string;
   website_excerpt?: string;
   contacts?: Contact[];
@@ -427,9 +446,112 @@ export interface Lead {
   low_completeness?: boolean | number;
   enriched_fields?: string[];
   matched_customer_id?: number | null;
+  crm_customer_id?: number | null;
+  in_crm?: boolean;
+  promoted_at?: string | null;
   workflow_run_id?: string | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface LeadsQueryResponse {
+  items: Lead[];
+  total?: number;
+  stats?: PipelineStats;
+  run_scope?: string;
+  selected_run_id?: string | null;
+  needs_profile?: boolean;
+  product_groups?: { product_key: string; product_label: string; count: number; profile_ids: number[] }[];
+  auto_send?: boolean;
+}
+
+export interface LeadImportResult {
+  created: number;
+  duplicates: number;
+  merged_enriched?: number;
+  duplicate_unchanged?: number;
+  suppressed_skipped?: number;
+  noise_filtered?: number;
+  multi_source_verified?: number;
+  lead_ids: number[];
+  input_count?: number;
+  items?: Lead[];
+  requires_human_gate?: boolean;
+  auto_send?: boolean;
+}
+
+export interface LeadCleanEnrichResult {
+  processed: number;
+  counts: { ready?: number; needs_review?: number; rejected?: number };
+  dedup_merged_count: number;
+  enable_ai_deep: boolean;
+  llm_calls: number;
+  lead_ids: number[];
+  skipped_promoted: number[];
+  missing_ids: number[];
+  items: Lead[];
+  selected_modules?: string[];
+  requires_human_gate: boolean;
+  auto_send: boolean;
+}
+
+export interface LeadPromoteResult {
+  selected_count: number;
+  created_count: number;
+  merged_count: number;
+  skipped_count: number;
+  promoted: number;
+  created_customers: number;
+  merged_customers: number;
+  promoted_lead_ids: number[];
+  customer_ids: number[];
+  already_promoted: number[];
+  ineligible: { lead_id: number; lifecycle_status: string; reason: string }[];
+  missing_ids: number[];
+  items: Lead[];
+  requires_human_gate: boolean;
+  auto_send: boolean;
+}
+
+export interface LeadAnalyticsHistoryItem {
+  run_id: string;
+  profile_id?: number | null;
+  status?: string;
+  created_at?: string;
+  searched_at?: string;
+  keywords: string[];
+  keyword_mode?: string;
+  countries: string[];
+  cities: string[];
+  channels: string[];
+  raw_count: number;
+  cleaned_count: number;
+  valid_email_count: number;
+  promoted_count: number;
+  effective_rate_pct: number;
+}
+
+export interface LeadsAnalyticsSummary {
+  total_runs: number;
+  total_leads: number;
+  raw_count: number;
+  uncleaned_count: number;
+  cleaned_count: number;
+  rejected_count: number;
+  valid_email_count: number;
+  promoted_count: number;
+  effective_rate_pct: number;
+  cleaning_pass_rate_pct: number;
+  valid_email_rate_pct: number;
+  promotion_rate_pct: number;
+}
+
+export interface LeadsAnalyticsResponse {
+  history: LeadAnalyticsHistoryItem[];
+  runs: LeadAnalyticsHistoryItem[];
+  summary: LeadsAnalyticsSummary;
+  overall: LeadsAnalyticsSummary;
+  auto_send: boolean;
 }
 
 export interface PeerReviewItem {
@@ -482,6 +604,8 @@ export interface WorkflowRun {
   channels?: string[];
   countries?: string[];
   cities?: string[];
+  keywords?: string[];
+  keyword_mode?: string;
   needs_human_intervention?: boolean;
   intervention_id?: number | null;
   stats?: PipelineStats;
@@ -584,6 +708,10 @@ export interface ReviewFlag {
 export interface ReviewItem {
   lead_id: number;
   draft_id: number;
+  round?: number;
+  total_rounds?: number;
+  progress_label?: string;
+  template_id?: number | null;
   company_name: string;
   website: string;
   country?: string;
@@ -605,12 +733,71 @@ export interface ReviewItem {
     review_label?: string;
   } | null;
   review_label?: string;
+  requires_human_gate?: boolean;
+  auto_send?: boolean;
   status?: string;
   subject?: string;
   body_en?: string;
+  body_zh?: string;
   website_title?: string;
   website_excerpt?: string;
   follow_ups?: Draft[];
+}
+
+export interface SenderEmailConfig {
+  display_name: string;
+  sender_name?: string;
+  email: string;
+  email_address?: string;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_tls: boolean;
+  use_tls?: boolean;
+  smtp_ssl: boolean;
+  smtp_username: string;
+  smtp_password_configured: boolean;
+  smtp_password_set?: boolean;
+  smtp_password_masked: string;
+  configured: boolean;
+  auto_send: false;
+  requires_human_gate: true;
+}
+
+export interface OutreachTemplateVariable {
+  key: string;
+  token: string;
+  label: string;
+}
+
+export interface OutreachTemplate {
+  id: number;
+  workspace_id?: string;
+  name: string;
+  subject_template: string;
+  body_en_template: string;
+  body_zh_template: string;
+  is_default: boolean;
+  is_builtin: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface OutreachTemplatesResponse {
+  items: OutreachTemplate[];
+  variables: OutreachTemplateVariable[];
+  requires_human_gate: boolean;
+  auto_send: boolean;
+}
+
+export interface OutreachGenerateResponse {
+  generated: number;
+  skipped?: number;
+  template_id?: number | null;
+  template_name?: string;
+  draft_ids?: number[];
+  items?: ReviewItem[];
+  requires_human_gate: boolean;
+  auto_send: boolean;
 }
 
 export interface CrmCustomer {
@@ -618,6 +805,8 @@ export interface CrmCustomer {
   profile_id: number | null;
   profile_ids?: number[];
   profile_names?: string[];
+  target_product?: string;
+  target_products?: string[];
   lead_id?: number | null;
   company_name: string;
   domain?: string;
@@ -625,11 +814,20 @@ export interface CrmCustomer {
   country?: string;
   city?: string;
   phone?: string;
+  whatsapp?: string;
+  address?: string;
   contact_name?: string;
+  contact_title?: string;
+  product_interest?: string;
   tier?: string;
   email?: string;
   mx_status?: string;
+  has_email?: boolean;
+  outreach_status?: string;
+  needs_cleaning?: boolean;
   stage: string;
+  source_channel?: string;
+  source_label?: string;
   acquisition_channel?: string;
   acquisition_channel_label?: string;
   sources?: string[];
@@ -638,12 +836,87 @@ export interface CrmCustomer {
   multi_source_verified?: boolean | number;
   low_completeness?: boolean | number;
   enriched_fields?: string[];
+  estimated_value?: number | null;
   expected_amount_usd?: number | null;
   next_action?: string;
   next_action_due?: string;
+  next_followup_at?: string;
   notes?: string;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface CrmAnalyticsResponse {
+  selected_profile_id: number | null;
+  profile_scope: string;
+  total_customers: number;
+  won_count: number;
+  won_rate: number;
+  expected_amount_usd: number;
+  country_distribution: {
+    country: string;
+    count: number;
+    won_count: number;
+    expected_amount_usd: number;
+    share_pct: number;
+    won_rate: number;
+  }[];
+  stage_funnel: {
+    total: number;
+    counts: Record<string, number>;
+    amounts: Record<string, number>;
+    stages: {
+      stage: string;
+      label: string;
+      count: number;
+      amount_usd: number;
+      share_pct: number;
+    }[];
+    conversions: { from: string; to: string; from_label: string; to_label: string; rate: number }[];
+    won_rate: number;
+    expected_amount_usd: number;
+  };
+  tier_distribution: {
+    tier: string;
+    count: number;
+    share_pct: number;
+    won_count: number;
+    won_rate: number;
+    expected_amount_usd: number;
+  }[];
+  tier_counts: Record<string, number>;
+  source_channel_conversion: {
+    source_channel: string;
+    label: string;
+    total: number;
+    contacted_or_beyond: number;
+    replied_or_beyond: number;
+    won_count: number;
+    expected_amount_usd: number;
+    contact_rate: number;
+    reply_rate: number;
+    won_rate: number;
+  }[];
+  profile_comparison: {
+    profile_id: number | null;
+    profile_name: string;
+    customer_count: number;
+    lead_count: number;
+    tier_a_count: number;
+    contacted_or_beyond: number;
+    replied_or_beyond: number;
+    won_count: number;
+    contact_rate: number;
+    won_rate: number;
+    expected_amount_usd: number;
+  }[];
+  recent_activity_trend: {
+    date: string;
+    count: number;
+    by_type: Record<string, number>;
+  }[];
+  requires_human_gate: boolean;
+  auto_send: boolean;
 }
 
 export interface CrmFunnel {

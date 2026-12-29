@@ -96,6 +96,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  getSenderEmail: () =>
+    request<import("./types").SenderEmailConfig>("/api/v1/settings/sender-email"),
+  saveSenderEmail: (payload: Record<string, unknown>) =>
+    request<import("./types").SenderEmailConfig>("/api/v1/settings/sender-email", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
   listLocalClis: (refresh = false) =>
     request<import("./types").LocalCliScan>(
       refresh ? "/api/v1/settings/local-clis?refresh=true" : "/api/v1/settings/local-clis",
@@ -190,8 +197,88 @@ export const api = {
       })}`,
     ),
   loadTrial: () => request<{ ok: boolean }>("/api/v1/pipeline/load-trial", { method: "POST" }),
+  listPipelineRuns: (profileId?: number | string | null) =>
+    request<{ items: import("./types").WorkflowRun[] }>(
+      `/api/v1/pipeline/runs${queryString({
+        profile_id:
+          profileId != null && profileId !== "" && profileId !== "all"
+            ? String(profileId)
+            : undefined,
+      })}`,
+    ),
   listLeads: (params: Record<string, string | undefined> = {}) =>
-    request<{ items: import("./types").Lead[] }>(`/api/v1/leads${queryString(params)}`),
+    request<import("./types").LeadsQueryResponse>(`/api/v1/leads${queryString(params)}`),
+  leadsAnalytics: (params: { profile_id?: string | number | null; limit?: number } = {}) =>
+    request<import("./types").LeadsAnalyticsResponse>(
+      `/api/v1/leads/analytics${queryString({
+        profile_id:
+          params.profile_id != null && params.profile_id !== ""
+            ? String(params.profile_id)
+            : undefined,
+        limit: params.limit != null ? String(params.limit) : undefined,
+      })}`,
+    ),
+  importLeads: (payload: {
+    profile_id?: number | null;
+    rows?: Record<string, unknown>[];
+    urls?: string[];
+    csv_text?: string;
+  }) =>
+    request<import("./types").LeadImportResult>("/api/v1/leads/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importLeadsFile: (file: File, profileId?: number | null) => {
+    const form = new FormData();
+    form.append("file", file);
+    const qs = queryString({
+      profile_id: profileId != null && profileId > 0 ? String(profileId) : undefined,
+    });
+    return request<import("./types").LeadImportResult>(`/api/v1/leads/import-file${qs}`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  cleanAndEnrichLeads: (payload: {
+    lead_ids?: number[];
+    profile_id?: number | null;
+    check_mx?: boolean;
+    enable_ai_deep?: false;
+  }) =>
+    request<import("./types").LeadCleanEnrichResult>("/api/v1/leads/clean-and-enrich", {
+      method: "POST",
+      body: JSON.stringify({
+        lead_ids: payload.lead_ids || [],
+        profile_id: payload.profile_id ?? undefined,
+        check_mx: payload.check_mx ?? true,
+        enable_ai_deep: false,
+      }),
+    }),
+  aiDeepEnrichLeads: (payload: {
+    lead_ids?: number[];
+    profile_id?: number | null;
+    check_mx?: boolean;
+    modules?: string[];
+  }) =>
+    request<import("./types").LeadCleanEnrichResult>("/api/v1/leads/ai-deep-enrich", {
+      method: "POST",
+      body: JSON.stringify({
+        lead_ids: payload.lead_ids || [],
+        profile_id: payload.profile_id ?? undefined,
+        check_mx: payload.check_mx ?? true,
+        enable_ai_deep: true,
+        modules: payload.modules,
+      }),
+    }),
+  promoteLeads: (payload: {
+    lead_ids: number[];
+    profile_id?: number | null;
+    allowed_lifecycles?: string[];
+  }) =>
+    request<import("./types").LeadPromoteResult>("/api/v1/leads/promote", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   pipelineStep: (step: string, payload: Record<string, unknown>) =>
     request<import("./types").StepResult>(`/api/v1/pipeline/step/${step}`, {
       method: "POST",
@@ -233,15 +320,64 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // ---------- 开发信（人工审核） ----------
-  reviewQueue: () =>
+  // ---------- 开发信（人工审核与模板） ----------
+  reviewQueue: (profileId?: number | null) =>
     request<{
       items: import("./types").ReviewItem[];
       auto_send: boolean;
       review_label?: string;
       signature_hint?: string;
       needs_signature_before_send?: boolean;
-    }>("/api/v1/review-queue"),
+    }>(
+      `/api/v1/review-queue${queryString({
+        profile_id: profileId != null ? String(profileId) : undefined,
+      })}`,
+    ),
+  listOutreachTemplates: () =>
+    request<import("./types").OutreachTemplatesResponse>("/api/v1/outreach-templates"),
+  createOutreachTemplate: (payload: {
+    name: string;
+    subject_template: string;
+    body_en_template: string;
+    body_zh_template?: string;
+    is_default?: boolean;
+  }) =>
+    request<import("./types").OutreachTemplate>("/api/v1/outreach-templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateOutreachTemplate: (
+    id: number,
+    payload: Partial<{
+      name: string;
+      subject_template: string;
+      body_en_template: string;
+      body_zh_template: string;
+      is_default: boolean;
+    }>,
+  ) =>
+    request<import("./types").OutreachTemplate>(`/api/v1/outreach-templates/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  setDefaultOutreachTemplate: (id: number) =>
+    request<import("./types").OutreachTemplate>(`/api/v1/outreach-templates/${id}/set-default`, {
+      method: "POST",
+    }),
+  deleteOutreachTemplate: (id: number) =>
+    request<{ ok: boolean; deleted_id: number }>(`/api/v1/outreach-templates/${id}`, {
+      method: "DELETE",
+    }),
+  generateOutreachDrafts: (payload: {
+    profile_id?: number | null;
+    lead_ids?: number[];
+    customer_ids?: number[];
+    template_id?: number | null;
+  }) =>
+    request<import("./types").OutreachGenerateResponse>("/api/v1/outreach-templates/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   saveDraft: (draftId: number, payload: Record<string, unknown>) =>
     request<import("./types").ReviewItem>(`/api/v1/review-queue/${draftId}/save`, {
       method: "POST",
@@ -269,6 +405,16 @@ export const api = {
   // ---------- 客户管理（CRM）与导入 ----------
   crmOverview: (params: Record<string, string | undefined> = {}) =>
     request<import("./types").CrmOverview>(`/api/v1/crm/overview${queryString(params)}`),
+  crmAnalytics: (params: { profile_id?: string | number | null; days?: number } = {}) =>
+    request<import("./types").CrmAnalyticsResponse>(
+      `/api/v1/crm/analytics${queryString({
+        profile_id:
+          params.profile_id != null && params.profile_id !== ""
+            ? String(params.profile_id)
+            : undefined,
+        days: params.days != null ? String(params.days) : undefined,
+      })}`,
+    ),
   crmCustomers: (params: Record<string, string | undefined> = {}) =>
     request<{
       items: import("./types").CrmCustomer[];
@@ -285,30 +431,45 @@ export const api = {
       })}`,
       { method: "POST" },
     ),
-  importCustomsFile: (file: File, options?: { profileId?: number | null; sourceLabel?: string }) => {
+  importCustomsFile: (
+    file: File,
+    options?: { profileId?: number | null; sourceLabel?: string; directImport?: boolean },
+  ) => {
     const form = new FormData();
     form.append("file", file);
     if (options?.profileId) form.append("profile_id", String(options.profileId));
     if (options?.sourceLabel) form.append("source_label", options.sourceLabel);
+    if (options?.directImport) form.append("direct_import", "true");
     return request<import("./types").CrmImportCustomsResult>("/api/v1/crm/import/customs", {
       method: "POST",
       body: form,
     });
   },
-  importCustomsText: (payload: { csv_text: string; profile_id?: number | null; source_label?: string }) =>
+  importCustomsText: (payload: {
+    csv_text: string;
+    profile_id?: number | null;
+    source_label?: string;
+    direct_import?: boolean;
+  }) =>
     request<import("./types").CrmImportCustomsResult>("/api/v1/crm/import/customs", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   importCustomersFile: (
     file: File,
-    options?: { profileId?: number | null; sourceLabel?: string; sourceChannel?: string },
+    options?: {
+      profileId?: number | null;
+      sourceLabel?: string;
+      sourceChannel?: string;
+      directImport?: boolean;
+    },
   ) => {
     const form = new FormData();
     form.append("file", file);
     if (options?.profileId) form.append("profile_id", String(options.profileId));
     if (options?.sourceLabel) form.append("source_label", options.sourceLabel);
     if (options?.sourceChannel) form.append("source_channel", options.sourceChannel);
+    if (options?.directImport) form.append("direct_import", "true");
     return request<import("./types").CrmImportCustomersResult>("/api/v1/crm/import/customers", {
       method: "POST",
       body: form,
@@ -319,6 +480,7 @@ export const api = {
     profile_id?: number | null;
     source_label?: string;
     source_channel?: string;
+    direct_import?: boolean;
   }) =>
     request<import("./types").CrmImportCustomersResult>("/api/v1/crm/import/customers", {
       method: "POST",

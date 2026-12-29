@@ -1072,3 +1072,38 @@ def test_outreach_round_progress_labels_and_sender_email_security(client):
     # 非法邮箱或端口返回 400
     assert client.put("/api/v1/settings/sender-email", json={"email": "invalid-email"}).status_code == 400
     assert client.put("/api/v1/settings/sender-email", json={"smtp_port": 70000}).status_code == 400
+
+
+def test_leads_import_file_and_ai_deep_modules_contract(client):
+    _clear_profiles(client)
+    prof = _create_profile(client, name="线索文件导入联调画像", target_product="Solar Garden Light")
+    csv_bytes = (
+        "公司名称,官网,邮箱,国家,城市\n"
+        "Nordic Solar Retail AB,https://nordic-solar.example.test,buying@nordic-solar.example.test,Sweden,Stockholm\n"
+    ).encode("utf-8-sig")
+
+    imp = client.post(
+        f"/api/v1/leads/import-file?profile_id={prof['id']}",
+        files={"file": ("leads.csv", csv_bytes, "text/csv")},
+    )
+    assert imp.status_code == 200, imp.text
+    imp_body = imp.json()
+    assert imp_body["created"] == 1
+    assert imp_body["auto_send"] is False
+    lead_id = imp_body["lead_ids"][0]
+
+    deep = client.post(
+        "/api/v1/leads/ai-deep-enrich",
+        json={
+            "lead_ids": [lead_id],
+            "profile_id": prof["id"],
+            "check_mx": False,
+            "modules": ["crawl_products", "peer_review", "tier_pitch"],
+        },
+    )
+    assert deep.status_code == 200, deep.text
+    deep_body = deep.json()
+    assert deep_body["processed"] == 1
+    assert deep_body["selected_modules"] == ["crawl_products", "peer_review", "tier_pitch"]
+    assert deep_body["auto_send"] is False
+    assert deep_body["requires_human_gate"] is True

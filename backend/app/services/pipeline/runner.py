@@ -407,6 +407,7 @@ def import_rows(
     multi_verified_count = 0
     lead_ids: list[int] = []
     touched_lead_ids: list[int] = []
+    newly_linked_lead_ids: list[int] = []
     skipped_records: list[dict[str, Any]] = []
     created_in_batch_ids: set[int] = set()
     batch_enriched_by_lead: dict[int, list[str]] = {}
@@ -500,6 +501,7 @@ def import_rows(
         if matched_lead is not None:
             duplicates += 1
             lid_existing = int(matched_lead["id"])
+            prev_pids = set(merge_profile_ids(matched_lead.get("profile_id"), matched_lead.get("profile_ids")))
             l_patch, lead_enriched, l_status = build_nondestructive_merge_patch(matched_lead, cand, is_customer=False)
             new_primary_email = l_patch.pop("_new_primary_email", "")
             prev_enriched = batch_enriched_by_lead.get(lid_existing, [])
@@ -541,6 +543,8 @@ def import_rows(
             lead_ids.append(lid)
             if lid not in touched_lead_ids:
                 touched_lead_ids.append(lid)
+            if eff_pid is not None and eff_pid not in prev_pids and lid not in newly_linked_lead_ids:
+                newly_linked_lead_ids.append(lid)
             if final_status == "merged_enriched":
                 merged_enriched += 1
             elif final_status != "new":
@@ -645,6 +649,7 @@ def import_rows(
         "multi_source_verified": multi_verified_count,
         "lead_ids": lead_ids,
         "touched_lead_ids": touched_lead_ids,
+        "newly_linked_lead_ids": newly_linked_lead_ids,
         "skipped_records": skipped_records,
         "input_count": len(rows),
     }
@@ -1159,6 +1164,17 @@ def run_pipeline(
             )
         if incoming:
             imported = import_rows(profile_id, incoming, workflow_run_id=run_id, source_type="pipeline")
+            if not resume_run_id:
+                for nl_id in imported.get("newly_linked_lead_ids") or []:
+                    nl_lead = get_lead(int(nl_id))
+                    if nl_lead and nl_lead.get("status") != "suppressed" and nl_lead.get("pipeline_status") != "suppressed":
+                        update_lead(
+                            int(nl_id),
+                            workflow_run_id=run_id,
+                            pipeline_status="queued",
+                            last_completed_stage="intake",
+                            fail_reason=None,
+                        )
         intake_job = transition_job(
             intake_job["id"],
             "completed",
