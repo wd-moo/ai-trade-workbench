@@ -108,7 +108,13 @@ def test_schema_v10_tables_columns_and_migration_from_v9(client, tmp_path):
     )
     migrate_schema(raw_conn)
     upgraded_ver = raw_conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()["value"]
-    assert upgraded_ver == "10"
+    assert int(upgraded_ver) >= 11
+    upgraded_tables = {
+        r["name"]
+        for r in raw_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    assert "search_templates" in upgraded_tables
+    assert "outreach_templates" in upgraded_tables
     legacy_row = raw_conn.execute(
         "SELECT lifecycle_status, enrichment_json, clean_stage_json, crm_customer_id FROM leads WHERE id = 1"
     ).fetchone()
