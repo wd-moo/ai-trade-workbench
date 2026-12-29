@@ -242,7 +242,7 @@ def prepare_node(node: str, body: dict[str, Any]) -> dict[str, Any]:
         "hint": (
             "请复制提示词，打开所选网页 AI，将返回的 JSON 粘贴回系统。"
             if mode == "A"
-            else "当前为直连或 CLI 模式，可调用 execute；也可仍使用粘贴回填。"
+            else "当前为模式 B（API 直连）或模式 C（本机 CLI），可调用 execute；也可仍使用粘贴回填。"
         ),
     }
 

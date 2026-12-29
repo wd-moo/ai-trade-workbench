@@ -18,6 +18,7 @@ from .followups import (
     api_remove_suppression,
 )
 
+from ..services.crm.analytics import build_crm_analytics
 from ..services.crm.customers import (
     add_note,
     advance_stage,
@@ -25,11 +26,13 @@ from ..services.crm.customers import (
     create_manual_customer,
     customer_detail,
     empty_overview,
+    enrich_customers,
+    filter_enriched_customers,
     import_eligible_leads,
     overview,
     patch_customer,
+    strip_private_customer_fields,
 )
-from ..services.crm.dedup import filter_items_by_dedup_query
 from ..services.crm.importers import (
     MAX_IMPORT_FILE_BYTES,
     import_customer_directory,
@@ -49,8 +52,7 @@ from ..services.crm.samples import (
 )
 from ..services.crm.store import STAGE_LABELS
 from ..services.export import CUSTOMER_HEADERS, export_response
-from ..services.pipeline.channels import channel_label, normalize_channel
-from ..services.pipeline.store import get_lead
+from ..services.pipeline.channels import normalize_channel
 from ..services.pipeline.runner import current_profile_id
 from ..services.profile_links import safe_optional_profile_id
 from ..services.profiles import get_profile, list_profiles
@@ -64,6 +66,13 @@ class CustomerCreate(BaseModel):
     website: str | None = None
     domain: str | None = None
     country: str | None = None
+    city: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    contact_name: str | None = None
+    source_channel: str | None = None
+    acquisition_channel: str | None = None
+    source_label: str | None = None
     tier: str | None = None
     email: str | None = None
     stage: str | None = None
@@ -78,6 +87,12 @@ class CustomerPatch(BaseModel):
     company_name: str | None = None
     website: str | None = None
     country: str | None = None
+    city: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    contact_name: str | None = None
+    source_channel: str | None = None
+    acquisition_channel: str | None = None
     tier: str | None = None
     email: str | None = None
     stage: str | None = None
@@ -234,28 +249,26 @@ def _resolve_customer_mutation_profile_id(explicit: int | str | None = None) -> 
 
 
 def _enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    out = []
-    for item in items:
-        lead = get_lead(int(item["lead_id"])) if item.get("lead_id") else None
-        raw_channel = item.get("acquisition_channel") or (lead.get("acquisition_channel") if lead else "") or "unknown"
-        enriched = dict(item)
-        enriched["acquisition_channel"] = normalize_channel(raw_channel)
-        enriched["acquisition_channel_label"] = channel_label(raw_channel)
-        enriched["source_note"] = item.get("source_label") or (lead or {}).get("source_note") or ""
-        enriched["_lead"] = lead
-        out.append(enriched)
-    return out
+    return enrich_customers(items)
 
 
 def _public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{k: v for k, v in item.items() if k != "_lead"} for item in items]
+    return strip_private_customer_fields(items)
 
 
 @router.get("/overview")
 def api_crm_overview(
     profile_id: int | str | None = None,
     scope: str | None = None,
+    country: str | None = None,
+    stage: str | None = None,
+    tier: str | None = None,
+    source_channel: str | None = None,
     channel: str | None = None,
+    has_email: bool | None = None,
+    outreach_status: str | None = None,
+    needs_cleaning: bool | None = None,
+    q: str | None = None,
     hide_existing: bool = False,
     dedup_status: str | None = None,
     multi_source_verified: bool | None = None,
@@ -268,11 +281,17 @@ def api_crm_overview(
         if active_pid is not None:
             data["profile"] = get_profile(active_pid)
     enriched = _enrich_customers(data.get("customers") or [])
-    if channel:
-        wanted = normalize_channel(channel)
-        enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
-    enriched = filter_items_by_dedup_query(
+    enriched = filter_enriched_customers(
         enriched,
+        country=country,
+        stage=stage,
+        tier=tier,
+        source_channel=source_channel,
+        channel=channel,
+        has_email=has_email,
+        outreach_status=outreach_status,
+        needs_cleaning=needs_cleaning,
+        q=q,
         hide_existing=hide_existing,
         dedup_status=dedup_status,
         multi_source_verified=multi_source_verified,
@@ -283,6 +302,17 @@ def api_crm_overview(
     data["selected_profile_id"] = pid
     data["needs_profile"] = len(list_profiles()) == 0
     return data
+
+
+@router.get("/analytics")
+def api_crm_analytics(
+    profile_id: int | str | None = None,
+    scope: str | None = None,
+    days: int = Query(30, ge=1, le=365),
+) -> dict[str, Any]:
+    """CRM 多维真实聚合分析（国家分布、阶段漏斗与转化率、A/B/C 分级、来源渠道转化、画像对比、近期待办/动态趋势）。"""
+    pid, resolved_scope = _resolve_customer_filter_profile_id(profile_id, scope=scope, default_all=True)
+    return build_crm_analytics(pid, profile_scope=resolved_scope, trend_days=days)
 
 
 async def _extract_import_payload(
@@ -388,7 +418,15 @@ def api_import_leads(profile_id: int | str | None = None, include_all: bool = Fa
 def api_list_customers(
     profile_id: int | str | None = None,
     scope: str | None = None,
+    country: str | None = None,
+    stage: str | None = None,
+    tier: str | None = None,
+    source_channel: str | None = None,
     channel: str | None = None,
+    has_email: bool | None = None,
+    outreach_status: str | None = None,
+    needs_cleaning: bool | None = None,
+    q: str | None = None,
     hide_existing: bool = False,
     dedup_status: str | None = None,
     multi_source_verified: bool | None = None,
@@ -397,11 +435,17 @@ def api_list_customers(
     pid, resolved_scope = _resolve_customer_filter_profile_id(profile_id, scope=scope, default_all=True)
     data = overview(pid)
     enriched = _enrich_customers(data.get("customers") or [])
-    if channel:
-        wanted = normalize_channel(channel)
-        enriched = [item for item in enriched if item.get("acquisition_channel") == wanted]
-    enriched = filter_items_by_dedup_query(
+    enriched = filter_enriched_customers(
         enriched,
+        country=country,
+        stage=stage,
+        tier=tier,
+        source_channel=source_channel,
+        channel=channel,
+        has_email=has_email,
+        outreach_status=outreach_status,
+        needs_cleaning=needs_cleaning,
+        q=q,
         hide_existing=hide_existing,
         dedup_status=dedup_status,
         multi_source_verified=multi_source_verified,
@@ -410,6 +454,7 @@ def api_list_customers(
     data["customers"] = _public(enriched)
     return {
         "items": data["customers"],
+        "total": len(data["customers"]),
         "funnel": data["funnel"],
         "profile_scope": resolved_scope,
         "selected_profile_id": pid,
@@ -481,6 +526,7 @@ def api_customer_detail(customer_id: int, profile_id: int | str | None = None) -
 
 @router.patch("/customers/{customer_id}")
 def api_patch_customer(customer_id: int, payload: CustomerPatch, profile_id: int | str | None = None) -> dict[str, Any]:
+    """修改客户信息；若传入 stage 则可直接跳至任意合法阶段（无需线性推进），并记录阶段变更活动。"""
     try:
         return patch_customer(
             customer_id,
@@ -493,6 +539,7 @@ def api_patch_customer(customer_id: int, payload: CustomerPatch, profile_id: int
 
 @router.post("/customers/{customer_id}/stage")
 def api_change_stage(customer_id: int, payload: StageChange, profile_id: int | str | None = None) -> dict[str, Any]:
+    """修改客户漏斗阶段：支持指定任意合法 stage 直接跳转，也保留 advance=true 顺延下一阶段。"""
     pid = _resolve_customer_mutation_profile_id(profile_id)
     try:
         if payload.advance:

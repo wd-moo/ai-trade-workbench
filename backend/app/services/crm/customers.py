@@ -5,11 +5,18 @@ from __future__ import annotations
 from typing import Any
 
 from ...timeutil import today_iso
+from ..pipeline.channels import channel_label, normalize_channel
 from ..pipeline.store import get_lead, list_leads
 from ..pipeline.textutil import normalize_domain
 from ..profile_links import merge_profile_ids, safe_optional_profile_id
 from ..profiles import get_profile
-from .dedup import build_nondestructive_merge_patch, find_matching_record, prepare_candidate
+from .dedup import (
+    build_nondestructive_merge_patch,
+    filter_items_by_dedup_query,
+    find_matching_record,
+    normalize_location_token,
+    prepare_candidate,
+)
 from .store import (
     NEXT_STAGE,
     STAGE_LABELS,
@@ -56,6 +63,7 @@ def import_eligible_leads(
     skipped = 0
     ineligible = 0
     customer_ids: list[int] = []
+    lead_ids: list[int] = []
     all_existing = list_customers(None, workspace_id=workspace_id)
     for lead in list_leads(profile_id, workspace_id=workspace_id):
         if include_all:
@@ -109,6 +117,7 @@ def import_eligible_leads(
             all_existing = [updated if int(x["id"]) == int(updated["id"]) else x for x in all_existing]
             skipped += 1
             customer_ids.append(int(updated["id"]))
+            lead_ids.append(int(lead["id"]))
             continue
 
         customer = insert_customer(
@@ -147,11 +156,14 @@ def import_eligible_leads(
         )
         created += 1
         customer_ids.append(int(customer["id"]))
+        lead_ids.append(int(lead["id"]))
     return {
         "created": created,
         "skipped": skipped,
         "ineligible": ineligible,
         "customer_ids": customer_ids,
+        "lead_ids": lead_ids,
+        "cleaning_recommended": True,
         "auto_send": False,
     }
 
@@ -169,6 +181,10 @@ def create_manual_customer(profile_id: int, payload: dict[str, Any], workspace_i
     stage = payload.get("stage") or "lead"
     if stage not in STAGES:
         raise ValueError("未知漏斗阶段")
+    raw_channel = str(payload.get("source_channel") or payload.get("acquisition_channel") or "").strip()
+    acq_channel = normalize_channel(raw_channel) if raw_channel else ""
+    if acq_channel == "unknown" and raw_channel:
+        acq_channel = raw_channel
     customer = insert_customer(
         {
             "workspace_id": workspace_id,
@@ -177,6 +193,12 @@ def create_manual_customer(profile_id: int, payload: dict[str, Any], workspace_i
             "domain": domain,
             "website": website,
             "country": payload.get("country") or "",
+            "city": payload.get("city") or "",
+            "phone": payload.get("phone") or "",
+            "address": payload.get("address") or "",
+            "contact_name": payload.get("contact_name") or "",
+            "acquisition_channel": acq_channel,
+            "source_label": payload.get("source_label") or "",
             "tier": payload.get("tier") or "",
             "email": payload.get("email") or "",
             "mx_status": payload.get("mx_status") or "",
@@ -207,6 +229,7 @@ def change_stage(
     next_action_due: str | None = None,
     expected_amount_usd: float | None = None,
 ) -> dict[str, Any]:
+    """直接将客户跳到任意合法漏斗阶段（lead/contacted/replied/sampling/quoting/won/dormant），无需线性推进。"""
     if stage not in STAGES:
         raise ValueError("未知漏斗阶段")
     customer = get_customer(customer_id, profile_id=profile_id)
@@ -244,6 +267,7 @@ def advance_stage(customer_id: int, profile_id: int | None = None) -> dict[str, 
 
 
 def patch_customer(customer_id: int, profile_id: int | None, payload: dict[str, Any]) -> dict[str, Any]:
+    """局部更新客户字段，支持同时或单独将 stage 直接跳至任意合法阶段。"""
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
@@ -253,6 +277,10 @@ def patch_customer(customer_id: int, profile_id: int | None, payload: dict[str, 
             "company_name",
             "website",
             "country",
+            "city",
+            "phone",
+            "address",
+            "contact_name",
             "tier",
             "email",
             "expected_amount_usd",
@@ -262,18 +290,277 @@ def patch_customer(customer_id: int, profile_id: int | None, payload: dict[str, 
         )
         if key in payload
     }
+    if "source_channel" in payload or "acquisition_channel" in payload:
+        raw_ch = str(payload.get("source_channel") or payload.get("acquisition_channel") or "").strip()
+        norm_ch = normalize_channel(raw_ch) if raw_ch else ""
+        fields["acquisition_channel"] = raw_ch if (norm_ch == "unknown" and raw_ch) else norm_ch
     if "website" in fields:
         fields["domain"] = normalize_domain(fields.get("website") or customer.get("domain") or "")
     if payload.get("stage"):
+        target_stage = str(payload["stage"]).strip()
+        if target_stage not in STAGES:
+            raise ValueError("未知漏斗阶段")
+        non_stage_fields = {
+            k: v for k, v in fields.items() if k not in {"next_action", "next_action_due", "expected_amount_usd"}
+        }
+        if non_stage_fields:
+            update_customer(customer_id, **non_stage_fields)
         return change_stage(
             customer_id,
-            str(payload["stage"]),
+            target_stage,
             profile_id=profile_id,
             next_action=fields.get("next_action"),
             next_action_due=fields.get("next_action_due"),
             expected_amount_usd=fields.get("expected_amount_usd"),
         )
     return update_customer(customer_id, **fields)
+
+
+def _compute_customer_has_email(item: dict[str, Any], lead: dict[str, Any] | None) -> bool:
+    if str(item.get("email") or "").strip():
+        return True
+    for extra in item.get("extra_contacts") or []:
+        if isinstance(extra, dict) and str(extra.get("email") or "").strip():
+            return True
+    if lead:
+        for contact in lead.get("contacts") or []:
+            if isinstance(contact, dict) and str(contact.get("email") or "").strip():
+                return True
+    return False
+
+
+def _compute_customer_outreach_status(item: dict[str, Any], lead: dict[str, Any] | None) -> tuple[str, str]:
+    """返回 (主触达状态 outreach_status, 首触草稿原始状态 draft_status)。"""
+    stage = str(item.get("stage") or "lead").strip().lower()
+    if stage == "replied":
+        return "replied", ""
+    drafts = list((lead or {}).get("drafts") or [])
+    round0 = next((d for d in drafts if int(d.get("round") or 0) == 0), None) or (drafts[0] if drafts else None)
+    if any(d.get("marked_sent_at") for d in drafts):
+        return "sent", str((round0 or {}).get("status") or "")
+    if round0 is not None:
+        d_status = str(round0.get("status") or "draft").strip().lower()
+        if d_status == "approved":
+            if stage in {"contacted", "sampling", "quoting", "won"}:
+                return "sent", d_status
+            return "approved", d_status
+        if d_status == "rejected":
+            return "rejected", d_status
+        if d_status in {"draft", "needs_review"}:
+            return "draft", d_status
+    if stage in {"contacted", "sampling", "quoting", "won"}:
+        return "sent", ""
+    return "none", ""
+
+
+def _compute_customer_needs_cleaning(
+    item: dict[str, Any],
+    lead: dict[str, Any] | None,
+    *,
+    has_email: bool,
+    effective_tier: str,
+) -> bool:
+    if lead is not None:
+        lc = str(lead.get("lifecycle_status") or "").strip().lower()
+        if lc in {"raw", "cleaning"}:
+            return True
+        completed_stages = (lead.get("clean_stage") or {}).get("completed_stages") or []
+        if completed_stages and has_email and effective_tier in {"A", "B", "C"} and not item.get("low_completeness"):
+            return False
+    if bool(item.get("low_completeness")):
+        return True
+    if not has_email:
+        return True
+    if not str(item.get("domain") or item.get("website") or "").strip():
+        return True
+    if effective_tier not in {"A", "B", "C"}:
+        return True
+    return False
+
+
+def _split_filter_tokens(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    tokens = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if any(t.lower() in {"all", "*"} for t in tokens):
+        return []
+    return tokens
+
+
+def _matches_outreach_filter(item: dict[str, Any], wanted_tokens: list[str]) -> bool:
+    status = str(item.get("outreach_status") or "none").lower()
+    draft_status = str(item.get("_outreach_draft_status") or "").lower()
+    for raw_tok in wanted_tokens:
+        tok = raw_tok.lower()
+        if tok in {"none", "not_started", "uncontacted", "no_draft"} and status == "none":
+            return True
+        if tok in {"draft", "needs_review", "pending_review"} and (
+            status == "draft" or draft_status in {"draft", "needs_review"}
+        ):
+            return True
+        if tok == "has_draft" and status in {"draft", "approved"}:
+            return True
+        if tok == "approved" and status == "approved":
+            return True
+        if tok in {"sent", "contacted"} and status == "sent":
+            return True
+        if tok == "replied" and status == "replied":
+            return True
+        if tok == "rejected" and status == "rejected":
+            return True
+        if tok == status:
+            return True
+    return False
+
+
+def _matches_keyword_query(item: dict[str, Any], query: str) -> bool:
+    cleaned = str(query or "").strip().lower()
+    if not cleaned:
+        return True
+    lead = item.get("_lead") or {}
+    parts: list[str] = [
+        str(item.get("company_name") or ""),
+        str(item.get("contact_name") or ""),
+        str(item.get("email") or ""),
+        str(item.get("notes") or ""),
+    ]
+    for extra in item.get("extra_contacts") or []:
+        if isinstance(extra, dict):
+            parts.append(str(extra.get("name") or extra.get("contact_name") or ""))
+            parts.append(str(extra.get("email") or ""))
+    for contact in lead.get("contacts") or []:
+        if isinstance(contact, dict):
+            parts.append(str(contact.get("full_name") or ""))
+            parts.append(str(contact.get("email") or ""))
+    blob = " ".join(parts).lower()
+    tokens = [tok for tok in cleaned.split() if tok]
+    return all(tok in blob for tok in tokens)
+
+
+def enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in items:
+        lead = get_lead(int(item["lead_id"])) if item.get("lead_id") else None
+        raw_channel = item.get("acquisition_channel") or (lead.get("acquisition_channel") if lead else "") or "unknown"
+        norm_ch = normalize_channel(raw_channel)
+        eff_channel = str(raw_channel).strip().lower() if (norm_ch == "unknown" and raw_channel and raw_channel != "unknown") else norm_ch
+        eff_tier = str(item.get("tier") or (lead.get("tier") if lead else "") or "").strip()
+        if eff_tier.upper() in {"A", "B", "C"}:
+            eff_tier_upper = eff_tier.upper()
+        else:
+            eff_tier_upper = ""
+        has_email = _compute_customer_has_email(item, lead)
+        outreach_status, draft_status = _compute_customer_outreach_status(item, lead)
+        needs_cleaning = _compute_customer_needs_cleaning(
+            item,
+            lead,
+            has_email=has_email,
+            effective_tier=eff_tier_upper,
+        )
+        enriched = dict(item)
+        enriched["acquisition_channel"] = eff_channel
+        enriched["source_channel"] = eff_channel
+        enriched["acquisition_channel_label"] = channel_label(raw_channel)
+        enriched["source_note"] = item.get("source_label") or (lead or {}).get("source_note") or ""
+        enriched["has_email"] = has_email
+        enriched["outreach_status"] = outreach_status
+        enriched["needs_cleaning"] = needs_cleaning
+        enriched["_outreach_draft_status"] = draft_status
+        enriched["_effective_tier"] = eff_tier_upper or "unrated"
+        enriched["_lead"] = lead
+        out.append(enriched)
+    return out
+
+
+def filter_enriched_customers(
+    items: list[dict[str, Any]],
+    *,
+    country: str | None = None,
+    stage: str | None = None,
+    tier: str | None = None,
+    source_channel: str | None = None,
+    channel: str | None = None,
+    has_email: bool | None = None,
+    outreach_status: str | None = None,
+    needs_cleaning: bool | None = None,
+    q: str | None = None,
+    hide_existing: bool = False,
+    dedup_status: str | None = None,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
+) -> list[dict[str, Any]]:
+    filtered = list(items)
+
+    country_tokens = _split_filter_tokens(country)
+    if country_tokens:
+        wanted_norm_countries = {normalize_location_token(c, "")[0] for c in country_tokens}
+        wanted_raw_countries = {c.lower() for c in country_tokens}
+        filtered = [
+            item
+            for item in filtered
+            if (
+                str(item.get("country") or "").strip().lower() in wanted_raw_countries
+                or (
+                    normalize_location_token(str(item.get("country") or ""), "")[0] in wanted_norm_countries
+                    and bool(str(item.get("country") or "").strip())
+                )
+            )
+        ]
+
+    stage_tokens = [t.lower() for t in _split_filter_tokens(stage)]
+    if stage_tokens:
+        wanted_stages = set(stage_tokens)
+        filtered = [item for item in filtered if str(item.get("stage") or "lead").lower() in wanted_stages]
+
+    tier_tokens = [t.upper() for t in _split_filter_tokens(tier)]
+    if tier_tokens:
+        wanted_tiers = {"UNRATED" if t in {"UNRATED", "NONE"} else t for t in tier_tokens}
+        filtered = [
+            item
+            for item in filtered
+            if str(item.get("_effective_tier") or "unrated").upper() in wanted_tiers
+        ]
+
+    raw_ch_filter = source_channel if (source_channel is not None and str(source_channel).strip()) else channel
+    ch_tokens = _split_filter_tokens(raw_ch_filter)
+    if ch_tokens:
+        wanted_channels = set()
+        for ch_tok in ch_tokens:
+            norm_tok = normalize_channel(ch_tok)
+            wanted_channels.add(ch_tok.lower() if norm_tok == "unknown" else norm_tok)
+            wanted_channels.add(ch_tok.lower())
+        filtered = [
+            item
+            for item in filtered
+            if str(item.get("acquisition_channel") or "").lower() in wanted_channels
+            or str(item.get("source_channel") or "").lower() in wanted_channels
+        ]
+
+    if has_email is not None:
+        filtered = [item for item in filtered if bool(item.get("has_email")) is bool(has_email)]
+
+    outreach_tokens = _split_filter_tokens(outreach_status)
+    if outreach_tokens:
+        filtered = [item for item in filtered if _matches_outreach_filter(item, outreach_tokens)]
+
+    if needs_cleaning is not None:
+        filtered = [item for item in filtered if bool(item.get("needs_cleaning")) is bool(needs_cleaning)]
+
+    if q is not None and str(q).strip():
+        filtered = [item for item in filtered if _matches_keyword_query(item, q)]
+
+    filtered = filter_items_by_dedup_query(
+        filtered,
+        hide_existing=hide_existing,
+        dedup_status=dedup_status,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+    )
+    return filtered
+
+
+def strip_private_customer_fields(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
 
 
 def add_note(customer_id: int, profile_id: int | None, content: str) -> dict[str, Any]:

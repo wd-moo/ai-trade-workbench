@@ -1,4 +1,4 @@
-"""AI Provider 抽象：模式 A 网页粘贴 / 模式 B OpenAI 兼容 / 模式 C 本机 CLI 占位。"""
+"""AI Provider 抽象：模式 A 网页联动 / 模式 B API 直连 / 模式 C 本机 CLI（兼容历史 local_cli 存值）。"""
 
 from __future__ import annotations
 
@@ -110,14 +110,25 @@ class LocalCliPlaceholderProvider(LLMProvider):
 
 
 def normalize_mode(mode: str | None) -> str:
+    """将 AI 模式编码归一化为统一对外展示位 A / B / C（内部将历史 local_cli 存值映射到 C）。"""
     text = str(mode or "").strip()
-    return "local_cli" if text.lower() == "local_cli" else text.upper()
+    if text.lower() == "local_cli":
+        return "C"
+    return text.upper()
+
+
+def normalize_stored_ai_mode(mode: str | None) -> str:
+    """规范化持久化存值：保留显式传入的 local_cli 兼容值，禁止破坏旧库存值。"""
+    text = str(mode or "").strip()
+    if text.lower() == "local_cli":
+        return "local_cli"
+    return text.upper()
 
 
 class LocalCliProvider(LLMProvider):
-    """local_cli 模式：调用本机已登录的官方 AI CLI（订阅优先）。"""
+    """模式 C（兼容 local_cli）：调用本机已登录的官方 AI CLI（订阅优先）。"""
 
-    mode = "local_cli"
+    mode = "C"
 
     def __init__(self, cli_id: str, model: str = "", timeout_sec: int = 60, custom_paths: dict | None = None) -> None:
         self.cli_id = cli_id
@@ -137,7 +148,7 @@ class LocalCliProvider(LLMProvider):
                 custom_paths=self.custom_paths,
             )
         except LocalCliError as exc:
-            raise RuntimeError(f"本机 CLI 调用失败：{exc}") from exc
+            raise RuntimeError(f"模式 C（本机 CLI）调用失败：{exc}") from exc
 
 
 def build_provider(mode: str | None = None) -> LLMProvider:
@@ -156,20 +167,19 @@ def build_provider(mode: str | None = None) -> LLMProvider:
                 raise RuntimeError("更换 Base URL 后请重新填写 API Key")
             raise RuntimeError("模式 B 需要先在设置页填写 API Key")
         return OpenAICompatProvider(base_url=assert_llm_base_url(base_url), model=model, api_key=api_key)
-    if selected == "local_cli":
-        from .local_cli import local_cli_disabled
+    if selected == "C":
+        from .local_cli import CLI_IDS, local_cli_disabled
 
         if local_cli_disabled():
-            raise RuntimeError("发布环境已禁用 local_cli 模式")
+            raise RuntimeError("发布环境已禁用模式 C（本机 CLI / local_cli）")
+        legacy_cli = str(settings.get("cli_name") or "").strip()
+        cli_id = str(settings.get("local_cli_provider") or "").strip()
+        if not cli_id:
+            cli_id = legacy_cli if legacy_cli in CLI_IDS else "gemini"
         return LocalCliProvider(
-            cli_id=str(settings.get("local_cli_provider") or "gemini"),
+            cli_id=cli_id,
             model=str(settings.get("local_cli_model") or ""),
             timeout_sec=settings.get("local_cli_timeout_sec") or 60,
             custom_paths=settings.get("local_cli_custom_paths") or {},
-        )
-    if selected == "C":
-        return LocalCliPlaceholderProvider(
-            cli_name=settings.get("cli_name"),
-            cli_path=settings.get("cli_path"),
         )
     raise RuntimeError(f"未知 AI 模式：{selected}")

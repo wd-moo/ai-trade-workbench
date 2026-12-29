@@ -477,10 +477,10 @@ def _try_llm_refinement(
     draft: dict[str, Any],
     requested_mode: str | None,
 ) -> tuple[str | None, str]:
-    """当用户显式开启 local_cli 或已配置 API Key 的模式 B 时，尝试用模型增强提取；任何异常静默回退内置 Skill。"""
+    """当用户显式开启模式 C（本机 CLI，含历史 local_cli）或已配置 API Key 的模式 B 时，尝试用模型增强提取；任何异常静默回退内置 Skill。"""
     settings = get_public_settings()
     selected = normalize_mode(requested_mode or settings.get("ai_mode") or "A")
-    if selected not in {"B", "local_cli"}:
+    if selected not in {"B", "C"}:
         return None, "builtin_skill"
     try:
         provider = build_provider(selected)
@@ -508,7 +508,7 @@ def _try_llm_refinement(
         if parsed.get("positioning") and not draft.get("positioning"):
             draft["positioning"] = str(parsed["positioning"]).strip()[:200]
         reply = str(parsed.get("reply") or "").strip()
-        engine = "local_cli" if selected == "local_cli" else "openai_compat"
+        engine = "local_cli" if selected == "C" else "openai_compat"
         return (reply or None), engine
     except Exception as exc:
         logger.info("客户画像对话 Skill 回退内置离线引擎（mode=%s reason=%s）", selected, exc.__class__.__name__)

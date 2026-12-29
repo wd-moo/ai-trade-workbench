@@ -1001,10 +1001,16 @@ def run_pipeline(
     channel: str | None = None,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    template_id: int | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
         raise ValueError("档案不存在")
+    if template_id is not None:
+        from .outreach_templates import get_outreach_template
+
+        if get_outreach_template(int(template_id)) is None:
+            raise LookupError("开发信模板不存在")
     mode = normalize_keyword_mode(keyword_mode)
     fetch = fetch_fn or fetch_url
     norm_countries = normalize_countries(countries, target_market)
@@ -1114,6 +1120,7 @@ def run_pipeline(
                 fetch,
                 check_mx=check_mx,
                 upstream_job_id=intake_job_id,
+                template_id=template_id,
             )
         except Exception as exc:
             isolated_failures += 1
@@ -1146,6 +1153,7 @@ def process_lead(
     check_mx: bool = True,
     upstream_job_id: int | None = None,
     stop_after: str | None = None,
+    template_id: int | None = None,
 ) -> dict[str, Any]:
     lead = get_lead(lead_id)
     if lead is None:
@@ -1188,7 +1196,7 @@ def process_lead(
             upstream_job_id=last_job_id or _latest_job_id(run_id, lead_id, "plan"),
         )
         try:
-            lead = _run_execute(lead, profile, fetch, with_drafts=stop_after != "research")
+            lead = _run_execute(lead, profile, fetch, with_drafts=stop_after != "research", template_id=template_id)
             exec_job = transition_job(exec_job["id"], "completed", artifacts={"lead_id": lead_id, "score": lead.get("score"), "tier": lead.get("tier")})
             last_job_id = int(exec_job["id"])
         except Exception as exc:
@@ -1210,7 +1218,7 @@ def process_lead(
             upstream_job_id=last_job_id or _latest_job_id(run_id, lead_id, "plan"),
         )
         try:
-            lead = _run_drafts(lead, profile)
+            lead = _run_drafts(lead, profile, template_id=template_id)
             draft_job = transition_job(draft_job["id"], "completed", artifacts={"lead_id": lead_id, "step": "draft"})
             last_job_id = int(draft_job["id"])
         except Exception as exc:
@@ -1435,7 +1443,12 @@ def _run_plan(lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, che
 
 
 def _run_execute(
-    lead: dict[str, Any], profile: dict[str, Any], fetch: FetchFn, with_drafts: bool = True
+    lead: dict[str, Any],
+    profile: dict[str, Any],
+    fetch: FetchFn,
+    with_drafts: bool = True,
+    *,
+    template_id: int | None = None,
 ) -> dict[str, Any]:
     page = {
         "url": lead.get("website"),
@@ -1504,10 +1517,15 @@ def _run_execute(
             last_completed_stage="research",
             pipeline_status="running",
         )
-    return _finish_drafts(lead, profile, research, generated_by)
+    return _finish_drafts(lead, profile, research, generated_by, template_id=template_id)
 
 
-def _run_drafts(lead: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+def _run_drafts(
+    lead: dict[str, Any],
+    profile: dict[str, Any],
+    *,
+    template_id: int | None = None,
+) -> dict[str, Any]:
     card = lead.get("research") or {}
     hooks = card.get("hook_candidates") or []
     research = {
@@ -1516,14 +1534,19 @@ def _run_drafts(lead: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]
         "tier": lead.get("tier") or "C",
         "score": lead.get("score"),
     }
-    return _finish_drafts(lead, profile, research, card.get("generated_by") or "rules")
+    return _finish_drafts(lead, profile, research, card.get("generated_by") or "rules", template_id=template_id)
 
 
 def _finish_drafts(
-    lead: dict[str, Any], profile: dict[str, Any], research: dict[str, Any], generated_by: str
+    lead: dict[str, Any],
+    profile: dict[str, Any],
+    research: dict[str, Any],
+    generated_by: str,
+    *,
+    template_id: int | None = None,
 ) -> dict[str, Any]:
-    draft = build_drafts(lead, profile, research)
-    if llm_available():
+    draft = build_drafts(lead, profile, research, template_id=template_id)
+    if template_id is None and llm_available():
         try:
             model_draft = complete_json(outreach_prompt(lead, profile, research))
             draft = _merge_draft(draft, model_draft)
@@ -1536,7 +1559,9 @@ def _finish_drafts(
         research["match_reason"] = ((research.get("match_reason") or "") + " " + followup_note).strip()
     save_research(int(lead["id"]), research, generated_by)
     if conflict_hits(" ".join([draft.get("subject") or "", draft.get("body_en") or "", draft.get("body_zh") or ""]), profile):
-        draft = build_drafts(lead, profile, research)
+        fallback = build_drafts(lead, profile, research)
+        fallback["template_id"] = draft.get("template_id")
+        draft = fallback
         generated_by = "rules"
     contacts = [c for c in list_contacts(int(lead["id"])) if c.get("email")]
     contact_id = contacts[0]["id"] if contacts else None
@@ -1941,6 +1966,8 @@ def _review_item(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
         "review_result": draft.get("review_result"),
         "review_label": (draft.get("review_result") or {}).get("review_label") or "规则初审",
         "requires_human_gate": True,
+        "auto_send": False,
+        "template_id": draft.get("template_id"),
         "status": draft.get("status"),
         "pipeline_status": lead.get("pipeline_status"),
         "fail_reason": lead.get("fail_reason"),
@@ -2190,10 +2217,16 @@ def collect_leads(
     channel: str | None = None,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    template_id: int | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
         raise ValueError("档案不存在")
+    if template_id is not None:
+        from .outreach_templates import get_outreach_template
+
+        if get_outreach_template(int(template_id)) is None:
+            raise LookupError("开发信模板不存在")
     mode = normalize_keyword_mode(keyword_mode)
     norm_countries = normalize_countries(countries, target_market)
     eff_channels = list(channels or ([channel] if channel else []))
@@ -2281,6 +2314,141 @@ def _step_run_status(step_name: str, run_stats: dict[str, Any]) -> str:
     return "completed"
 
 
+def generate_review_drafts(
+    *,
+    profile_id: int | None = None,
+    lead_ids: list[int] | None = None,
+    customer_ids: list[int] | None = None,
+    template_id: int | None = None,
+) -> dict[str, Any]:
+    """按指定开发信模板（缺省使用 is_default 默认模板）批量或单客户生成待人工确认草稿。
+
+    红线保证：严格 auto_send=False / requires_human_gate=True；已标记发出的草稿不覆盖。
+    """
+    from ..crm.store import get_customer, update_customer
+    from ..followups.suppression import apply_suppression_for_lead
+    from .outreach_templates import get_default_outreach_template, get_outreach_template
+    from .store import insert_lead
+
+    if template_id is not None:
+        chosen_tpl = get_outreach_template(int(template_id))
+        if chosen_tpl is None:
+            raise LookupError("开发信模板不存在")
+    else:
+        chosen_tpl = get_default_outreach_template()
+
+    resolved_lead_ids: list[int] = []
+    for raw_lid in lead_ids or []:
+        lid = int(raw_lid)
+        if get_lead(lid) is None:
+            raise LookupError(f"线索不存在：{lid}")
+        if lid not in resolved_lead_ids:
+            resolved_lead_ids.append(lid)
+
+    for raw_cid in customer_ids or []:
+        cid = int(raw_cid)
+        cust = get_customer(cid)
+        if cust is None:
+            raise LookupError(f"客户不存在：{cid}")
+        linked_lid = cust.get("lead_id")
+        if linked_lid and get_lead(int(linked_lid)) is not None:
+            lid = int(linked_lid)
+        else:
+            eff_pid = profile_id or cust.get("profile_id") or current_profile_id()
+            created_lead = insert_lead(
+                eff_pid,
+                {
+                    "company_name": cust.get("company_name") or cust.get("domain") or "未命名客户",
+                    "website": cust.get("website") or "",
+                    "domain": cust.get("domain") or "",
+                    "country": cust.get("country") or "",
+                    "email": cust.get("email") or "",
+                    "phone": cust.get("phone") or "",
+                    "city": cust.get("city") or "",
+                    "address": cust.get("address") or "",
+                    "contact_name": cust.get("contact_name") or "",
+                    "acquisition_channel": cust.get("acquisition_channel") or "customer_import",
+                    "lifecycle_status": "promoted",
+                    "crm_customer_id": cid,
+                },
+            )
+            if cust.get("tier") in {"A", "B", "C"}:
+                created_lead = update_lead(int(created_lead["id"]), tier=cust["tier"], tier_auto=cust["tier"])
+            lid = int(created_lead["id"])
+            update_customer(cid, lead_id=lid)
+        if lid not in resolved_lead_ids:
+            resolved_lead_ids.append(lid)
+
+    if resolved_lead_ids:
+        target_leads = [lead for lid in resolved_lead_ids if (lead := get_lead(lid)) is not None]
+    else:
+        target_leads = [
+            lead
+            for lead in list_leads(profile_id)
+            if lead.get("status") not in {"suppressed", "excluded"}
+            and lead.get("pipeline_status") != "suppressed"
+            and lead.get("lifecycle_status") != "rejected"
+            and (lead.get("exclusion_flag") or "none") in {"none", "b2c_only"}
+        ]
+
+    generated_items: list[dict[str, Any]] = []
+    skipped_sent: list[int] = []
+    skipped_suppressed: list[int] = []
+
+    for lead in target_leads:
+        lid = int(lead["id"])
+        if apply_suppression_for_lead(lid):
+            skipped_suppressed.append(lid)
+            continue
+        existing_drafts = list_drafts(lid)
+        if any(d.get("marked_sent_at") for d in existing_drafts):
+            skipped_sent.append(lid)
+            continue
+
+        eff_pid = profile_id or lead.get("profile_id") or current_profile_id()
+        profile = (get_profile(int(eff_pid)) if eff_pid else None) or {}
+        card = lead.get("research") or {}
+        hooks = card.get("hook_candidates") or []
+        hook_obj = hooks[0] if hooks else None
+        if not hook_obj:
+            hook_text = str(lead.get("website_title") or lead.get("company_name") or "your product range").strip()
+            hook_obj = {"text": hook_text, "source_url": lead.get("website") or ""}
+        research = {
+            **card,
+            "summary": card.get("summary") or lead.get("website_excerpt") or lead.get("notes") or lead.get("company_name") or "",
+            "hook": hook_obj,
+            "tier": lead.get("tier") if lead.get("tier") in {"A", "B", "C"} else "B",
+            "score": lead.get("score"),
+        }
+        draft_payload = build_drafts(lead, profile, research, template=chosen_tpl)
+        if conflict_hits(
+            " ".join([draft_payload.get("subject") or "", draft_payload.get("body_en") or "", draft_payload.get("body_zh") or ""]),
+            profile,
+        ):
+            safe_fallback = build_drafts(lead, profile, research, template=None)
+            safe_fallback["template_id"] = draft_payload.get("template_id")
+            draft_payload = safe_fallback
+        contacts = [c for c in list_contacts(lid) if c.get("email")]
+        contact_id = contacts[0]["id"] if contacts else None
+        save_drafts(lid, contact_id, draft_payload, "template")
+        _run_review(lid, profile)
+        fresh_lead = get_lead(lid) or lead
+        round0 = next((d for d in list_drafts(lid) if int(d.get("round") or 0) == 0), None)
+        if round0 is not None:
+            generated_items.append(_review_item(fresh_lead, round0))
+
+    return {
+        "generated": len(generated_items),
+        "items": generated_items,
+        "skipped_sent": skipped_sent,
+        "skipped_suppressed": skipped_suppressed,
+        "template_id": chosen_tpl["id"] if chosen_tpl else None,
+        "template_name": chosen_tpl["name"] if chosen_tpl else None,
+        "requires_human_gate": True,
+        "auto_send": False,
+    }
+
+
 def run_step(
     step: str,
     profile_id: int,
@@ -2289,6 +2457,7 @@ def run_step(
     lead_ids: list[int] | None = None,
     fetch_fn: FetchFn | None = None,
     check_mx: bool = True,
+    template_id: int | None = None,
 ) -> dict[str, Any]:
     spec = {"clean": ("plan", 1), "research": ("research", 2), "draft": (None, 3)}.get(step)
     if spec is None:
@@ -2297,6 +2466,11 @@ def run_step(
     profile = get_profile(profile_id)
     if profile is None:
         raise ValueError("档案不存在")
+    if template_id is not None:
+        from .outreach_templates import get_outreach_template
+
+        if get_outreach_template(int(template_id)) is None:
+            raise LookupError("开发信模板不存在")
     fetch = fetch_fn or fetch_url
     leads = list_leads(profile_id)
     if lead_ids:
@@ -2319,8 +2493,13 @@ def run_step(
         if existing_rid and existing_rid not in touched_runs:
             touched_runs.append(existing_rid)
         rank = _STAGE_RANK.get(lead.get("last_completed_stage") or "", 0)
+        allow_template_redraft = (
+            step == "draft"
+            and template_id is not None
+            and not any(d.get("marked_sent_at") for d in (lead.get("drafts") or []))
+        )
         if (
-            rank >= done_rank
+            (rank >= done_rank and not allow_template_redraft)
             or lead.get("status") in {"suppressed", "excluded"}
             or lead.get("pipeline_status") == "suppressed"
         ):
@@ -2335,7 +2514,19 @@ def run_step(
         if rid not in touched_runs:
             touched_runs.append(rid)
         try:
-            process_lead(int(lead["id"]), profile, rid, fetch, check_mx=check_mx, stop_after=stop_after)
+            if allow_template_redraft and rank >= 2:
+                _run_drafts(lead, profile, template_id=template_id)
+                _run_review(int(lead["id"]), profile)
+            else:
+                process_lead(
+                    int(lead["id"]),
+                    profile,
+                    rid,
+                    fetch,
+                    check_mx=check_mx,
+                    stop_after=stop_after,
+                    template_id=template_id,
+                )
             processed.append(int(lead["id"]))
         except Exception as exc:
             failed += 1

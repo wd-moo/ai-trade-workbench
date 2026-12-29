@@ -266,7 +266,138 @@ def seed_default_settings() -> None:
             )
 
 
+def build_ai_modes_metadata(
+    *,
+    api_key_set: bool,
+    mode_c_available: bool,
+    mode_c_note: str,
+) -> list[dict[str, Any]]:
+    """构建统一编号的 AI 模式元数据（A=网页联动, B=API直连, C=本机CLI），供设置页/抽屉直接使用。"""
+    return [
+        {
+            "code": "A",
+            "id": "A",
+            "value": "A",
+            "aliases": ["A"],
+            "number": 1,
+            "badge": "模式 A",
+            "name": "网页联动",
+            "title": "模式 A · 网页联动",
+            "summary": "免 API Key，生成标准提示词一键跳转网页 AI，粘贴 JSON 回填结果。",
+            "available": True,
+            "configured": True,
+            "requires_api_key": False,
+            "fields": [
+                {
+                    "key": "default_web_ai_id",
+                    "label": "默认网页 AI",
+                    "type": "select",
+                    "options_from": "web_ai_targets",
+                },
+                {
+                    "key": "web_ai_targets",
+                    "label": "网页 AI 快捷目标",
+                    "type": "target_list",
+                },
+            ],
+        },
+        {
+            "code": "B",
+            "id": "B",
+            "value": "B",
+            "aliases": ["B"],
+            "number": 2,
+            "badge": "模式 B",
+            "name": "API 直连",
+            "title": "模式 B · API 直连",
+            "summary": "通过 OpenAI 兼容接口直连大模型自动完成清洗、背调与草稿生成（密钥仅存本机）。",
+            "available": True,
+            "configured": api_key_set,
+            "requires_api_key": True,
+            "fields": [
+                {
+                    "key": "api_provider",
+                    "label": "接口协议",
+                    "type": "select",
+                    "options": [{"value": "openai_compat", "label": "OpenAI 兼容接口"}],
+                },
+                {
+                    "key": "api_base_url",
+                    "label": "API Base URL",
+                    "type": "url",
+                    "placeholder": "https://api.deepseek.com/v1",
+                },
+                {
+                    "key": "api_model",
+                    "label": "模型名称",
+                    "type": "text",
+                    "placeholder": "deepseek-chat",
+                },
+                {
+                    "key": "api_key",
+                    "label": "API Key",
+                    "type": "secret",
+                    "masked_key": "api_key_masked",
+                    "configured_key": "api_key_set",
+                },
+            ],
+        },
+        {
+            "code": "C",
+            "id": "C",
+            "value": "C",
+            "aliases": ["C", "local_cli"],
+            "legacy_values": ["local_cli"],
+            "number": 3,
+            "badge": "模式 C",
+            "name": "本机 CLI",
+            "title": "模式 C · 本机 CLI",
+            "summary": mode_c_note,
+            "available": mode_c_available,
+            "configured": mode_c_available,
+            "requires_api_key": False,
+            "discovery_endpoint": "/api/v1/settings/local-clis",
+            "test_endpoint": "/api/v1/settings/local-clis/test",
+            "fields": [
+                {
+                    "key": "local_cli_provider",
+                    "label": "本机 CLI 工具",
+                    "type": "select",
+                    "options": [
+                        {"value": "gemini", "label": "Gemini CLI"},
+                        {"value": "codex", "label": "Codex CLI"},
+                        {"value": "claude", "label": "Claude Code CLI"},
+                        {"value": "grok", "label": "Grok CLI"},
+                    ],
+                },
+                {
+                    "key": "local_cli_model",
+                    "label": "指定模型（可选）",
+                    "type": "text",
+                    "placeholder": "留空使用 CLI 默认模型",
+                },
+                {
+                    "key": "local_cli_timeout_sec",
+                    "label": "调用超时（秒）",
+                    "type": "number",
+                    "min": 10,
+                    "max": 300,
+                },
+                {
+                    "key": "local_cli_custom_paths",
+                    "label": "自定义可执行路径（可选）",
+                    "type": "key_value_paths",
+                },
+            ],
+        },
+    ]
+
+
 def get_public_settings() -> dict[str, Any]:
+    from ..config import data_dir_ephemeral
+    from .ai.local_cli import local_cli_disabled
+    from .ai.providers import normalize_mode
+
     seed_default_settings()
     result = dict(DEFAULT_PUBLIC_SETTINGS)
     with get_conn() as conn:
@@ -284,10 +415,27 @@ def get_public_settings() -> dict[str, Any]:
     result["serper_api_key_masked"] = mask_secret(serper_key) if serper_key else ""
     result["serper_api_key_configured"] = bool(serper_key)
     result["serper_api_key_set"] = bool(serper_key)
-    result["mode_c_available"] = False
-    result["mode_c_note"] = "模式 C（本机官方 CLI 桥接）已预留接口与设置位，M1 尚未启用。"
-    from ..config import data_dir_ephemeral
 
+    cli_disabled = local_cli_disabled()
+    mode_c_available = not cli_disabled
+    mode_c_note = (
+        "模式 C（本机 CLI）：复用本机已安装并登录的官方 AI 命令行工具（Gemini / Codex / Claude / Grok），"
+        "对外统一编号为模式 C，内部无缝兼容已存 C 与 local_cli。"
+        if mode_c_available
+        else "模式 C（本机 CLI）：当前为云端发布环境，已按安全策略禁用本机命令行调用，请改用模式 A 或模式 B。"
+    )
+    canonical_code = normalize_mode(str(result.get("ai_mode") or "A"))
+    if canonical_code not in {"A", "B", "C"}:
+        canonical_code = "A"
+    result["ai_mode_code"] = canonical_code
+    result["ai_mode_display"] = canonical_code
+    result["mode_c_available"] = mode_c_available
+    result["mode_c_note"] = mode_c_note
+    result["ai_modes"] = build_ai_modes_metadata(
+        api_key_set=bool(api_key),
+        mode_c_available=mode_c_available,
+        mode_c_note=mode_c_note,
+    )
     result["data_dir_ephemeral"] = data_dir_ephemeral()
     return result
 

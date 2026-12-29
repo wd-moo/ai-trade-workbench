@@ -245,6 +245,7 @@ WORKSPACE_TABLES = [
     "manual_send_batches",
     "manual_send_records",
     "search_templates",
+    "outreach_templates",
 ]
 
 AI_JOB_COLUMNS = {
@@ -443,6 +444,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "email_drafts", "review_result_json", "TEXT")
     _add_column(conn, "email_drafts", "requires_human_gate", "INTEGER NOT NULL DEFAULT 1")
     _add_column(conn, "email_drafts", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
+    _add_column(conn, "email_drafts", "template_id", "INTEGER")
     _add_column(conn, "research_cards", "score", "INTEGER")
     _add_column(conn, "research_cards", "match_reason", "TEXT")
     _add_column(conn, "research_cards", "followup_check", "TEXT")
@@ -710,14 +712,32 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_search_templates_scope
             ON search_templates(workspace_id, profile_id, is_default);
+
+        CREATE TABLE IF NOT EXISTS outreach_templates (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            name TEXT NOT NULL,
+            subject_template TEXT NOT NULL DEFAULT '',
+            body_en_template TEXT NOT NULL DEFAULT '',
+            body_zh_template TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            is_builtin INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outreach_templates_scope
+            ON outreach_templates(workspace_id, is_default);
         """
     )
 
+    from .services.pipeline.outreach_templates import seed_outreach_templates
+
+    seed_outreach_templates(conn)
     _relax_crm_customers_nullable_profile(conn)
     _relax_crm_activities_nullable_profile(conn)
     _backfill_profile_links(conn)
     _migrate_legacy_seed_display_name(conn)
-    _raise_schema_version(conn, 10)
+    _raise_schema_version(conn, 11)
 
 
 def _relax_crm_customers_nullable_profile(conn: sqlite3.Connection) -> None:

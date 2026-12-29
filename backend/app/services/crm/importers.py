@@ -514,6 +514,7 @@ def import_customs_records(
     updated = 0
     suppressed_skipped = 0
     customer_ids: list[int] = []
+    lead_ids: list[int] = []
     merged_groups_out: list[dict[str, Any]] = []
     existing_pool = sorted(
         list_customers(None, workspace_id=workspace_id),
@@ -640,6 +641,8 @@ def import_customs_records(
 
         cid = int(customer["id"])
         customer_ids.append(cid)
+        if customer.get("lead_id") and int(customer["lead_id"]) not in lead_ids:
+            lead_ids.append(int(customer["lead_id"]))
         add_activity(
             profile_id=eff_pid,
             customer_id=cid,
@@ -660,6 +663,8 @@ def import_customs_records(
         "skipped_rows": skipped_rows,
         "suppressed_skipped": suppressed_skipped,
         "customer_ids": customer_ids,
+        "lead_ids": lead_ids,
+        "cleaning_recommended": True,
         "groups": merged_groups_out,
         "auto_send": False,
     }
@@ -692,6 +697,7 @@ def import_customer_directory(
     suppressed_skipped = 0
     noise_filtered = 0
     customer_ids: list[int] = []
+    lead_ids: list[int] = []
     existing_pool = sorted(
         list_customers(None, workspace_id=workspace_id),
         key=lambda c: 0 if (eff_pid and eff_pid in (c.get("profile_ids") or [])) else 1,
@@ -800,6 +806,8 @@ def import_customer_directory(
         cid = int(customer["id"])
         if cid not in customer_ids:
             customer_ids.append(cid)
+        if customer.get("lead_id") and int(customer["lead_id"]) not in lead_ids:
+            lead_ids.append(int(customer["lead_id"]))
         add_activity(
             profile_id=eff_pid,
             customer_id=cid,
@@ -823,6 +831,8 @@ def import_customer_directory(
         "suppressed_skipped": suppressed_skipped,
         "noise_filtered": noise_filtered,
         "customer_ids": customer_ids,
+        "lead_ids": lead_ids,
+        "cleaning_recommended": True,
         "auto_send": False,
     }
 

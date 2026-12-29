@@ -30,6 +30,7 @@ from ..services.pipeline.rpa import RpaNotInstalledError, get_rpa_status
 from ..services.pipeline.runner import (
     collect_leads,
     collect_stats,
+    generate_review_drafts,
     get_latest_run_results,
     get_or_create_quick_profile,
     get_run_progress,
@@ -78,6 +79,7 @@ class RunRequest(BaseModel):
     countries: list[str] | str | None = None
     channel: str | None = None
     channels: list[str] | str | None = None
+    template_id: int | None = None
 
 
 class StepRequest(BaseModel):
@@ -95,6 +97,14 @@ class StepRequest(BaseModel):
     channels: list[str] | str | None = None
     run_id: str | None = None
     lead_ids: list[int] = Field(default_factory=list)
+    template_id: int | None = None
+
+
+class GenerateDraftsRequest(BaseModel):
+    profile_id: int | None = None
+    lead_ids: list[int] = Field(default_factory=list)
+    customer_ids: list[int] = Field(default_factory=list)
+    template_id: int | None = None
 
 
 class CleanAndEnrichRequest(BaseModel):
@@ -372,7 +382,10 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
             channel=active_channel,
             channels=active_channels or None,
             countries=countries if payload.countries else None,
+            template_id=payload.template_id,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RpaNotInstalledError as exc:
         raise HTTPException(status_code=400, detail=exc.install_guide) from exc
     except ValueError as exc:
@@ -466,7 +479,15 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
         pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)
         if pid is None:
             raise HTTPException(status_code=400, detail="还没有任何线索，请先执行步骤 ① 搜集或导入线索")
-        return run_step(step, pid, run_id=payload.run_id, lead_ids=payload.lead_ids or None)
+        return run_step(
+            step,
+            pid,
+            run_id=payload.run_id,
+            lead_ids=payload.lead_ids or None,
+            template_id=payload.template_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RpaNotInstalledError as exc:
         raise HTTPException(status_code=400, detail=exc.install_guide) from exc
     except ValueError as exc:
@@ -776,6 +797,23 @@ def api_review_queue(profile_id: int | None = None) -> dict[str, Any]:
         "needs_signature_before_send": needs_signature,
         "signature_hint": "发信前请补全公司名或发件署名" if needs_signature else "",
     }
+
+
+@router.post("/review-queue/generate")
+def api_review_queue_generate(payload: GenerateDraftsRequest) -> dict[str, Any]:
+    """基于开发信模板（指定 template_id 或默认 is_default 模板）生成待人工审核草稿，零自动发信。"""
+    pid = _optional_profile_id(payload.profile_id) if payload.profile_id is None else _profile_id(payload.profile_id)
+    try:
+        return generate_review_drafts(
+            profile_id=pid,
+            lead_ids=payload.lead_ids or None,
+            customer_ids=payload.customer_ids or None,
+            template_id=payload.template_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/review-queue/export.csv")

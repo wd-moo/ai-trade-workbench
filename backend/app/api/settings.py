@@ -10,7 +10,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from ..services.ai.local_cli import CLI_IDS, clamp_timeout, local_cli_disabled, scan_local_clis, probe_cli, sanitize_custom_paths
-from ..services.ai.providers import normalize_mode
+from ..services.ai.providers import normalize_mode, normalize_stored_ai_mode
 from ..services.ai.templates import get_template, list_templates, seed_prompt_templates, update_template
 from ..services.backup import build_backup_zip
 from ..services.modules import get_modules_config, normalize_stored_toggles, update_modules_config, validate_module_patch
@@ -59,13 +59,13 @@ def api_get_settings() -> dict[str, Any]:
 def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
     data = payload.model_dump(exclude_unset=True)
     if local_cli_disabled() and (
-        normalize_mode(data.get("ai_mode")) == "local_cli" or data.get("local_cli_custom_paths")
+        normalize_mode(data.get("ai_mode")) == "C" or data.get("local_cli_custom_paths")
     ):
-        raise HTTPException(status_code=400, detail="发布环境已禁用 local_cli 模式")
-    if data.get("ai_mode") and normalize_mode(data["ai_mode"]) not in {"A", "B", "C", "local_cli"}:
-        raise HTTPException(status_code=400, detail="ai_mode 只能是 A / B / C / local_cli")
+        raise HTTPException(status_code=400, detail="发布环境已禁用模式 C（local_cli）")
+    if data.get("ai_mode") and normalize_mode(data["ai_mode"]) not in {"A", "B", "C"}:
+        raise HTTPException(status_code=400, detail="ai_mode 只能是 A / B / C（兼容 local_cli）")
     if data.get("ai_mode"):
-        data["ai_mode"] = normalize_mode(data["ai_mode"])
+        data["ai_mode"] = normalize_stored_ai_mode(data["ai_mode"])
     if "local_cli_provider" in data and data["local_cli_provider"] not in CLI_IDS:
         raise HTTPException(status_code=400, detail="local_cli_provider 不受支持")
     if "local_cli_timeout_sec" in data:

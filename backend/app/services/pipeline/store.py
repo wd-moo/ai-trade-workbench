@@ -569,8 +569,8 @@ def save_drafts(lead_id: int, contact_id: int | None, draft: dict[str, Any], gen
             """
             INSERT INTO email_drafts (
                 lead_id, contact_id, round, subject, body_en, body_zh, hook_text, hook_source_url,
-                word_count, status, generated_by, requires_human_gate, workspace_id, created_at, updated_at
-            ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, 'default', ?, ?)
+                word_count, status, generated_by, requires_human_gate, workspace_id, template_id, created_at, updated_at
+            ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, 'default', ?, ?, ?)
             """,
             (
                 lead_id,
@@ -582,6 +582,7 @@ def save_drafts(lead_id: int, contact_id: int | None, draft: dict[str, Any], gen
                 draft.get("hook_source_url"),
                 draft.get("word_count"),
                 generated_by,
+                draft.get("template_id"),
                 stamp,
                 stamp,
             ),
@@ -669,6 +670,7 @@ def update_draft(draft_id: int, **fields: Any) -> dict[str, Any]:
         "requires_human_gate",
         "check_result_json",
         "word_count",
+        "template_id",
     }
     sets = []
     values: list[Any] = []

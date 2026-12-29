@@ -42,6 +42,7 @@ def api_dashboard() -> dict[str, Any]:
         "follow_up_due_on_today": due["due_today"],
         "follow_up_upcoming": due["upcoming"],
         "ai_mode": settings.get("ai_mode") or "A",
+        "ai_mode_code": settings.get("ai_mode_code") or "A",
         "data_dir_ephemeral": data_dir_ephemeral(),
         "compliance": {
             "auto_send": False,
