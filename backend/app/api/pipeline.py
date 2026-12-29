@@ -25,7 +25,8 @@ from ..services.pipeline.channels import (
     resolve_pipeline_channels,
     validate_pipeline_channel,
 )
-from ..services.pipeline.rpa import RpaNotInstalledError
+from ..services.pipeline.lead_lifecycle import clean_and_enrich_leads, promote_selected_leads
+from ..services.pipeline.rpa import RpaNotInstalledError, get_rpa_status
 from ..services.pipeline.runner import (
     collect_leads,
     collect_stats,
@@ -33,6 +34,7 @@ from ..services.pipeline.runner import (
     get_or_create_quick_profile,
     get_run_progress,
     normalize_countries,
+    normalize_keyword_mode,
     normalize_keywords,
     run_step,
     current_profile_id,
@@ -70,6 +72,7 @@ class RunRequest(BaseModel):
     use_keyword_search: bool = False
     resume_run_id: str | None = None
     keywords: str | list[str] | None = None
+    keyword_mode: str = "separate"
     target_market: str | None = None
     country: str | None = None
     countries: list[str] | str | None = None
@@ -80,6 +83,7 @@ class RunRequest(BaseModel):
 class StepRequest(BaseModel):
     profile_id: int | None = None
     keywords: str | list[str] | None = None
+    keyword_mode: str = "separate"
     target_market: str | None = None
     country: str | None = None
     countries: list[str] | str | None = None
@@ -91,6 +95,18 @@ class StepRequest(BaseModel):
     channels: list[str] | str | None = None
     run_id: str | None = None
     lead_ids: list[int] = Field(default_factory=list)
+
+
+class CleanAndEnrichRequest(BaseModel):
+    lead_ids: list[int] = Field(default_factory=list)
+    profile_id: int | None = None
+    check_mx: bool = True
+
+
+class PromoteLeadsRequest(BaseModel):
+    lead_ids: list[int] | None = None
+    profile_id: int | None = None
+    allowed_lifecycles: list[str] | None = None
 
 
 class ReviewAction(BaseModel):
@@ -326,9 +342,10 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
     active_channels = _ensure_channels_ok(payload.channel, payload.channels)
     active_channel = active_channels[0] if len(active_channels) == 1 else None
     eff_market = payload.target_market or payload.country
-    countries = normalize_countries(payload.countries, eff_market)
-    keywords = normalize_keywords(payload.keywords)
     try:
+        countries = normalize_countries(payload.countries, eff_market)
+        keywords = normalize_keywords(payload.keywords)
+        kw_mode = normalize_keyword_mode(payload.keyword_mode)
         rows = _rows_from_payload(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -350,6 +367,7 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
             rows=rows,
             use_keyword_search=payload.use_keyword_search or has_customs_only,
             keywords=keywords or None,
+            keyword_mode=kw_mode,
             target_market=eff_market,
             channel=active_channel,
             channels=active_channels or None,
@@ -361,9 +379,20 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/channels/rpa/status")
+def api_rpa_status() -> dict[str, Any]:
+    return get_rpa_status()
+
+
 @router.get("/channels")
 def api_pluggable_channels() -> dict[str, Any]:
-    return {"items": list_pluggable_channels()}
+    rpa_info = get_rpa_status()
+    return {
+        "items": list_pluggable_channels(),
+        "runtime_ready": rpa_info["runtime_ready"],
+        "rpa_runtime": rpa_info["runtime"],
+        "install_guide": rpa_info["install_guides"],
+    }
 
 
 @router.get("/pipeline/channels")
@@ -378,8 +407,12 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
     active_channels = _ensure_channels_ok(payload.channel, payload.channels)
     active_channel = active_channels[0] if len(active_channels) == 1 else None
     eff_market = payload.target_market or payload.country
-    countries = normalize_countries(payload.countries, eff_market)
-    keywords = normalize_keywords(payload.keywords)
+    try:
+        countries = normalize_countries(payload.countries, eff_market)
+        keywords = normalize_keywords(payload.keywords)
+        kw_mode = normalize_keyword_mode(payload.keyword_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         if step == "collect":
             rows = _rows_from_payload(payload)
@@ -422,6 +455,7 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
                     pid,
                     rows=rows,
                     keywords=keywords or None,
+                    keyword_mode=kw_mode,
                     target_market=eff_market,
                     use_keyword_search=use_kw or has_customs_source,
                     channel=active_channel,
@@ -491,7 +525,12 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
 
 
 def _filter_leads(
-    pid: int | None, run_id: str | None, tier: str | None, channel: str | None, status: str | None
+    pid: int | None,
+    run_id: str | None,
+    tier: str | None,
+    channel: str | None,
+    status: str | None,
+    lifecycle_status: str | None = None,
 ) -> list[dict[str, Any]]:
     items = list_leads(pid)
     if run_id:
@@ -503,6 +542,10 @@ def _filter_leads(
         items = [lead for lead in items if lead.get("acquisition_channel") == key]
     if status:
         items = [lead for lead in items if status in {lead.get("status"), lead.get("pipeline_status")}]
+    if lifecycle_status:
+        wanted_lc = {p.strip().lower() for p in str(lifecycle_status).split(",") if p.strip()}
+        if wanted_lc:
+            items = [lead for lead in items if str(lead.get("lifecycle_status") or "raw").lower() in wanted_lc]
     return items
 
 
@@ -514,17 +557,80 @@ def api_leads_export(
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
+    lifecycle_status: str | None = None,
 ):
-    if isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}:
+    if (isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}) or profile_id == 0:
         scoped_run_id = None if (not run_id or run_id == "all") else run_id
-        items = _filter_leads(None, scoped_run_id, tier, channel, status)
+        items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
     else:
         pid = _optional_profile_id(int(profile_id) if profile_id not in (None, "") else None)
-        items = []
         if pid is not None:
             scoped_run_id, _ = _resolve_run_scope(pid, run_id or "all")
-            items = _filter_leads(pid, scoped_run_id, tier, channel, status)
+            items = _filter_leads(pid, scoped_run_id, tier, channel, status, lifecycle_status)
+        else:
+            scoped_run_id = None if (not run_id or run_id == "all") else run_id
+            items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
     return export_response(format, "haiyu-leads", CUSTOMER_HEADERS, [lead_export_row(lead) for lead in items])
+
+
+@router.post("/leads/import")
+def api_leads_import(payload: ImportRequest) -> dict[str, Any]:
+    if payload.profile_id is not None:
+        if int(payload.profile_id) < 0:
+            raise HTTPException(status_code=400, detail="无效的 profile_id")
+        if int(payload.profile_id) == 0:
+            pid = None
+        else:
+            if get_profile(int(payload.profile_id)) is None:
+                raise HTTPException(status_code=404, detail="档案不存在")
+            pid = int(payload.profile_id)
+    else:
+        pid = _optional_profile_id(None)
+    try:
+        rows = _rows_from_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not rows:
+        raise HTTPException(status_code=400, detail="请提供 CSV、URL 或线索行")
+    try:
+        imported = import_rows(pid, rows, source_type="import")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    items = [lead for lid in imported["lead_ids"] if (lead := get_lead(lid)) is not None]
+    return {
+        **imported,
+        "items": items,
+        "requires_human_gate": True,
+        "auto_send": False,
+    }
+
+
+@router.post("/leads/clean-and-enrich")
+def api_leads_clean_and_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]:
+    try:
+        return clean_and_enrich_leads(
+            payload.lead_ids or None,
+            profile_id=payload.profile_id,
+            check_mx=payload.check_mx,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/leads/promote")
+def api_leads_promote(payload: PromoteLeadsRequest) -> dict[str, Any]:
+    try:
+        return promote_selected_leads(
+            payload.lead_ids,
+            profile_id=payload.profile_id,
+            allowed_lifecycles=payload.allowed_lifecycles,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/leads")
@@ -534,14 +640,16 @@ def api_leads(
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
+    lifecycle_status: str | None = None,
     hide_existing: bool = False,
     dedup_status: str | None = None,
     multi_source_verified: bool | None = None,
     low_completeness: bool | None = None,
 ) -> dict[str, Any]:
-    if isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}:
+    explicit_all = (isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}) or profile_id == 0
+    if explicit_all:
         scoped_run_id = None if (not run_id or run_id == "all") else run_id
-        items = _filter_leads(None, scoped_run_id, tier, channel, status)
+        items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
         items = filter_items_by_dedup_query(
             items,
             hide_existing=hide_existing,
@@ -554,12 +662,41 @@ def api_leads(
             "stats": collect_stats(0, workflow_run_id=scoped_run_id),
             "run_scope": "run" if scoped_run_id else "all",
             "needs_profile": len(list_profiles()) == 0,
+            "auto_send": False,
         }
-    pid = _optional_profile_id(int(profile_id) if profile_id not in (None, "") else None)
+    explicit_pid_given = profile_id not in (None, "")
+    try:
+        parsed_pid = int(profile_id) if explicit_pid_given else None  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="无效的 profile_id") from exc
+    pid = _optional_profile_id(parsed_pid)
     if pid is None:
-        return {"items": [], "stats": dict(EMPTY_STATS), "run_scope": "all", "needs_profile": True}
+        scoped_run_id = None if (not run_id or run_id == "all") else run_id
+        items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
+        items = filter_items_by_dedup_query(
+            items,
+            hide_existing=hide_existing,
+            dedup_status=dedup_status,
+            multi_source_verified=multi_source_verified,
+            low_completeness=low_completeness,
+        )
+        return {
+            "items": items,
+            "stats": dict(EMPTY_STATS),
+            "run_scope": "all",
+            "needs_profile": True,
+            "auto_send": False,
+        }
     scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")
-    items = _filter_leads(pid, scoped_run_id, tier, channel, status)
+    items = _filter_leads(pid, scoped_run_id, tier, channel, status, lifecycle_status)
+    if not explicit_pid_given:
+        # 未显式指定 profile_id 时，兼容一并返回未绑定任何画像（profile_ids=[]）的导入线索
+        known_ids = {int(x["id"]) for x in items}
+        for unbound in _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status):
+            if not (unbound.get("profile_ids") or []) and int(unbound["id"]) not in known_ids:
+                items.append(unbound)
+                known_ids.add(int(unbound["id"]))
+        items.sort(key=lambda x: int(x["id"]))
     items = filter_items_by_dedup_query(
         items,
         hide_existing=hide_existing,
@@ -572,6 +709,7 @@ def api_leads(
         "stats": collect_stats(pid, workflow_run_id=scoped_run_id),
         "run_scope": scope,
         "needs_profile": False,
+        "auto_send": False,
     }
 
 

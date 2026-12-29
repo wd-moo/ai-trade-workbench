@@ -18,6 +18,30 @@ from .channels import channel_label, normalize_channel
 from .textutil import normalize_domain, normalize_name
 
 
+def _load_crm_customer_map(conn, workspace_id: str = "default", customer_ids: set[int] | None = None) -> dict[int, dict[str, Any]]:
+    if customer_ids is not None and not customer_ids:
+        return {}
+    if customer_ids:
+        placeholders = ",".join("?" for _ in customer_ids)
+        rows = conn.execute(
+            f"SELECT id, company_name, stage FROM crm_customers WHERE workspace_id = ? AND id IN ({placeholders})",
+            (workspace_id, *sorted(customer_ids)),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, company_name, stage FROM crm_customers WHERE workspace_id = ?",
+            (workspace_id,),
+        ).fetchall()
+    return {
+        int(r["id"]): {
+            "id": int(r["id"]),
+            "company_name": str(r["company_name"] or ""),
+            "stage": str(r["stage"] or "lead"),
+        }
+        for r in rows
+    }
+
+
 def list_leads(profile_id: int | None = None, workspace_id: str = "default") -> list[dict[str, Any]]:
     wanted_pid = safe_optional_profile_id(profile_id)
     with get_conn() as conn:
@@ -27,11 +51,12 @@ def list_leads(profile_id: int | None = None, workspace_id: str = "default") -> 
         ).fetchall()
         links_map = load_lead_links_map(conn, workspace_id=workspace_id)
         name_map = get_profile_name_map(conn)
+        crm_map = _load_crm_customer_map(conn, workspace_id=workspace_id)
     out: list[dict[str, Any]] = []
     for r in rows:
         raw = row_to_dict(r) or {}
         lid = int(raw.get("id") or 0)
-        item = serialize_lead(raw, table_links=links_map.get(lid), name_map=name_map)
+        item = serialize_lead(raw, table_links=links_map.get(lid), name_map=name_map, crm_map=crm_map)
         if wanted_pid is not None and wanted_pid not in (item.get("profile_ids") or []):
             continue
         out.append(item)
@@ -47,7 +72,13 @@ def get_lead(lead_id: int) -> dict[str, Any] | None:
         ws = str(data.get("workspace_id") or "default")
         links = load_lead_links_map(conn, workspace_id=ws, lead_id=int(lead_id)).get(int(lead_id))
         name_map = get_profile_name_map(conn)
-    return serialize_lead(data, table_links=links, name_map=name_map)
+        cids = {
+            int(x)
+            for x in (data.get("crm_customer_id"), data.get("matched_customer_id"))
+            if x is not None and str(x).isdigit() and int(x) > 0
+        }
+        crm_map = _load_crm_customer_map(conn, workspace_id=ws, customer_ids=cids)
+    return serialize_lead(data, table_links=links, name_map=name_map, crm_map=crm_map)
 
 
 def serialize_lead(
@@ -55,6 +86,7 @@ def serialize_lead(
     *,
     table_links: list[int] | None = None,
     name_map: dict[int, str] | None = None,
+    crm_map: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from ..crm.dedup import compute_low_completeness
 
@@ -75,6 +107,22 @@ def serialize_lead(
     item["social_links"] = loads(item.get("social_links_json"), [])
     item["extra_contacts"] = loads(item.get("extra_contacts_json"), [])
     item["enriched_fields"] = loads(item.get("enriched_fields_json"), [])
+    item["lifecycle_status"] = str(item.get("lifecycle_status") or "raw")
+    item["enrichment_json"] = item.get("enrichment_json") or "{}"
+    item["clean_stage_json"] = item.get("clean_stage_json") or "{}"
+    item["enrichment"] = loads(item.get("enrichment_json"), {})
+    item["clean_stage"] = loads(item.get("clean_stage_json"), {})
+    if not item.get("match_reason") and isinstance(item["research"], dict):
+        item["match_reason"] = item["research"].get("match_reason")
+    crm_cid = safe_optional_profile_id(item.get("crm_customer_id"))
+    matched_cid = safe_optional_profile_id(item.get("matched_customer_id"))
+    linked_cid = crm_cid or matched_cid
+    crm_info = (crm_map or {}).get(linked_cid) if linked_cid else None
+    item["crm_customer_id"] = crm_cid
+    item["promoted_at"] = item.get("promoted_at")
+    item["in_crm"] = bool(linked_cid)
+    item["crm_stage"] = crm_info.get("stage") if crm_info else None
+    item["crm_customer_name"] = crm_info.get("company_name") if crm_info else None
     channel = normalize_channel(item.get("acquisition_channel"))
     item["acquisition_channel"] = channel
     item["acquisition_channel_label"] = channel_label(channel)
@@ -164,6 +212,19 @@ def insert_lead(profile_id: int | None, payload: dict[str, Any], workflow_run_id
         )
     multi_verified = bool(payload.get("multi_source_verified") or len(sources) >= 2)
     dedup_status = str(payload.get("dedup_status") or "new")
+    lifecycle_status = str(payload.get("lifecycle_status") or "raw")
+    enrichment_obj = payload.get("enrichment")
+    enrichment_raw = (
+        dumps(enrichment_obj)
+        if isinstance(enrichment_obj, dict)
+        else str(payload.get("enrichment_json") or "{}")
+    )
+    clean_stage_obj = payload.get("clean_stage")
+    clean_stage_raw = (
+        dumps(clean_stage_obj)
+        if isinstance(clean_stage_obj, dict)
+        else str(payload.get("clean_stage_json") or "{}")
+    )
     with get_conn() as conn:
         cur = conn.execute(
             """
@@ -174,8 +235,10 @@ def insert_lead(profile_id: int | None, payload: dict[str, Any], workflow_run_id
                 acquisition_channel, phone, city, address, rating, contact_name,
                 social_links_json, extra_contacts_json, sources_json, dedup_status,
                 enriched_fields_json, multi_source_verified, low_completeness, matched_customer_id,
+                lifecycle_status, crm_customer_id, promoted_at, ai_review_decision,
+                enrichment_json, clean_stage_json, match_reason,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'new', ?, 'default', 'queued', ?, 'intake', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 primary_pid,
@@ -204,6 +267,13 @@ def insert_lead(profile_id: int | None, payload: dict[str, Any], workflow_run_id
                 1 if multi_verified else 0,
                 1 if low_comp else 0,
                 payload.get("matched_customer_id"),
+                lifecycle_status,
+                payload.get("crm_customer_id"),
+                payload.get("promoted_at"),
+                payload.get("ai_review_decision"),
+                enrichment_raw,
+                clean_stage_raw,
+                payload.get("match_reason"),
                 stamp,
                 stamp,
             ),
@@ -295,8 +365,15 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "multi_source_verified",
         "low_completeness",
         "matched_customer_id",
+        "lifecycle_status",
+        "crm_customer_id",
+        "promoted_at",
+        "ai_review_decision",
+        "enrichment_json",
+        "clean_stage_json",
+        "match_reason",
     }
-    json_fields = {
+    list_json_fields = {
         "profile_ids_json",
         "demand_hits_json",
         "supply_hits_json",
@@ -314,6 +391,12 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "extra_contacts",
         "sources",
         "enriched_fields",
+    }
+    dict_json_fields = {
+        "enrichment_json",
+        "clean_stage_json",
+        "enrichment",
+        "clean_stage",
     }
     extra_links_to_sync: list[int] = []
     extra_ws = "default"
@@ -344,11 +427,15 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
             "extra_contacts": "extra_contacts_json",
             "sources": "sources_json",
             "enriched_fields": "enriched_fields_json",
+            "enrichment": "enrichment_json",
+            "clean_stage": "clean_stage_json",
         }.get(key, key)
         if mapped not in allowed:
             continue
-        if mapped in json_fields or key in json_fields:
-            value = dumps(value if value is not None else [])
+        if mapped in list_json_fields or key in list_json_fields:
+            value = value if isinstance(value, str) else dumps(value if value is not None else [])
+        elif mapped in dict_json_fields or key in dict_json_fields:
+            value = value if isinstance(value, str) else dumps(value if value is not None else {})
         sets.append(f"{mapped} = ?")
         values.append(value)
     if not sets and not extra_links_to_sync:

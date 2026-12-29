@@ -222,6 +222,45 @@ def build_rpa_install_guide(channel: str) -> dict[str, Any]:
     return guide
 
 
+def get_rpa_status() -> dict[str, Any]:
+    """汇总本机无头 RPA 运行时状态与各通道可复制安装指引。"""
+    runtime = detect_rpa_runtime()
+    guides = {
+        "google_maps_rpa": build_rpa_install_guide("google_maps_rpa"),
+        "google_search_rpa": build_rpa_install_guide("google_search_rpa"),
+    }
+    maps_ready = bool(runtime.get("google_maps_rpa_ready"))
+    search_ready = bool(runtime.get("google_search_rpa_ready"))
+    return {
+        **runtime,
+        "runtime": runtime,
+        "runtime_ready": bool(maps_ready or search_ready),
+        "headless": True,
+        "headless_default": True,
+        "headless_note": "Playwright 默认以无头模式（headless=True）后台运行，绝不抢占用户鼠标或键盘。",
+        "channels": {
+            "google_maps_rpa": {
+                "id": "google_maps_rpa",
+                "ready": maps_ready,
+                "runtime_ready": maps_ready,
+                "install_guide": guides["google_maps_rpa"],
+            },
+            "google_search_rpa": {
+                "id": "google_search_rpa",
+                "ready": search_ready,
+                "runtime_ready": search_ready,
+                "install_guide": guides["google_search_rpa"],
+            },
+        },
+        "install_guides": guides,
+        "copyable_commands": {
+            "playwright": PLAYWRIGHT_INSTALL_CMD,
+            "google_maps_rpa": guides["google_maps_rpa"]["pip_command"],
+            "google_search_rpa": guides["google_search_rpa"]["pip_command"],
+        },
+    }
+
+
 def contains_captcha_or_block(url: str = "", html_or_text: str = "") -> bool:
     blob = f"{url}\n{html_or_text[:20000]}".lower()
     return any(marker in blob for marker in _CAPTCHA_PATTERNS)

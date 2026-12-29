@@ -275,14 +275,12 @@ def serialize_pluggable_channel(
         configured = bool((rpa_runtime or {}).get("google_maps_rpa_ready"))
         status = "ready" if configured else "needs_install"
         hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
-        if not configured:
-            install_guide = build_rpa_install_guide("google_maps_rpa")
+        install_guide = build_rpa_install_guide("google_maps_rpa")
     elif spec.key_provider == "rpa_search":
         configured = bool((rpa_runtime or {}).get("google_search_rpa_ready"))
         status = "ready" if configured else "needs_install"
         hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
-        if not configured:
-            install_guide = build_rpa_install_guide("google_search_rpa")
+        install_guide = build_rpa_install_guide("google_search_rpa")
     else:
         configured = True
         status = "ready"
@@ -294,6 +292,7 @@ def serialize_pluggable_channel(
         "category": spec.category,
         "requires_api_key": spec.requires_api_key,
         "configured": configured,
+        "runtime_ready": bool(configured),
         "status": status,
         "quality_note": spec.quality_note,
         "recommended": spec.recommended,

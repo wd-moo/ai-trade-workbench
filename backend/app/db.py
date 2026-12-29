@@ -244,6 +244,7 @@ WORKSPACE_TABLES = [
     "suppression_entries",
     "manual_send_batches",
     "manual_send_records",
+    "search_templates",
 ]
 
 AI_JOB_COLUMNS = {
@@ -279,6 +280,13 @@ LEAD_COLUMNS = {
     "peer_review_status": "TEXT",
     "veto_reason": "TEXT",
     "role_reason": "TEXT",
+    "lifecycle_status": "TEXT NOT NULL DEFAULT 'raw'",
+    "crm_customer_id": "INTEGER",
+    "promoted_at": "TEXT",
+    "ai_review_decision": "TEXT",
+    "enrichment_json": "TEXT NOT NULL DEFAULT '{}'",
+    "clean_stage_json": "TEXT NOT NULL DEFAULT '{}'",
+    "match_reason": "TEXT",
 }
 
 
@@ -686,6 +694,22 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_customer_profile_links_profile
             ON customer_profile_links(workspace_id, profile_id, customer_id);
+
+        CREATE TABLE IF NOT EXISTS search_templates (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            name TEXT NOT NULL,
+            keywords_json TEXT NOT NULL DEFAULT '[]',
+            keyword_mode TEXT NOT NULL DEFAULT 'separate',
+            countries_json TEXT NOT NULL DEFAULT '[]',
+            channels_json TEXT NOT NULL DEFAULT '[]',
+            profile_id INTEGER REFERENCES product_profiles(id) ON DELETE SET NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_templates_scope
+            ON search_templates(workspace_id, profile_id, is_default);
         """
     )
 
@@ -693,10 +717,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _relax_crm_activities_nullable_profile(conn)
     _backfill_profile_links(conn)
     _migrate_legacy_seed_display_name(conn)
-    row = conn.execute(
-        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-    ).fetchone()
-    _raise_schema_version(conn, 9)
+    _raise_schema_version(conn, 10)
 
 
 def _relax_crm_customers_nullable_profile(conn: sqlite3.Connection) -> None:

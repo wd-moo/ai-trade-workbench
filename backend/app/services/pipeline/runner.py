@@ -356,7 +356,7 @@ def get_latest_run_results(
 
 
 def import_rows(
-    profile_id: int,
+    profile_id: int | None,
     rows: list[dict[str, Any]],
     *,
     workflow_run_id: str | None = None,
@@ -626,20 +626,54 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     if len(sample) > MAX_CSV_CHARS:
         raise ValueError("CSV 内容过大，请拆成不超过 200 行的文件后再导入")
     reader = csv.DictReader(io.StringIO(sample))
+    known_headers = {
+        "company_name",
+        "name",
+        "公司",
+        "公司名",
+        "公司名称",
+        "website",
+        "url",
+        "官网",
+        "网址",
+        "country",
+        "国家",
+        "email",
+        "邮箱",
+        "phone",
+        "电话",
+        "city",
+        "城市",
+        "address",
+        "地址",
+        "contact_name",
+        "联系人",
+        "buyer_type",
+        "notes",
+        "备注",
+    }
+    raw_fields = [str(f).strip().lower() for f in (reader.fieldnames or []) if f]
+    has_known_header = any(f in known_headers for f in raw_fields)
     rows = []
-    for row in reader:
-        if len(rows) >= MAX_IMPORT_ROWS:
-            raise ValueError("一次最多导入 200 条线索")
-        mapped = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
-        rows.append(
-            {
-                "company_name": mapped.get("company_name") or mapped.get("name") or mapped.get("公司") or "",
-                "website": mapped.get("website") or mapped.get("url") or mapped.get("官网") or "",
-                "country": mapped.get("country") or mapped.get("国家") or "",
-                "buyer_type": mapped.get("buyer_type") or "",
-                "notes": mapped.get("notes") or "",
-            }
-        )
+    if has_known_header:
+        for row in reader:
+            if len(rows) >= MAX_IMPORT_ROWS:
+                raise ValueError("一次最多导入 200 条线索")
+            mapped = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            rows.append(
+                {
+                    "company_name": mapped.get("company_name") or mapped.get("name") or mapped.get("公司") or mapped.get("公司名") or mapped.get("公司名称") or "",
+                    "website": mapped.get("website") or mapped.get("url") or mapped.get("官网") or mapped.get("网址") or "",
+                    "country": mapped.get("country") or mapped.get("国家") or "",
+                    "email": mapped.get("email") or mapped.get("邮箱") or "",
+                    "phone": mapped.get("phone") or mapped.get("电话") or "",
+                    "city": mapped.get("city") or mapped.get("城市") or "",
+                    "address": mapped.get("address") or mapped.get("地址") or "",
+                    "contact_name": mapped.get("contact_name") or mapped.get("联系人") or "",
+                    "buyer_type": mapped.get("buyer_type") or "",
+                    "notes": mapped.get("notes") or mapped.get("备注") or "",
+                }
+            )
     if rows:
         return rows
     # 无表头时按 URL 列表处理
@@ -651,6 +685,17 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
             if len(plain) > MAX_IMPORT_ROWS:
                 raise ValueError("一次最多导入 200 条线索")
     return plain
+
+
+def normalize_keyword_mode(value: Any) -> str:
+    if value is None or value == "":
+        return "separate"
+    if not isinstance(value, str):
+        raise ValueError("keyword_mode 只能是 separate 或 combined")
+    cleaned = value.strip().lower()
+    if cleaned not in {"separate", "combined"}:
+        raise ValueError("keyword_mode 只能是 separate 或 combined")
+    return cleaned
 
 
 def normalize_keywords(value: Any) -> list[str]:
@@ -753,28 +798,43 @@ def intake_from_keywords(
     *,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    keyword_mode: str = "separate",
     run_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    mode = normalize_keyword_mode(keyword_mode)
     keywords = profile.get("keywords") or {}
-    queries: list[str] = list(keywords_override or [])
-    for values in ({} if queries else keywords).values():
+    raw_queries: list[str] = list(keywords_override or [])
+    for values in ({} if raw_queries else keywords).values():
         if isinstance(values, list):
-            queries.extend(str(v) for v in values[:2] if str(v).strip())
+            raw_queries.extend(str(v) for v in values[:2] if str(v).strip())
         elif values and str(values).strip():
-            queries.append(str(values).strip())
-        if len(queries) >= 6:
+            raw_queries.append(str(values).strip())
+        if len(raw_queries) >= 6:
             break
-    if not queries:
+    if not raw_queries:
         for line in profile.get("product_lines") or []:
             name = str(line.get("name") if isinstance(line, dict) else line).strip()
             if name:
-                queries.append(name)
-            if len(queries) >= 6:
+                raw_queries.append(name)
+            if len(raw_queries) >= 6:
                 break
-    if not queries:
+    if not raw_queries:
         fallback = str(profile.get("name") or "").strip()
         if fallback:
-            queries.append(fallback)
+            raw_queries.append(fallback)
+
+    dedup_raw: list[str] = []
+    for q in raw_queries:
+        cleaned_q = str(q).strip()
+        if cleaned_q and cleaned_q not in dedup_raw:
+            dedup_raw.append(cleaned_q)
+
+    if mode == "combined" and len(dedup_raw) > 1:
+        queries = [" ".join(dedup_raw)]
+        effective_limit = min(20, max(limit_per_keyword, limit_per_keyword * min(len(dedup_raw), 3)))
+    else:
+        queries = dedup_raw
+        effective_limit = limit_per_keyword
 
     market_names = normalize_countries(countries, target_market)
     if not market_names:
@@ -823,7 +883,7 @@ def intake_from_keywords(
                     country=country_slot,
                     profile_id=profile_id,
                     serper_key=serper_key,
-                    limit=limit_per_keyword,
+                    limit=effective_limit,
                 )
                 done_steps += 1
                 for item in results:
@@ -936,6 +996,7 @@ def run_pipeline(
     fetch_fn: FetchFn | None = None,
     check_mx: bool = True,
     keywords: list[str] | None = None,
+    keyword_mode: str = "separate",
     target_market: str | None = None,
     channel: str | None = None,
     channels: list[str] | None = None,
@@ -944,6 +1005,7 @@ def run_pipeline(
     profile = get_profile(profile_id)
     if profile is None:
         raise ValueError("档案不存在")
+    mode = normalize_keyword_mode(keyword_mode)
     fetch = fetch_fn or fetch_url
     norm_countries = normalize_countries(countries, target_market)
     eff_channels = list(channels or ([channel] if channel else []))
@@ -971,6 +1033,7 @@ def run_pipeline(
         executor_type="browser_rpa",
         input_json={
             "use_keyword_search": bool(use_keyword_search or keywords),
+            "keyword_mode": mode,
             "row_count": len(rows or []),
             "channels": eff_channels,
             "countries": norm_countries,
@@ -989,6 +1052,7 @@ def run_pipeline(
                     channel=channel,
                     channels=channels,
                     countries=norm_countries or None,
+                    keyword_mode=mode,
                     run_id=run_id,
                 )
             )
@@ -2068,8 +2132,11 @@ def decide_peer_review(
             tier="excluded",
             status="excluded",
             pipeline_status="completed",
+            lifecycle_status="rejected",
+            ai_review_decision="suspected_competitor",
         )
     if action in {"buyer", "confirm_buyer", "keep"}:
+        next_lc = "promoted" if lead.get("lifecycle_status") == "promoted" else "ready"
         return update_lead(
             lead_id,
             business_role="buyer",
@@ -2077,6 +2144,8 @@ def decide_peer_review(
             role_reason=reason or "人工确认为买家，放行继续",
             exclusion_flag="none",
             exclusion_reason=reason or "人工确认为买家，放行继续",
+            lifecycle_status=next_lc,
+            ai_review_decision="pass",
         )
     raise ValueError("复核动作只能是确认同行或确认买家")
 
@@ -2115,6 +2184,7 @@ def collect_leads(
     *,
     rows: list[dict[str, Any]] | None = None,
     keywords: list[str] | None = None,
+    keyword_mode: str = "separate",
     target_market: str | None = None,
     use_keyword_search: bool = False,
     channel: str | None = None,
@@ -2124,6 +2194,7 @@ def collect_leads(
     profile = get_profile(profile_id)
     if profile is None:
         raise ValueError("档案不存在")
+    mode = normalize_keyword_mode(keyword_mode)
     norm_countries = normalize_countries(countries, target_market)
     eff_channels = list(channels or ([channel] if channel else []))
     run_id = create_run(profile_id, channels=eff_channels or ["web_search"], countries=norm_countries)["run_id"]
@@ -2143,6 +2214,7 @@ def collect_leads(
         executor_type="browser_rpa",
         input_json={
             "keywords": keywords or [],
+            "keyword_mode": mode,
             "row_count": len(rows or []),
             "channel": channel or "",
             "channels": eff_channels,
@@ -2163,6 +2235,7 @@ def collect_leads(
                         channel=channel,
                         channels=channels,
                         countries=norm_countries or None,
+                        keyword_mode=mode,
                         run_id=run_id,
                     )
                 )
