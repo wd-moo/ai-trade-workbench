@@ -43,6 +43,7 @@ from .scoring import research_and_score
 from .search import (
     SearchProviderError,
     search_bing_public_web,
+    search_google_maps_routed,
     search_google_maps_serper,
     search_google_serper,
     search_osm_overpass,
@@ -74,6 +75,9 @@ def create_run(
     *,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    cities: list[str] | None = None,
+    keywords: list[str] | None = None,
+    keyword_mode: str = "separate",
 ) -> dict[str, Any]:
     run_id = uuid.uuid4().hex[:12]
     stamp = now_iso()
@@ -82,12 +86,23 @@ def create_run(
             """
             INSERT INTO workflow_runs (
                 run_id, workspace_id, profile_id, status, stats_json,
-                channels_json, countries_json, progress_pct, needs_human_intervention,
+                channels_json, countries_json, cities_json, keywords_json, keyword_mode,
+                progress_pct, needs_human_intervention,
                 created_at, updated_at
             )
-            VALUES (?, 'default', ?, 'queued', '{}', ?, ?, 0, 0, ?, ?)
+            VALUES (?, 'default', ?, 'queued', '{}', ?, ?, ?, ?, ?, 0, 0, ?, ?)
             """,
-            (run_id, profile_id, dumps(channels or []), dumps(countries or []), stamp, stamp),
+            (
+                run_id,
+                profile_id,
+                dumps(channels or []),
+                dumps(countries or []),
+                dumps(cities or []),
+                dumps(keywords or []),
+                keyword_mode or "separate",
+                stamp,
+                stamp,
+            ),
         )
     return get_run(run_id) or {"run_id": run_id}
 
@@ -99,6 +114,9 @@ def _decode_run(data: dict[str, Any] | None) -> dict[str, Any] | None:
     item["stats"] = loads(item.get("stats_json"), {})
     item["channels"] = loads(item.get("channels_json"), [])
     item["countries"] = loads(item.get("countries_json"), [])
+    item["cities"] = loads(item.get("cities_json"), [])
+    item["keywords"] = loads(item.get("keywords_json"), [])
+    item["keyword_mode"] = str(item.get("keyword_mode") or "separate")
     item["progress_pct"] = int(item.get("progress_pct") or 0)
     item["needs_human_intervention"] = bool(item.get("needs_human_intervention"))
     return item
@@ -143,10 +161,25 @@ def update_run(run_id: str, **fields: Any) -> dict[str, Any]:
         elif key == "countries":
             sets.append("countries_json = ?")
             values.append(dumps(value))
+        elif key == "cities":
+            sets.append("cities_json = ?")
+            values.append(dumps(value))
+        elif key == "keywords":
+            sets.append("keywords_json = ?")
+            values.append(dumps(value))
         elif key == "needs_human_intervention":
             sets.append("needs_human_intervention = ?")
             values.append(1 if value else 0)
-        elif key in {"status", "error_message", "progress_pct", "current_channel", "current_country", "intervention_id"}:
+        elif key in {
+            "status",
+            "error_message",
+            "progress_pct",
+            "current_channel",
+            "current_country",
+            "current_city",
+            "keyword_mode",
+            "intervention_id",
+        }:
             sets.append(f"{key} = ?")
             values.append(value)
     sets.append("updated_at = ?")
@@ -745,26 +778,66 @@ def normalize_countries(countries: Any, target_market: str | None = None) -> lis
     return out[:20]
 
 
+def normalize_cities(cities: Any, single_city: str | None = None) -> list[str]:
+    out: list[str] = []
+    if cities is None:
+        parts: list[str] = []
+    elif isinstance(cities, str):
+        parts = re.split(r"[,，;；\n]+", cities)
+    elif isinstance(cities, (list, tuple)):
+        parts = []
+        for item in cities:
+            if not isinstance(item, str):
+                raise ValueError("cities 列表元素必须是字符串")
+            parts.append(item)
+    else:
+        raise ValueError("cities 参数必须是字符串或字符串列表")
+    if single_city is not None:
+        if not isinstance(single_city, str):
+            raise ValueError("city 参数必须是字符串")
+        if single_city.strip():
+            parts.append(single_city.strip())
+    for p in parts:
+        cleaned = " ".join(p.strip().split())
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out[:30]
+
+
+def build_search_query_with_location(query: str, *, city: str = "", country: str = "") -> str:
+    base = " ".join((query or "").strip().split())
+    clean_city = " ".join((city or "").strip().split())
+    clean_country = " ".join((country or "").strip().split())
+    parts = [p for p in [base] if p]
+    if clean_city:
+        parts.append(clean_city)
+    if clean_country and clean_country.lower() != clean_city.lower():
+        parts.append(clean_country)
+    return " ".join(parts)
+
+
 def _search_single_channel_query(
     active_channel: str,
     *,
     query: str,
     country: str,
+    city: str = "",
     profile_id: int | None,
     serper_key: str,
     limit: int,
 ) -> list[dict[str, Any]]:
-    full = query if not country else f"{query} {country}"
+    full = build_search_query_with_location(query, city=city, country=country)
     if active_channel == "google_search":
         return search_google_serper(full, api_key=serper_key, limit=limit)
     if active_channel == "google_maps":
-        return search_google_maps_serper(full, api_key=serper_key, limit=limit)
+        return search_google_maps_routed(full, country=country, serper_key=serper_key, limit=limit)
     if active_channel == "google_maps_rpa":
         return search_google_maps_rpa(full, limit=limit)
     if active_channel == "google_search_rpa":
         return search_google_search_rpa(full, limit=limit)
     if active_channel == "osm_overpass":
-        return search_osm_overpass(query, country=country, limit=limit)
+        osm_kw = build_search_query_with_location(query, city=city, country="")
+        return search_osm_overpass(osm_kw, country=country, limit=limit)
     if active_channel == "customs_import":
         return search_imported_customs_db(
             profile_id,
@@ -798,6 +871,7 @@ def intake_from_keywords(
     *,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    cities: list[str] | None = None,
     keyword_mode: str = "separate",
     run_id: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -850,6 +924,8 @@ def intake_from_keywords(
 
     # 若用户显式勾选了多个国家，按每个勾选国家遍历；若未显式勾选多国家则沿用首个目标市场保持单轮兼容
     country_slots = list(countries) if (countries and len(countries) > 0) else ([market_names[0]] if market_names else [""])
+    norm_cities = normalize_cities(cities)
+    city_slots = list(norm_cities) if norm_cities else [""]
     profile_id = int(profile["id"]) if profile.get("id") else None
     serper_key = (
         get_serper_api_key().strip()
@@ -860,70 +936,77 @@ def intake_from_keywords(
     found: list[dict[str, Any]] = []
     # 注意：跨不同数据源的同一买家在这里【不去重丢弃】，保留进入 import_rows 以便触发 sources 累加与 multi_source_verified=True！
     seen_per_channel: set[tuple[str, str]] = set()
-    total_steps = max(1, len(channel_list) * len(country_slots) * max(1, len(queries)))
+    total_steps = max(1, len(channel_list) * len(country_slots) * len(city_slots) * max(1, len(queries)))
     done_steps = 0
 
     for active_channel in channel_list:
         ch_display = active_channel or "web_search"
         for country_slot in country_slots:
-            if run_id:
-                append_run_progress(
-                    run_id,
-                    f"正在检索数据源 [{ch_display}]" + (f" · 国家/地区 [{country_slot}]" if country_slot else ""),
-                    stage="intake",
-                    channel=ch_display,
-                    country=country_slot,
-                    progress_pct=min(85, int(done_steps / total_steps * 80) + 5),
-                    found_count=len(found),
-                )
-            for query in queries:
-                results = _search_single_channel_query(
-                    active_channel,
-                    query=query,
-                    country=country_slot,
-                    profile_id=profile_id,
-                    serper_key=serper_key,
-                    limit=effective_limit,
-                )
-                done_steps += 1
-                for item in results:
-                    row = dict(item)
-                    row["_from_discovery"] = True
-                    if active_channel in {
-                        "duckduckgo",
-                        "bing",
-                        "google_search",
-                        "google_maps",
-                        "google_maps_rpa",
-                        "google_search_rpa",
-                        "osm_overpass",
-                        "customs_import",
-                    }:
-                        row["acquisition_channel"] = active_channel
-                    if country_slot and not row.get("country"):
-                        row["country"] = country_slot
-                    domain = row.get("domain") or normalize_domain(row.get("website"))
-                    base_key = domain or f"name:{normalize_name(row.get('company_name') or '')}:{country_slot.lower()}"
-                    ch_dedup_key = (ch_display, base_key)
-                    if not base_key or base_key.startswith("name::") or ch_dedup_key in seen_per_channel:
-                        continue
-                    seen_per_channel.add(ch_dedup_key)
-                    row["product_keywords"] = query
-                    found.append(row)
+            for city_slot in city_slots:
+                loc_label = " / ".join(p for p in (country_slot, city_slot) if p)
+                if run_id:
+                    append_run_progress(
+                        run_id,
+                        f"正在检索数据源 [{ch_display}]" + (f" · 地区 [{loc_label}]" if loc_label else ""),
+                        stage="intake",
+                        channel=ch_display,
+                        country=country_slot,
+                        progress_pct=min(85, int(done_steps / total_steps * 80) + 5),
+                        found_count=len(found),
+                    )
+                for query in queries:
+                    results = _search_single_channel_query(
+                        active_channel,
+                        query=query,
+                        country=country_slot,
+                        city=city_slot,
+                        profile_id=profile_id,
+                        serper_key=serper_key,
+                        limit=effective_limit,
+                    )
+                    done_steps += 1
+                    for item in results:
+                        row = dict(item)
+                        row["_from_discovery"] = True
+                        if active_channel in {
+                            "duckduckgo",
+                            "bing",
+                            "google_search",
+                            "google_maps",
+                            "google_maps_rpa",
+                            "google_search_rpa",
+                            "osm_overpass",
+                            "customs_import",
+                        }:
+                            row["acquisition_channel"] = active_channel
+                        if country_slot and not row.get("country"):
+                            row["country"] = country_slot
+                        if city_slot and not row.get("city"):
+                            row["city"] = city_slot
+                        domain = row.get("domain") or normalize_domain(row.get("website"))
+                        base_key = domain or f"name:{normalize_name(row.get('company_name') or '')}:{city_slot.lower()}:{country_slot.lower()}"
+                        ch_dedup_key = (ch_display, base_key)
+                        if not base_key or base_key.startswith("name::") or ch_dedup_key in seen_per_channel:
+                            continue
+                        seen_per_channel.add(ch_dedup_key)
+                        row["product_keywords"] = query
+                        found.append(row)
+                        if len(found) >= MAX_IMPORT_ROWS:
+                            break
                     if len(found) >= MAX_IMPORT_ROWS:
                         break
+                if run_id:
+                    append_run_progress(
+                        run_id,
+                        f"完成 [{ch_display}]" + (f"（{loc_label}）" if loc_label else "") + f"，累计发现候选 {len(found)} 条",
+                        stage="intake",
+                        channel=ch_display,
+                        country=country_slot,
+                        progress_pct=min(88, int(done_steps / total_steps * 85) + 5),
+                        found_count=len(found),
+                    )
                 if len(found) >= MAX_IMPORT_ROWS:
                     break
-            if run_id:
-                append_run_progress(
-                    run_id,
-                    f"完成 [{ch_display}]" + (f"（{country_slot}）" if country_slot else "") + f"，累计发现候选 {len(found)} 条",
-                    stage="intake",
-                    channel=ch_display,
-                    country=country_slot,
-                    progress_pct=min(88, int(done_steps / total_steps * 85) + 5),
-                    found_count=len(found),
-                )
             if len(found) >= MAX_IMPORT_ROWS:
                 break
         if len(found) >= MAX_IMPORT_ROWS:
@@ -1001,6 +1084,7 @@ def run_pipeline(
     channel: str | None = None,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    cities: list[str] | None = None,
     template_id: int | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
@@ -1014,6 +1098,7 @@ def run_pipeline(
     mode = normalize_keyword_mode(keyword_mode)
     fetch = fetch_fn or fetch_url
     norm_countries = normalize_countries(countries, target_market)
+    norm_cities = normalize_cities(cities)
     eff_channels = list(channels or ([channel] if channel else []))
     if resume_run_id:
         run = get_run(resume_run_id)
@@ -1021,7 +1106,14 @@ def run_pipeline(
             raise ValueError("流水线任务不存在")
         run_id = resume_run_id
     else:
-        run = create_run(profile_id, channels=eff_channels or ["web_search"], countries=norm_countries)
+        run = create_run(
+            profile_id,
+            channels=eff_channels or ["web_search"],
+            countries=norm_countries,
+            cities=norm_cities,
+            keywords=list(keywords or []),
+            keyword_mode=mode,
+        )
         run_id = run["run_id"]
     update_run(run_id, status="running")
     append_run_progress(
@@ -1039,10 +1131,12 @@ def run_pipeline(
         executor_type="browser_rpa",
         input_json={
             "use_keyword_search": bool(use_keyword_search or keywords),
+            "keywords": list(keywords or []),
             "keyword_mode": mode,
             "row_count": len(rows or []),
             "channels": eff_channels,
             "countries": norm_countries,
+            "cities": norm_cities,
         },
     )
     transition_job(intake_job["id"], "running")
@@ -1058,6 +1152,7 @@ def run_pipeline(
                     channel=channel,
                     channels=channels,
                     countries=norm_countries or None,
+                    cities=norm_cities or None,
                     keyword_mode=mode,
                     run_id=run_id,
                 )
@@ -1944,12 +2039,87 @@ def review_queue(profile_id: int | None = None) -> list[dict[str, Any]]:
     return items
 
 
+def compute_outreach_progress(lead: dict[str, Any], draft: dict[str, Any] | None = None) -> dict[str, Any]:
+    """计算开发信轮次进度元数据：round (1-based)、total_rounds、progress_label。"""
+    lid = int(lead.get("id") or 0)
+    all_drafts = sorted(
+        list(lead.get("drafts") or ([draft] if draft else [])),
+        key=lambda d: int(d.get("round") or 0),
+    )
+    schedule_days = get_public_settings().get("follow_up_schedule_days") or [3, 7, 14]
+    total_rounds = max(len(all_drafts), 1 + len(schedule_days), 1)
+
+    is_replied = str(lead.get("crm_stage") or "").strip().lower() == "replied" or (
+        "客户已回复" in str(lead.get("notes") or "")
+    )
+    task_map: dict[int, dict[str, Any]] = {}
+    if lid > 0:
+        with get_conn() as conn:
+            t_rows = conn.execute(
+                "SELECT round, status, paused_reason FROM follow_up_tasks WHERE lead_id = ? ORDER BY round ASC, id ASC",
+                (lid,),
+            ).fetchall()
+            for tr in t_rows:
+                r_no = int(tr["round"] or 0)
+                task_map[r_no] = {"status": str(tr["status"] or ""), "paused_reason": str(tr["paused_reason"] or "")}
+                if str(tr["paused_reason"] or "") == "customer_replied":
+                    is_replied = True
+            if not is_replied and lead.get("crm_customer_id"):
+                c_row = conn.execute(
+                    "SELECT stage FROM crm_customers WHERE id = ?",
+                    (int(lead["crm_customer_id"]),),
+                ).fetchone()
+                if c_row and str(c_row["stage"] or "").strip().lower() == "replied":
+                    is_replied = True
+
+    round0 = next((d for d in all_drafts if int(d.get("round") or 0) == 0), draft or {})
+    sent_count = sum(1 for d in all_drafts if d.get("marked_sent_at"))
+
+    if is_replied:
+        current_round = max(1, min(total_rounds, sent_count if sent_count > 0 else 1))
+        return {
+            "round": current_round,
+            "total_rounds": total_rounds,
+            "progress_label": "已回复",
+        }
+
+    if not (round0 or {}).get("marked_sent_at"):
+        return {
+            "round": 1,
+            "total_rounds": total_rounds,
+            "progress_label": "第 1 轮 · 首封开发信",
+        }
+
+    draft_by_round = {int(d.get("round") or 0): d for d in all_drafts}
+    for fu_idx in range(1, total_rounds):
+        fu_draft = draft_by_round.get(fu_idx) or {}
+        fu_task = task_map.get(fu_idx) or {}
+        if fu_draft.get("marked_sent_at") or fu_task.get("status") in {"sent", "skipped"}:
+            continue
+        disp_round = fu_idx + 1
+        return {
+            "round": disp_round,
+            "total_rounds": total_rounds,
+            "progress_label": f"第 {disp_round} 轮 · 跟进",
+        }
+
+    return {
+        "round": total_rounds,
+        "total_rounds": total_rounds,
+        "progress_label": f"第 {total_rounds} 轮 · 跟进已完成",
+    }
+
+
 def _review_item(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
     contacts = [c for c in lead.get("contacts") or [] if c.get("email")]
     follow_ups = [d for d in lead.get("drafts") or [] if int(d.get("round") or 0) > 0]
+    progress = compute_outreach_progress(lead, draft)
     return {
         "lead_id": lead["id"],
         "draft_id": draft["id"],
+        "round": progress["round"],
+        "total_rounds": progress["total_rounds"],
+        "progress_label": progress["progress_label"],
         "company_name": lead.get("company_name"),
         "website": lead.get("website"),
         "country": lead.get("country"),
@@ -2217,6 +2387,7 @@ def collect_leads(
     channel: str | None = None,
     channels: list[str] | None = None,
     countries: list[str] | None = None,
+    cities: list[str] | None = None,
     template_id: int | None = None,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
@@ -2229,8 +2400,16 @@ def collect_leads(
             raise LookupError("开发信模板不存在")
     mode = normalize_keyword_mode(keyword_mode)
     norm_countries = normalize_countries(countries, target_market)
+    norm_cities = normalize_cities(cities)
     eff_channels = list(channels or ([channel] if channel else []))
-    run_id = create_run(profile_id, channels=eff_channels or ["web_search"], countries=norm_countries)["run_id"]
+    run_id = create_run(
+        profile_id,
+        channels=eff_channels or ["web_search"],
+        countries=norm_countries,
+        cities=norm_cities,
+        keywords=list(keywords or []),
+        keyword_mode=mode,
+    )["run_id"]
     update_run(run_id, status="running")
     append_run_progress(
         run_id,
@@ -2252,6 +2431,7 @@ def collect_leads(
             "channel": channel or "",
             "channels": eff_channels,
             "countries": norm_countries,
+            "cities": norm_cities,
         },
     )
     transition_job(job["id"], "running")
@@ -2268,6 +2448,7 @@ def collect_leads(
                         channel=channel,
                         channels=channels,
                         countries=norm_countries or None,
+                        cities=norm_cities or None,
                         keyword_mode=mode,
                         run_id=run_id,
                     )
@@ -2545,4 +2726,166 @@ def run_step(
         "auto_prepared": auto_prepared,
         "lead_ids": processed,
         "stats": stats,
+    }
+
+
+def _lead_has_valid_email(lead: dict[str, Any]) -> bool:
+    for c in lead.get("contacts") or []:
+        email = str(c.get("email") or "").strip()
+        if not email or "@" not in email:
+            continue
+        if int(c.get("syntax_ok") or 1) == 0:
+            continue
+        if c.get("verify_status") == "do_not_send":
+            continue
+        if c.get("mx_status") == "invalid":
+            continue
+        return True
+    return False
+
+
+def _lead_is_cleaned_effective(lead: dict[str, Any]) -> bool:
+    if lead.get("status") in {"excluded", "suppressed", "failed"} or lead.get("pipeline_status") == "suppressed":
+        return False
+    lc = str(lead.get("lifecycle_status") or "raw")
+    if lc == "rejected":
+        return False
+    if lc in {"ready", "needs_review", "promoted"}:
+        return True
+    if (lead.get("exclusion_flag") or "none") == "none" and (lead.get("last_completed_stage") or "") in {
+        "plan",
+        "research",
+        "execute",
+        "review",
+        "deliver",
+    }:
+        return True
+    return False
+
+
+def build_leads_analytics(
+    profile_id: int | None = None,
+    *,
+    limit: int = 50,
+    workspace_id: str = "default",
+) -> dict[str, Any]:
+    """构建线索池历史搜索记录与整体清洗有效性指标（GET /api/v1/leads/analytics）。"""
+    runs = list_runs(limit=max(1, min(int(limit or 50), 200)), profile_id=profile_id)
+    all_ws_leads = list_leads(None, workspace_id=workspace_id)
+    scoped_leads = list_leads(profile_id, workspace_id=workspace_id) if profile_id is not None else all_ws_leads
+
+    run_ids = [str(r["run_id"]) for r in runs if r.get("run_id")]
+    intake_inputs: dict[str, dict[str, Any]] = {}
+    if run_ids:
+        placeholders = ",".join("?" for _ in run_ids)
+        with get_conn() as conn:
+            j_rows = conn.execute(
+                f"""
+                SELECT workflow_run_id, input_json
+                FROM ai_jobs
+                WHERE step_stage = 'intake' AND workflow_run_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                run_ids,
+            ).fetchall()
+        for jr in j_rows:
+            rid = str(jr["workflow_run_id"] or "")
+            parsed = loads(jr["input_json"], {})
+            if rid and isinstance(parsed, dict):
+                intake_inputs[rid] = parsed
+
+    history: list[dict[str, Any]] = []
+    for run in runs:
+        rid = str(run["run_id"])
+        r_stats = run.get("stats") or {}
+        j_in = intake_inputs.get(rid) or {}
+        touched_ids = {int(x) for x in (r_stats.get("touched_lead_ids") or []) if str(x).isdigit()}
+        run_leads = [
+            l for l in all_ws_leads if l.get("workflow_run_id") == rid or int(l["id"]) in touched_ids
+        ]
+
+        kws: list[str] = [str(k).strip() for k in (run.get("keywords") or j_in.get("keywords") or []) if str(k).strip()]
+        if not kws:
+            for l in run_leads:
+                pk = str(l.get("product_keywords") or "").strip()
+                if pk and pk not in kws:
+                    kws.append(pk)
+
+        countries: list[str] = [str(c).strip() for c in (run.get("countries") or j_in.get("countries") or []) if str(c).strip()]
+        if not countries:
+            for l in run_leads:
+                ctry = str(l.get("country") or "").strip()
+                if ctry and ctry not in countries:
+                    countries.append(ctry)
+
+        cities: list[str] = [str(c).strip() for c in (run.get("cities") or j_in.get("cities") or []) if str(c).strip()]
+        if not cities:
+            for l in run_leads:
+                cty = str(l.get("city") or "").strip()
+                if cty and cty not in cities:
+                    cities.append(cty)
+
+        raw_count = max(len(run_leads), int(r_stats.get("fetched") or 0))
+        cleaned_count = sum(1 for l in run_leads if _lead_is_cleaned_effective(l))
+        valid_email_count = sum(1 for l in run_leads if _lead_has_valid_email(l))
+        promoted_count = sum(1 for l in run_leads if l.get("lifecycle_status") == "promoted" or l.get("in_crm"))
+        eff_rate = round((cleaned_count / raw_count) * 100, 1) if raw_count > 0 else 0.0
+
+        history.append(
+            {
+                "run_id": rid,
+                "profile_id": run.get("profile_id"),
+                "status": run.get("status"),
+                "created_at": run.get("created_at"),
+                "searched_at": run.get("created_at"),
+                "keywords": kws,
+                "keyword_mode": run.get("keyword_mode") or j_in.get("keyword_mode") or "separate",
+                "countries": countries,
+                "cities": cities,
+                "channels": run.get("channels") or [],
+                "raw_count": raw_count,
+                "cleaned_count": cleaned_count,
+                "valid_email_count": valid_email_count,
+                "promoted_count": promoted_count,
+                "effective_rate_pct": eff_rate,
+            }
+        )
+
+    total_leads = len(scoped_leads)
+    raw_uncleaned = sum(
+        1
+        for l in scoped_leads
+        if (l.get("lifecycle_status") or "raw") == "raw"
+        and (l.get("last_completed_stage") or "intake") in {"", "intake"}
+    )
+    cleaned_total = sum(1 for l in scoped_leads if _lead_is_cleaned_effective(l))
+    rejected_total = sum(
+        1
+        for l in scoped_leads
+        if l.get("lifecycle_status") == "rejected" or l.get("status") in {"excluded", "suppressed"}
+    )
+    valid_email_total = sum(1 for l in scoped_leads if _lead_has_valid_email(l))
+    promoted_total = sum(1 for l in scoped_leads if l.get("lifecycle_status") == "promoted" or l.get("in_crm"))
+    cleaned_attempted = cleaned_total + rejected_total
+
+    summary = {
+        "total_runs": len(history),
+        "total_leads": total_leads,
+        "raw_count": total_leads,
+        "uncleaned_count": raw_uncleaned,
+        "cleaned_count": cleaned_total,
+        "rejected_count": rejected_total,
+        "valid_email_count": valid_email_total,
+        "promoted_count": promoted_total,
+        "effective_rate_pct": round((cleaned_total / total_leads) * 100, 1) if total_leads > 0 else 0.0,
+        "cleaning_pass_rate_pct": round((cleaned_total / cleaned_attempted) * 100, 1) if cleaned_attempted > 0 else 0.0,
+        "valid_email_rate_pct": round((valid_email_total / total_leads) * 100, 1) if total_leads > 0 else 0.0,
+        "promotion_rate_pct": round((promoted_total / total_leads) * 100, 1) if total_leads > 0 else 0.0,
+    }
+    return {
+        "history": history,
+        "runs": history,
+        "summary": summary,
+        "overall": summary,
+        "auto_send": False,
     }

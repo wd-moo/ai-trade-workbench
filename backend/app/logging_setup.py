@@ -8,11 +8,14 @@ from typing import Iterable
 
 _SECRET_PATTERNS = [
     re.compile(
-        r"(?i)(api[_-]?key|serper[_-]?api[_-]?key|serper[_-]?key|x-api-key|authorization|bearer|hunter[_-]?key)"
+        r"(?i)(api[_-]?key|serper[_-]?api[_-]?key|serper[_-]?key|serpapi[_-]?api[_-]?key|serpapi[_-]?key|"
+        r"dataforseo[_-]?password|dataforseo[_-]?login|smtp[_-]?password|app[_-]?password|sender[_-]?password|"
+        r"x-api-key|authorization|bearer|hunter[_-]?key)"
         r"\s*[:=]\s*['\"]?([^\s'\"]+)"
     ),
     re.compile(r"(?i)(sk-[A-Za-z0-9_\-]{8,})"),
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+"),
+    re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{8,}"),
 ]
 
 
@@ -46,9 +49,15 @@ def redact_text(text: str, extra_secrets: Iterable[str] | None = None) -> str:
     if not text:
         return text
     result = text
-    for secret in extra_secrets or []:
-        if secret:
-            result = result.replace(secret, mask_secret(secret))
+    combined_secrets: list[str] = []
+    for s in extra_secrets or ():
+        if s and s not in combined_secrets:
+            combined_secrets.append(s)
+    for s in _FILTER._extra:
+        if s and s not in combined_secrets:
+            combined_secrets.append(s)
+    for secret in combined_secrets:
+        result = result.replace(secret, mask_secret(secret))
     for pattern in _SECRET_PATTERNS:
         result = pattern.sub(_replace_match, result)
     return result
@@ -58,6 +67,8 @@ def _replace_match(match: re.Match[str]) -> str:
     raw = match.group(0)
     if raw.lower().startswith("bearer "):
         return "Bearer ****"
+    if raw.lower().startswith("basic "):
+        return "Basic ****"
     if ":" in raw or "=" in raw:
         sep = ":" if ":" in raw.split("=")[0] else "="
         key = raw.split(sep, 1)[0]

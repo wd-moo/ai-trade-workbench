@@ -22,6 +22,8 @@ class SearchTemplateCreate(BaseModel):
     keywords: list[str] | str = Field(default_factory=list)
     keyword_mode: str = "separate"
     countries: list[str] | str = Field(default_factory=list)
+    cities: list[str] | str = Field(default_factory=list)
+    city: str | None = None
     channels: list[str] | str = Field(default_factory=list)
     profile_id: int | None = None
     is_default: bool = False
@@ -32,6 +34,8 @@ class SearchTemplateUpdate(BaseModel):
     keywords: list[str] | str | None = None
     keyword_mode: str | None = None
     countries: list[str] | str | None = None
+    cities: list[str] | str | None = None
+    city: str | None = None
     channels: list[str] | str | None = None
     profile_id: int | None = None
     is_default: bool | None = None
@@ -52,7 +56,7 @@ def api_list_search_templates(
 @router.post("")
 def api_create_search_template(payload: SearchTemplateCreate) -> dict[str, Any]:
     try:
-        return create_search_template(payload.model_dump())
+        return create_search_template(payload.model_dump(exclude_unset=True))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

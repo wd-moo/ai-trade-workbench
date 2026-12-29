@@ -6,10 +6,15 @@ from typing import Any
 
 from ...timeutil import today_iso
 from ..pipeline.channels import channel_label, normalize_channel
-from ..pipeline.store import get_lead, list_leads
+from ..pipeline.store import get_lead, infer_country, list_leads
 from ..pipeline.textutil import normalize_domain
 from ..profile_links import merge_profile_ids, safe_optional_profile_id
-from ..profiles import get_profile
+from ..profiles import (
+    annotate_record_product,
+    filter_records_by_product,
+    get_profile,
+    get_profiles_product_map,
+)
 from .dedup import (
     build_nondestructive_merge_patch,
     filter_items_by_dedup_query,
@@ -168,14 +173,33 @@ def import_eligible_leads(
     }
 
 
-def create_manual_customer(profile_id: int, payload: dict[str, Any], workspace_id: str = "default") -> dict[str, Any]:
+def create_manual_customer(
+    profile_id: int | None,
+    payload: dict[str, Any],
+    workspace_id: str = "default",
+    *,
+    country_explicit: bool = False,
+) -> dict[str, Any]:
     name = str(payload.get("company_name") or "").strip()
     if not name:
         raise ValueError("请填写客户公司名称")
     website = str(payload.get("website") or "").strip()
     domain = normalize_domain(payload.get("domain") or website)
+    raw_country = str(payload.get("country") or "").strip()
+    if country_explicit and not raw_country:
+        raise ValueError("请填写客户所属国家/地区")
+    if not raw_country:
+        if website or domain:
+            # 兼容历史旧接口/旧单测仅传 company_name + website 的调用；若新调用未提供国家且无历史官网上下文则严格要求必填国家
+            raw_country = infer_country(domain) if domain else ""
+        else:
+            raise ValueError("请填写客户所属国家/地区")
+
+    eff_pid = safe_optional_profile_id(payload.get("profile_id")) or safe_optional_profile_id(profile_id)
+    if eff_pid is not None and get_profile(eff_pid) is None:
+        raise LookupError("档案不存在")
     if domain:
-        existing = find_customer_by_domain(profile_id, domain, workspace_id=workspace_id)
+        existing = find_customer_by_domain(eff_pid, domain, workspace_id=workspace_id)
         if existing:
             raise ValueError("同一企业档案下该域名客户已存在")
     stage = payload.get("stage") or "lead"
@@ -185,39 +209,50 @@ def create_manual_customer(profile_id: int, payload: dict[str, Any], workspace_i
     acq_channel = normalize_channel(raw_channel) if raw_channel else ""
     if acq_channel == "unknown" and raw_channel:
         acq_channel = raw_channel
+    est_val = (
+        payload.get("estimated_value")
+        if payload.get("estimated_value") is not None
+        else payload.get("expected_amount_usd")
+    )
+    next_fu = str(payload.get("next_followup_at") or payload.get("next_action_due") or "").strip()
     customer = insert_customer(
         {
             "workspace_id": workspace_id,
-            "profile_id": profile_id,
+            "profile_id": eff_pid,
             "company_name": name,
             "domain": domain,
             "website": website,
-            "country": payload.get("country") or "",
+            "country": raw_country,
             "city": payload.get("city") or "",
             "phone": payload.get("phone") or "",
+            "whatsapp": payload.get("whatsapp") or "",
             "address": payload.get("address") or "",
             "contact_name": payload.get("contact_name") or "",
+            "contact_title": payload.get("contact_title") or "",
+            "product_interest": payload.get("product_interest") or "",
             "acquisition_channel": acq_channel,
             "source_label": payload.get("source_label") or "",
             "tier": payload.get("tier") or "",
             "email": payload.get("email") or "",
             "mx_status": payload.get("mx_status") or "",
             "stage": stage,
-            "expected_amount_usd": payload.get("expected_amount_usd"),
+            "expected_amount_usd": est_val,
+            "estimated_value": est_val,
             "next_action": payload.get("next_action") or "",
-            "next_action_due": payload.get("next_action_due") or "",
+            "next_action_due": next_fu,
+            "next_followup_at": next_fu,
             "notes": payload.get("notes") or "",
         }
     )
     add_activity(
-        profile_id=profile_id,
+        profile_id=eff_pid,
         customer_id=int(customer["id"]),
         activity_type="create",
         title="手动新建客户",
         content=name,
         workspace_id=workspace_id,
     )
-    return customer
+    return strip_private_customer_fields(enrich_customers([customer]))[0]
 
 
 def change_stage(
@@ -271,6 +306,10 @@ def patch_customer(customer_id: int, profile_id: int | None, payload: dict[str, 
     customer = get_customer(customer_id, profile_id=profile_id)
     if customer is None:
         raise ValueError("客户不存在")
+    if "company_name" in payload and not str(payload.get("company_name") or "").strip():
+        raise ValueError("客户公司名称不能为空")
+    if "country" in payload and not str(payload.get("country") or "").strip():
+        raise ValueError("客户所属国家/地区不能为空")
     fields = {
         key: payload[key]
         for key in (
@@ -279,41 +318,69 @@ def patch_customer(customer_id: int, profile_id: int | None, payload: dict[str, 
             "country",
             "city",
             "phone",
+            "whatsapp",
             "address",
             "contact_name",
+            "contact_title",
+            "product_interest",
             "tier",
             "email",
+            "estimated_value",
             "expected_amount_usd",
             "next_action",
             "next_action_due",
+            "next_followup_at",
             "notes",
         )
         if key in payload
     }
+    if "company_name" in fields:
+        fields["company_name"] = str(fields["company_name"]).strip()
+    if "country" in fields:
+        fields["country"] = str(fields["country"]).strip()
+    if "profile_id" in payload and payload["profile_id"] is not None:
+        new_pid = safe_optional_profile_id(payload["profile_id"])
+        if new_pid is not None:
+            if get_profile(new_pid) is None:
+                raise LookupError("档案不存在")
+            fields["profile_id"] = new_pid
+            fields["add_profile_ids"] = [new_pid]
     if "source_channel" in payload or "acquisition_channel" in payload:
         raw_ch = str(payload.get("source_channel") or payload.get("acquisition_channel") or "").strip()
         norm_ch = normalize_channel(raw_ch) if raw_ch else ""
         fields["acquisition_channel"] = raw_ch if (norm_ch == "unknown" and raw_ch) else norm_ch
     if "website" in fields:
         fields["domain"] = normalize_domain(fields.get("website") or customer.get("domain") or "")
+    eff_tier_after = str(fields.get("tier", customer.get("tier")) or "").strip().upper()
+    eff_email_after = str(fields.get("email", customer.get("email")) or "").strip()
+    eff_site_after = str(fields.get("website", customer.get("website")) or fields.get("domain", customer.get("domain")) or "").strip()
+    if customer.get("needs_cleaning_override") and eff_tier_after in {"A", "B", "C"} and eff_email_after and eff_site_after:
+        fields["needs_cleaning_override"] = 0
+
     if payload.get("stage"):
         target_stage = str(payload["stage"]).strip()
         if target_stage not in STAGES:
             raise ValueError("未知漏斗阶段")
+        eff_due = fields.get("next_followup_at") if "next_followup_at" in fields else fields.get("next_action_due")
+        eff_amt = fields.get("estimated_value") if "estimated_value" in fields else fields.get("expected_amount_usd")
         non_stage_fields = {
-            k: v for k, v in fields.items() if k not in {"next_action", "next_action_due", "expected_amount_usd"}
+            k: v
+            for k, v in fields.items()
+            if k not in {"next_action", "next_action_due", "next_followup_at", "expected_amount_usd", "estimated_value"}
         }
         if non_stage_fields:
             update_customer(customer_id, **non_stage_fields)
-        return change_stage(
+        updated_cust = change_stage(
             customer_id,
             target_stage,
             profile_id=profile_id,
             next_action=fields.get("next_action"),
-            next_action_due=fields.get("next_action_due"),
-            expected_amount_usd=fields.get("expected_amount_usd"),
+            next_action_due=eff_due,
+            expected_amount_usd=eff_amt,
         )
-    return update_customer(customer_id, **fields)
+        return strip_private_customer_fields(enrich_customers([updated_cust]))[0]
+    updated_cust = update_customer(customer_id, **fields)
+    return strip_private_customer_fields(enrich_customers([updated_cust]))[0]
 
 
 def _compute_customer_has_email(item: dict[str, Any], lead: dict[str, Any] | None) -> bool:
@@ -360,6 +427,12 @@ def _compute_customer_needs_cleaning(
     has_email: bool,
     effective_tier: str,
 ) -> bool:
+    if bool(item.get("needs_cleaning_override")):
+        if lead is not None:
+            completed_stages = (lead.get("clean_stage") or {}).get("completed_stages") or []
+            if completed_stages and has_email and effective_tier in {"A", "B", "C"} and not item.get("low_completeness"):
+                return False
+        return True
     if lead is not None:
         lc = str(lead.get("lifecycle_status") or "").strip().lower()
         if lc in {"raw", "cleaning"}:
@@ -421,7 +494,11 @@ def _matches_keyword_query(item: dict[str, Any], query: str) -> bool:
     parts: list[str] = [
         str(item.get("company_name") or ""),
         str(item.get("contact_name") or ""),
+        str(item.get("contact_title") or ""),
         str(item.get("email") or ""),
+        str(item.get("whatsapp") or ""),
+        str(item.get("product_interest") or ""),
+        str(item.get("city") or ""),
         str(item.get("notes") or ""),
     ]
     for extra in item.get("extra_contacts") or []:
@@ -438,6 +515,7 @@ def _matches_keyword_query(item: dict[str, Any], query: str) -> bool:
 
 
 def enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    pmap = get_profiles_product_map()
     out: list[dict[str, Any]] = []
     for item in items:
         lead = get_lead(int(item["lead_id"])) if item.get("lead_id") else None
@@ -468,6 +546,7 @@ def enrich_customers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         enriched["_outreach_draft_status"] = draft_status
         enriched["_effective_tier"] = eff_tier_upper or "unrated"
         enriched["_lead"] = lead
+        enriched = annotate_record_product(enriched, pmap)
         out.append(enriched)
     return out
 
@@ -476,6 +555,8 @@ def filter_enriched_customers(
     items: list[dict[str, Any]],
     *,
     country: str | None = None,
+    city: str | None = None,
+    product: str | None = None,
     stage: str | None = None,
     tier: str | None = None,
     source_channel: str | None = None,
@@ -490,6 +571,21 @@ def filter_enriched_customers(
     low_completeness: bool | None = None,
 ) -> list[dict[str, Any]]:
     filtered = list(items)
+
+    if product and str(product).strip():
+        filtered = filter_records_by_product(filtered, product)
+
+    city_tokens = [t.lower() for t in _split_filter_tokens(city)]
+    if city_tokens:
+        filtered = [
+            item
+            for item in filtered
+            if any(
+                tok == str(item.get("city") or "").strip().lower()
+                or tok in str(item.get("city") or "").strip().lower()
+                for tok in city_tokens
+            )
+        ]
 
     country_tokens = _split_filter_tokens(country)
     if country_tokens:

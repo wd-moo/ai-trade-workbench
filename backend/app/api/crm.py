@@ -55,7 +55,7 @@ from ..services.export import CUSTOMER_HEADERS, export_response
 from ..services.pipeline.channels import normalize_channel
 from ..services.pipeline.runner import current_profile_id
 from ..services.profile_links import safe_optional_profile_id
-from ..services.profiles import get_profile, list_profiles
+from ..services.profiles import get_profile, group_records_by_product, list_profiles
 from ..services.settings_store import update_public_settings
 
 router = APIRouter(prefix="/api/v1/crm", tags=["crm"])
@@ -68,15 +68,20 @@ class CustomerCreate(BaseModel):
     country: str | None = None
     city: str | None = None
     phone: str | None = None
+    whatsapp: str | None = None
     address: str | None = None
     contact_name: str | None = None
+    contact_title: str | None = None
+    product_interest: str | None = None
     source_channel: str | None = None
     acquisition_channel: str | None = None
     source_label: str | None = None
     tier: str | None = None
     email: str | None = None
     stage: str | None = None
+    estimated_value: float | None = None
     expected_amount_usd: float | None = None
+    next_followup_at: str | None = None
     next_action: str | None = None
     next_action_due: str | None = None
     notes: str | None = None
@@ -84,19 +89,25 @@ class CustomerCreate(BaseModel):
 
 
 class CustomerPatch(BaseModel):
+    profile_id: int | None = None
     company_name: str | None = None
     website: str | None = None
     country: str | None = None
     city: str | None = None
     phone: str | None = None
+    whatsapp: str | None = None
     address: str | None = None
     contact_name: str | None = None
+    contact_title: str | None = None
+    product_interest: str | None = None
     source_channel: str | None = None
     acquisition_channel: str | None = None
     tier: str | None = None
     email: str | None = None
     stage: str | None = None
+    estimated_value: float | None = None
     expected_amount_usd: float | None = None
+    next_followup_at: str | None = None
     next_action: str | None = None
     next_action_due: str | None = None
     notes: str | None = None
@@ -260,7 +271,10 @@ def _public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def api_crm_overview(
     profile_id: int | str | None = None,
     scope: str | None = None,
+    product: str | None = None,
+    group_by_product: bool = False,
     country: str | None = None,
+    city: str | None = None,
     stage: str | None = None,
     tier: str | None = None,
     source_channel: str | None = None,
@@ -284,6 +298,8 @@ def api_crm_overview(
     enriched = filter_enriched_customers(
         enriched,
         country=country,
+        city=city,
+        product=product,
         stage=stage,
         tier=tier,
         source_channel=source_channel,
@@ -297,7 +313,11 @@ def api_crm_overview(
         multi_source_verified=multi_source_verified,
         low_completeness=low_completeness,
     )
-    data["customers"] = _public(enriched)
+    public_items = _public(enriched)
+    if group_by_product:
+        public_items, product_groups = group_records_by_product(public_items)
+        data["product_groups"] = product_groups
+    data["customers"] = public_items
     data["profile_scope"] = resolved_scope
     data["selected_profile_id"] = pid
     data["needs_profile"] = len(list_profiles()) == 0
@@ -315,16 +335,31 @@ def api_crm_analytics(
     return build_crm_analytics(pid, profile_scope=resolved_scope, trend_days=days)
 
 
+def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
 async def _extract_import_payload(
     request: Request,
     query_profile_id: int | None,
     query_source_label: str | None = None,
     query_source_channel: str | None = None,
-) -> tuple[int, list[dict[str, Any]], str, str]:
+    query_direct_import: bool | None = None,
+) -> tuple[int | None, list[dict[str, Any]], str, str, bool]:
     content_type = (request.headers.get("content-type") or "").lower()
     explicit_pid = query_profile_id
     source_label = query_source_label or ""
     source_channel = query_source_channel or ""
+    direct_flag = bool(query_direct_import) if query_direct_import is not None else False
     rows: list[dict[str, Any]] = []
 
     if "multipart/form-data" in content_type:
@@ -338,6 +373,8 @@ async def _extract_import_payload(
             source_label = str(form.get("source_label"))
         if not source_channel and form.get("source_channel"):
             source_channel = str(form.get("source_channel"))
+        if query_direct_import is None and form.get("direct_import") is not None:
+            direct_flag = _parse_bool_flag(form.get("direct_import"))
         upload = form.get("file")
         if upload is None or not hasattr(upload, "read"):
             raise HTTPException(status_code=400, detail="请通过 file 字段上传 CSV 或 .xlsx 文件")
@@ -362,6 +399,8 @@ async def _extract_import_payload(
                 raise HTTPException(status_code=400, detail="profile_id 必须是整数") from exc
         source_label = source_label or str(body.get("source_label") or body.get("source") or "")
         source_channel = source_channel or str(body.get("source_channel") or body.get("channel") or "")
+        if query_direct_import is None and "direct_import" in body:
+            direct_flag = _parse_bool_flag(body.get("direct_import"))
         if isinstance(body.get("rows"), list):
             rows.extend(r for r in body["rows"] if isinstance(r, dict))
         if body.get("csv_text"):
@@ -370,8 +409,8 @@ async def _extract_import_payload(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    pid = _profile_id(explicit_pid)
-    return pid, rows, source_label, source_channel
+    pid = _optional_profile_id(explicit_pid) if (direct_flag and explicit_pid is None) else _profile_id(explicit_pid)
+    return pid, rows, source_label, source_channel, direct_flag
 
 
 @router.post("/import/customs")
@@ -379,10 +418,13 @@ async def api_import_customs(
     request: Request,
     profile_id: int | None = None,
     source_label: str | None = None,
+    direct_import: bool | None = None,
 ) -> dict[str, Any]:
-    pid, rows, label, _ = await _extract_import_payload(request, profile_id, source_label)
+    pid, rows, label, _, direct_flag = await _extract_import_payload(
+        request, profile_id, source_label, query_direct_import=direct_import
+    )
     try:
-        return import_customs_records(pid, rows, source_label=label or "海关提单数据")
+        return import_customs_records(pid, rows, source_label=label or "海关提单数据", direct_import=direct_flag)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -393,14 +435,18 @@ async def api_import_customers_directory(
     profile_id: int | None = None,
     source_label: str | None = None,
     source_channel: str | None = None,
+    direct_import: bool | None = None,
 ) -> dict[str, Any]:
-    pid, rows, label, channel = await _extract_import_payload(request, profile_id, source_label, source_channel)
+    pid, rows, label, channel, direct_flag = await _extract_import_payload(
+        request, profile_id, source_label, source_channel, query_direct_import=direct_import
+    )
     try:
         return import_customer_directory(
             pid,
             rows,
             source_label=label or "客户名单导入",
             source_channel=channel or "customer_import",
+            direct_import=direct_flag,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -418,7 +464,10 @@ def api_import_leads(profile_id: int | str | None = None, include_all: bool = Fa
 def api_list_customers(
     profile_id: int | str | None = None,
     scope: str | None = None,
+    product: str | None = None,
+    group_by_product: bool = False,
     country: str | None = None,
+    city: str | None = None,
     stage: str | None = None,
     tier: str | None = None,
     source_channel: str | None = None,
@@ -438,6 +487,8 @@ def api_list_customers(
     enriched = filter_enriched_customers(
         enriched,
         country=country,
+        city=city,
+        product=product,
         stage=stage,
         tier=tier,
         source_channel=source_channel,
@@ -451,8 +502,12 @@ def api_list_customers(
         multi_source_verified=multi_source_verified,
         low_completeness=low_completeness,
     )
-    data["customers"] = _public(enriched)
-    return {
+    public_items = _public(enriched)
+    product_groups: list[dict[str, Any]] | None = None
+    if group_by_product:
+        public_items, product_groups = group_records_by_product(public_items)
+    data["customers"] = public_items
+    resp: dict[str, Any] = {
         "items": data["customers"],
         "total": len(data["customers"]),
         "funnel": data["funnel"],
@@ -461,6 +516,9 @@ def api_list_customers(
         "needs_profile": len(list_profiles()) == 0,
         "auto_send": False,
     }
+    if product_groups is not None:
+        resp["product_groups"] = product_groups
+    return resp
 
 
 @router.get("/customers/export")
@@ -510,8 +568,19 @@ def api_export_customers(
 
 @router.post("/customers")
 def api_create_customer(payload: CustomerCreate) -> dict[str, Any]:
+    country_explicit = "country" in payload.model_fields_set
+    if payload.profile_id is None and len(list_profiles()) == 0:
+        write_pid = None
+    else:
+        write_pid = _current_write_profile_id(payload.profile_id)
     try:
-        return create_manual_customer(_current_write_profile_id(payload.profile_id), payload.model_dump())
+        return create_manual_customer(
+            write_pid,
+            payload.model_dump(exclude_unset=True),
+            country_explicit=country_explicit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -533,6 +602,8 @@ def api_patch_customer(customer_id: int, payload: CustomerPatch, profile_id: int
             _resolve_customer_mutation_profile_id(profile_id),
             payload.model_dump(exclude_unset=True),
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

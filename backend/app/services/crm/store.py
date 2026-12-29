@@ -56,8 +56,26 @@ def _decode_customer(
     if not row:
         return None
     item = dict(row)
-    if item.get("expected_amount_usd") is not None:
-        item["expected_amount_usd"] = float(item["expected_amount_usd"])
+    exp_val = item.get("expected_amount_usd")
+    est_val = item.get("estimated_value")
+    if exp_val is not None:
+        item["expected_amount_usd"] = float(exp_val)
+    elif est_val is not None:
+        item["expected_amount_usd"] = float(est_val)
+    if est_val is not None:
+        item["estimated_value"] = float(est_val)
+    elif exp_val is not None:
+        item["estimated_value"] = float(exp_val)
+    else:
+        item["estimated_value"] = None
+    nfa = str(item.get("next_followup_at") or "").strip()
+    nad = str(item.get("next_action_due") or "").strip()
+    item["next_followup_at"] = nfa or nad
+    item["next_action_due"] = nad or nfa
+    item["contact_title"] = str(item.get("contact_title") or "")
+    item["whatsapp"] = str(item.get("whatsapp") or "")
+    item["product_interest"] = str(item.get("product_interest") or "")
+    item["needs_cleaning_override"] = bool(int(item.get("needs_cleaning_override") or 0))
     item["hs_codes"] = loads(item.get("hs_codes_json"), [])
     item["customs_summary"] = loads(item.get("customs_summary_json"), [])
     item["social_links"] = loads(item.get("social_links_json"), [])
@@ -209,6 +227,19 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
             email=payload.get("email"),
             extra_contacts=extra_contacts,
         )
+    est_amount = (
+        payload.get("estimated_value")
+        if payload.get("estimated_value") is not None
+        else payload.get("expected_amount_usd")
+    )
+    exp_amount = (
+        payload.get("expected_amount_usd")
+        if payload.get("expected_amount_usd") is not None
+        else payload.get("estimated_value")
+    )
+    next_due = str(payload.get("next_action_due") or payload.get("next_followup_at") or "").strip()
+    next_fu = str(payload.get("next_followup_at") or payload.get("next_action_due") or "").strip()
+    needs_clean_flag = 1 if payload.get("needs_cleaning_override") else 0
     with get_conn() as conn:
         cur = conn.execute(
             """
@@ -216,10 +247,12 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
                 workspace_id, profile_id, profile_ids_json, lead_id, company_name, domain, website, country,
                 tier, email, mx_status, stage, expected_amount_usd, next_action, next_action_due,
                 notes, acquisition_channel, source_label, hs_codes_json, customs_summary_json,
-                phone, city, address, contact_name, social_links_json, extra_contacts_json,
+                phone, city, address, contact_name, contact_title, whatsapp, product_interest,
+                estimated_value, next_followup_at, needs_cleaning_override,
+                social_links_json, extra_contacts_json,
                 sources_json, dedup_status, enriched_fields_json, multi_source_verified, low_completeness,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ws,
@@ -234,9 +267,9 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
                 payload.get("email") or "",
                 payload.get("mx_status") or "",
                 payload.get("stage") or "lead",
-                payload.get("expected_amount_usd"),
+                exp_amount,
                 payload.get("next_action") or "",
-                payload.get("next_action_due") or "",
+                next_due,
                 payload.get("notes") or "",
                 acq,
                 payload.get("source_label") or "",
@@ -246,6 +279,12 @@ def insert_customer(payload: dict[str, Any]) -> dict[str, Any]:
                 payload.get("city") or "",
                 payload.get("address") or "",
                 payload.get("contact_name") or "",
+                payload.get("contact_title") or "",
+                payload.get("whatsapp") or "",
+                payload.get("product_interest") or "",
+                est_amount,
+                next_fu,
+                needs_clean_flag,
                 dumps(socials),
                 dumps(extra_contacts),
                 dumps(sources),
@@ -292,6 +331,12 @@ def update_customer(customer_id: int, **fields: Any) -> dict[str, Any]:
         "city",
         "address",
         "contact_name",
+        "contact_title",
+        "whatsapp",
+        "product_interest",
+        "estimated_value",
+        "next_followup_at",
+        "needs_cleaning_override",
         "social_links_json",
         "extra_contacts_json",
         "sources_json",
@@ -327,6 +372,17 @@ def update_customer(customer_id: int, **fields: Any) -> dict[str, Any]:
             if current.get("profile_id") is None and merged_pids and "profile_id" not in fields:
                 fields["profile_id"] = merged_pids[0]
             extra_links_to_sync = merged_pids
+
+    if "estimated_value" in fields and "expected_amount_usd" not in fields:
+        fields["expected_amount_usd"] = fields["estimated_value"]
+    elif "expected_amount_usd" in fields and "estimated_value" not in fields:
+        fields["estimated_value"] = fields["expected_amount_usd"]
+    if "next_followup_at" in fields and "next_action_due" not in fields:
+        fields["next_action_due"] = fields["next_followup_at"]
+    elif "next_action_due" in fields and "next_followup_at" not in fields:
+        fields["next_followup_at"] = fields["next_action_due"]
+    if "needs_cleaning_override" in fields:
+        fields["needs_cleaning_override"] = 1 if fields["needs_cleaning_override"] else 0
 
     sets = []
     values: list[Any] = []

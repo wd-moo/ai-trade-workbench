@@ -15,7 +15,15 @@ from ..services.ai.templates import get_template, list_templates, seed_prompt_te
 from ..services.backup import build_backup_zip
 from ..services.modules import get_modules_config, normalize_stored_toggles, update_modules_config, validate_module_patch
 from ..services.pipeline.safe_url import UnsafeURL, assert_optional_http_url, normalize_llm_base_url
-from ..services.settings_store import get_public_settings, update_public_settings
+from ..services.settings_store import (
+    get_google_maps_config,
+    get_public_settings,
+    get_sender_email_config,
+    normalize_gmaps_provider_priority,
+    normalize_gmaps_quota_limits,
+    update_public_settings,
+    update_sender_email_config,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["settings"])
 
@@ -30,6 +38,12 @@ class SettingsUpdate(BaseModel):
     api_key: str | None = None
     hunter_key: str | None = None
     serper_api_key: str | None = None
+    serpapi_api_key: str | None = None
+    dataforseo_login: str | None = None
+    dataforseo_password: str | None = None
+    gmaps_provider_priority: list[str] | None = None
+    gmaps_quota_limits: dict[str, int] | None = None
+    rpa_channels_enabled: bool | None = None
     cli_name: str | None = None
     cli_path: str | None = None
     local_cli_provider: str | None = None
@@ -104,13 +118,28 @@ def api_put_settings(payload: SettingsUpdate) -> dict[str, Any]:
         data["noise_filter_domains"] = [
             d for d in (normalize_dedup_domain(x) for x in data["noise_filter_domains"]) if d
         ][:200]
+    if "gmaps_provider_priority" in data and data["gmaps_provider_priority"] is not None:
+        try:
+            data["gmaps_provider_priority"] = normalize_gmaps_provider_priority(data["gmaps_provider_priority"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if "gmaps_quota_limits" in data and data["gmaps_quota_limits"] is not None:
+        try:
+            existing_limits = get_public_settings().get("gmaps_quota_limits")
+            data["gmaps_quota_limits"] = normalize_gmaps_quota_limits(data["gmaps_quota_limits"], existing_limits)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 空字符串表示清除/更新；前端用 "__UNCHANGED__" 表示未改。
-    if data.get("api_key") == "__UNCHANGED__":
-        data.pop("api_key")
-    if data.get("hunter_key") == "__UNCHANGED__":
-        data.pop("hunter_key")
-    if data.get("serper_api_key") == "__UNCHANGED__":
-        data.pop("serper_api_key")
+    for secret_key in (
+        "api_key",
+        "hunter_key",
+        "serper_api_key",
+        "serpapi_api_key",
+        "dataforseo_login",
+        "dataforseo_password",
+    ):
+        if data.get(secret_key) == "__UNCHANGED__":
+            data.pop(secret_key)
     try:
         if "api_base_url" in data and data.get("api_base_url"):
             data["api_base_url"] = normalize_llm_base_url(str(data["api_base_url"]))
@@ -136,6 +165,83 @@ def api_get_modules() -> dict[str, Any]:
 def api_put_modules(payload: Any = Body(...)) -> dict[str, Any]:
     try:
         return update_modules_config(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class GoogleMapsConfigUpdate(BaseModel):
+    priority: list[str] | None = None
+    gmaps_provider_priority: list[str] | None = None
+    quota_limits: dict[str, int] | None = None
+    gmaps_quota_limits: dict[str, int] | None = None
+    serper_api_key: str | None = None
+    serpapi_api_key: str | None = None
+    dataforseo_login: str | None = None
+    dataforseo_password: str | None = None
+    rpa_channels_enabled: bool | None = None
+
+
+@router.get("/settings/google-maps")
+def api_get_google_maps_settings() -> dict[str, Any]:
+    return get_google_maps_config()
+
+
+@router.put("/settings/google-maps")
+def api_put_google_maps_settings(payload: GoogleMapsConfigUpdate) -> dict[str, Any]:
+    raw = payload.model_dump(exclude_unset=True)
+    patch: dict[str, Any] = {}
+    raw_prio = raw.get("gmaps_provider_priority") if "gmaps_provider_priority" in raw else raw.get("priority")
+    if raw_prio is not None:
+        try:
+            patch["gmaps_provider_priority"] = normalize_gmaps_provider_priority(raw_prio)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    raw_limits = raw.get("gmaps_quota_limits") if "gmaps_quota_limits" in raw else raw.get("quota_limits")
+    if raw_limits is not None:
+        try:
+            existing_limits = get_public_settings().get("gmaps_quota_limits")
+            patch["gmaps_quota_limits"] = normalize_gmaps_quota_limits(raw_limits, existing_limits)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if "rpa_channels_enabled" in raw and raw["rpa_channels_enabled"] is not None:
+        patch["rpa_channels_enabled"] = bool(raw["rpa_channels_enabled"])
+    for secret_key in ("serper_api_key", "serpapi_api_key", "dataforseo_login", "dataforseo_password"):
+        if secret_key in raw and raw[secret_key] != "__UNCHANGED__":
+            patch[secret_key] = raw[secret_key]
+    if patch:
+        update_public_settings(patch)
+    return get_google_maps_config()
+
+
+class SenderEmailUpdate(BaseModel):
+    display_name: str | None = None
+    sender_name: str | None = None
+    email: str | None = None
+    email_address: str | None = None
+    sender_email: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int | None = None
+    smtp_tls: bool | None = None
+    use_tls: bool | None = None
+    tls: bool | None = None
+    smtp_ssl: bool | None = None
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    password: str | None = None
+    app_password: str | None = None
+    auto_send: bool | None = None
+    requires_human_gate: bool | None = None
+
+
+@router.get("/settings/sender-email")
+def api_get_sender_email() -> dict[str, Any]:
+    return get_sender_email_config()
+
+
+@router.put("/settings/sender-email")
+def api_put_sender_email(payload: SenderEmailUpdate) -> dict[str, Any]:
+    try:
+        return update_sender_email_config(payload.model_dump(exclude_unset=True))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

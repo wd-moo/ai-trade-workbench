@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 CREATE TABLE IF NOT EXISTS product_profiles (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
+    target_product TEXT,
     company_name TEXT,
     website TEXT,
     marketplace_url TEXT,
@@ -579,11 +580,18 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         ("profile_ids_json", "TEXT"),
     ):
         _add_column(conn, "leads", col, decl)
+    _add_column(conn, "product_profiles", "target_product", "TEXT")
     for col, decl in (
         ("phone", "TEXT"),
         ("city", "TEXT"),
         ("address", "TEXT"),
         ("contact_name", "TEXT"),
+        ("contact_title", "TEXT"),
+        ("whatsapp", "TEXT"),
+        ("product_interest", "TEXT"),
+        ("estimated_value", "REAL"),
+        ("next_followup_at", "TEXT"),
+        ("needs_cleaning_override", "INTEGER NOT NULL DEFAULT 0"),
         ("social_links_json", "TEXT"),
         ("extra_contacts_json", "TEXT"),
         ("sources_json", "TEXT"),
@@ -597,9 +605,13 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     for col, decl in (
         ("channels_json", "TEXT"),
         ("countries_json", "TEXT"),
+        ("cities_json", "TEXT"),
+        ("keywords_json", "TEXT"),
+        ("keyword_mode", "TEXT"),
         ("progress_pct", "INTEGER NOT NULL DEFAULT 0"),
         ("current_channel", "TEXT"),
         ("current_country", "TEXT"),
+        ("current_city", "TEXT"),
         ("needs_human_intervention", "INTEGER NOT NULL DEFAULT 0"),
         ("intervention_id", "INTEGER"),
     ):
@@ -704,6 +716,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             keywords_json TEXT NOT NULL DEFAULT '[]',
             keyword_mode TEXT NOT NULL DEFAULT 'separate',
             countries_json TEXT NOT NULL DEFAULT '[]',
+            cities_json TEXT NOT NULL DEFAULT '[]',
             channels_json TEXT NOT NULL DEFAULT '[]',
             profile_id INTEGER REFERENCES product_profiles(id) ON DELETE SET NULL,
             is_default INTEGER NOT NULL DEFAULT 0,
@@ -712,6 +725,18 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_search_templates_scope
             ON search_templates(workspace_id, profile_id, is_default);
+
+        CREATE TABLE IF NOT EXISTS provider_quota_usage (
+            id INTEGER PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            provider TEXT NOT NULL,
+            month_key TEXT NOT NULL,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            UNIQUE(workspace_id, provider, month_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_provider_quota_usage_scope
+            ON provider_quota_usage(workspace_id, provider, month_key);
 
         CREATE TABLE IF NOT EXISTS outreach_templates (
             id INTEGER PRIMARY KEY,
@@ -730,6 +755,8 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         """
     )
 
+    _add_column(conn, "search_templates", "cities_json", "TEXT NOT NULL DEFAULT '[]'")
+
     from .services.pipeline.outreach_templates import seed_outreach_templates
 
     seed_outreach_templates(conn)
@@ -737,7 +764,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     _relax_crm_activities_nullable_profile(conn)
     _backfill_profile_links(conn)
     _migrate_legacy_seed_display_name(conn)
-    _raise_schema_version(conn, 11)
+    _raise_schema_version(conn, 12)
 
 
 def _relax_crm_customers_nullable_profile(conn: sqlite3.Connection) -> None:

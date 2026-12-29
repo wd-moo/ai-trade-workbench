@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..config import REPO_ROOT, data_dir, db_path
 from ..db import get_conn, init_db
-from ..services.crm.dedup import filter_items_by_dedup_query
+from ..services.crm.dedup import filter_items_by_dedup_query, normalize_location_token
 from ..services.export import CUSTOMER_HEADERS, export_response, lead_export_row
 from ..services.jobs import JobStateError, get_contract_job, list_events, transition_job
 from ..services.pipeline.llm import llm_available
@@ -25,15 +25,21 @@ from ..services.pipeline.channels import (
     resolve_pipeline_channels,
     validate_pipeline_channel,
 )
-from ..services.pipeline.lead_lifecycle import clean_and_enrich_leads, promote_selected_leads
+from ..services.pipeline.lead_lifecycle import (
+    ai_deep_enrich_leads,
+    clean_and_enrich_leads,
+    promote_selected_leads,
+)
 from ..services.pipeline.rpa import RpaNotInstalledError, get_rpa_status
 from ..services.pipeline.runner import (
+    build_leads_analytics,
     collect_leads,
     collect_stats,
     generate_review_drafts,
     get_latest_run_results,
     get_or_create_quick_profile,
     get_run_progress,
+    normalize_cities,
     normalize_countries,
     normalize_keyword_mode,
     normalize_keywords,
@@ -52,8 +58,15 @@ from ..services.pipeline.runner import (
     peer_review_queue,
 )
 from ..services.pipeline.store import get_lead, list_leads
-from ..services.profiles import get_profile, list_profiles
-from ..services.settings_store import get_public_settings, update_public_settings
+from ..services.profiles import (
+    annotate_record_product,
+    filter_records_by_product,
+    get_profile,
+    get_profiles_product_map,
+    group_records_by_product,
+    list_profiles,
+)
+from ..services.settings_store import get_google_maps_config, get_public_settings, update_public_settings
 
 router = APIRouter(prefix="/api/v1", tags=["pipeline"])
 
@@ -77,6 +90,8 @@ class RunRequest(BaseModel):
     target_market: str | None = None
     country: str | None = None
     countries: list[str] | str | None = None
+    city: str | None = None
+    cities: list[str] | str | None = None
     channel: str | None = None
     channels: list[str] | str | None = None
     template_id: int | None = None
@@ -89,6 +104,8 @@ class StepRequest(BaseModel):
     target_market: str | None = None
     country: str | None = None
     countries: list[str] | str | None = None
+    city: str | None = None
+    cities: list[str] | str | None = None
     urls: list[str] = Field(default_factory=list)
     csv_text: str | None = None
     rows: list[dict[str, Any]] = Field(default_factory=list)
@@ -111,6 +128,7 @@ class CleanAndEnrichRequest(BaseModel):
     lead_ids: list[int] = Field(default_factory=list)
     profile_id: int | None = None
     check_mx: bool = True
+    enable_ai_deep: bool = False
 
 
 class PromoteLeadsRequest(BaseModel):
@@ -354,6 +372,7 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
     eff_market = payload.target_market or payload.country
     try:
         countries = normalize_countries(payload.countries, eff_market)
+        cities = normalize_cities(payload.cities, payload.city)
         keywords = normalize_keywords(payload.keywords)
         kw_mode = normalize_keyword_mode(payload.keyword_mode)
         rows = _rows_from_payload(payload)
@@ -382,6 +401,7 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
             channel=active_channel,
             channels=active_channels or None,
             countries=countries if payload.countries else None,
+            cities=cities or None,
             template_id=payload.template_id,
         )
     except LookupError as exc:
@@ -404,7 +424,10 @@ def api_pluggable_channels() -> dict[str, Any]:
         "items": list_pluggable_channels(),
         "runtime_ready": rpa_info["runtime_ready"],
         "rpa_runtime": rpa_info["runtime"],
+        "rpa_status": rpa_info["status"],
+        "rpa_enabled": rpa_info["enabled"],
         "install_guide": rpa_info["install_guides"],
+        "google_maps_config": get_google_maps_config(),
     }
 
 
@@ -422,6 +445,7 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
     eff_market = payload.target_market or payload.country
     try:
         countries = normalize_countries(payload.countries, eff_market)
+        cities = normalize_cities(payload.cities, payload.city)
         keywords = normalize_keywords(payload.keywords)
         kw_mode = normalize_keyword_mode(payload.keyword_mode)
     except ValueError as exc:
@@ -474,6 +498,7 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
                     channel=active_channel,
                     channels=active_channels or None,
                     countries=countries if payload.countries else None,
+                    cities=cities or None,
                 ),
             }
         pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)
@@ -545,6 +570,57 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
     return run
 
 
+_COMPLETED_RUN_STATUSES = frozenset({"collected", "cleaned", "researched", "needs_review", "completed"})
+_LEAD_TIER_RANK = {"A": 1, "B": 2, "C": 3, "UNRATED": 4, "": 4, "EXCLUDED": 5}
+_LEAD_LC_RANK = {"raw": 1, "cleaning": 2, "needs_review": 3, "ready": 4, "promoted": 5, "rejected": 6}
+_VALID_LEAD_SORT_BY = frozenset({"tier", "lifecycle_status", "created_at", "score"})
+_VALID_LEAD_SORT_ORDER = frozenset({"asc", "desc"})
+
+
+def _resolve_leads_run_scope(
+    query_pid: int | None,
+    run_id: str | None,
+) -> tuple[str | None, str, set[int]]:
+    raw = (run_id or "").strip()
+    if not raw or raw.lower() == "all":
+        return None, "all", set()
+    if raw.lower() == "latest":
+        runs = list_runs(limit=50, profile_id=query_pid)
+        completed = [r for r in runs if str(r.get("status") or "") in _COMPLETED_RUN_STATUSES]
+        if not completed:
+            return None, "all", set()
+        latest = completed[0]
+        touched = {int(x) for x in ((latest.get("stats") or {}).get("touched_lead_ids") or []) if str(x).isdigit()}
+        return str(latest["run_id"]), "latest", touched
+    run_obj = get_run(raw)
+    touched = {int(x) for x in (((run_obj or {}).get("stats") or {}).get("touched_lead_ids") or []) if str(x).isdigit()}
+    return raw, "run", touched
+
+
+def _lead_matches_q(lead: dict[str, Any], q: str) -> bool:
+    cleaned = str(q or "").strip().lower()
+    if not cleaned:
+        return True
+    parts: list[str] = [
+        str(lead.get("company_name") or ""),
+        str(lead.get("domain") or ""),
+        str(lead.get("website") or ""),
+        str(lead.get("contact_name") or ""),
+        str(lead.get("phone") or ""),
+        str(lead.get("city") or ""),
+        str(lead.get("country") or ""),
+        str(lead.get("notes") or ""),
+        str(lead.get("product_keywords") or ""),
+        str(lead.get("match_reason") or ""),
+    ]
+    for c in lead.get("contacts") or []:
+        if isinstance(c, dict):
+            parts.append(str(c.get("email") or ""))
+            parts.append(str(c.get("full_name") or ""))
+    blob = " ".join(parts).lower()
+    return all(tok in blob for tok in cleaned.split() if tok)
+
+
 def _filter_leads(
     pid: int | None,
     run_id: str | None,
@@ -552,12 +628,24 @@ def _filter_leads(
     channel: str | None,
     status: str | None,
     lifecycle_status: str | None = None,
+    *,
+    touched_ids: set[int] | None = None,
+    country: str | None = None,
+    city: str | None = None,
+    q: str | None = None,
 ) -> list[dict[str, Any]]:
     items = list_leads(pid)
     if run_id:
-        items = [lead for lead in items if lead.get("workflow_run_id") == run_id]
+        t_ids = touched_ids or set()
+        items = [
+            lead
+            for lead in items
+            if lead.get("workflow_run_id") == run_id or int(lead.get("id") or 0) in t_ids
+        ]
     if tier:
-        items = [lead for lead in items if (lead.get("tier") or "") == tier]
+        wanted_tiers = {t.strip().upper() for t in str(tier).split(",") if t.strip()}
+        if wanted_tiers and not ({"ALL", "*"} & wanted_tiers):
+            items = [lead for lead in items if str(lead.get("tier") or "unrated").upper() in wanted_tiers]
     if channel:
         key = normalize_channel(channel)
         items = [lead for lead in items if lead.get("acquisition_channel") == key]
@@ -565,9 +653,205 @@ def _filter_leads(
         items = [lead for lead in items if status in {lead.get("status"), lead.get("pipeline_status")}]
     if lifecycle_status:
         wanted_lc = {p.strip().lower() for p in str(lifecycle_status).split(",") if p.strip()}
-        if wanted_lc:
+        if wanted_lc and not ({"all", "*"} & wanted_lc):
             items = [lead for lead in items if str(lead.get("lifecycle_status") or "raw").lower() in wanted_lc]
+    if country:
+        ctry_tokens = [c.strip() for c in str(country).split(",") if c.strip()]
+        if ctry_tokens and not any(c.lower() in {"all", "*"} for c in ctry_tokens):
+            wanted_norm = {normalize_location_token(c, "")[0] for c in ctry_tokens}
+            wanted_raw = {c.lower() for c in ctry_tokens}
+            items = [
+                lead
+                for lead in items
+                if str(lead.get("country") or "").strip().lower() in wanted_raw
+                or (
+                    bool(str(lead.get("country") or "").strip())
+                    and normalize_location_token(str(lead.get("country") or ""), "")[0] in wanted_norm
+                )
+            ]
+    if city:
+        city_tokens = [c.strip().lower() for c in str(city).split(",") if c.strip()]
+        if city_tokens and not any(c in {"all", "*"} for c in city_tokens):
+            items = [
+                lead
+                for lead in items
+                if any(
+                    tok == str(lead.get("city") or "").strip().lower()
+                    or tok in str(lead.get("city") or "").strip().lower()
+                    for tok in city_tokens
+                )
+            ]
+    if q and str(q).strip():
+        items = [lead for lead in items if _lead_matches_q(lead, q)]
     return items
+
+
+def _sort_leads(items: list[dict[str, Any]], sort_by: str | None, sort_order: str | None) -> list[dict[str, Any]]:
+    if not sort_by:
+        if sort_order and str(sort_order).strip().lower() not in _VALID_LEAD_SORT_ORDER:
+            raise HTTPException(status_code=400, detail="sort_order 只能是 asc 或 desc")
+        return items
+    sb = str(sort_by).strip().lower()
+    if sb not in _VALID_LEAD_SORT_BY:
+        raise HTTPException(status_code=400, detail="sort_by 只支持 tier / lifecycle_status / created_at / score")
+    so = str(sort_order or "asc").strip().lower()
+    if so not in _VALID_LEAD_SORT_ORDER:
+        raise HTTPException(status_code=400, detail="sort_order 只能是 asc 或 desc")
+    reverse = so == "desc"
+
+    if sb == "tier":
+        return sorted(
+            items,
+            key=lambda x: (_LEAD_TIER_RANK.get(str(x.get("tier") or "unrated").upper(), 4), int(x.get("id") or 0)),
+            reverse=reverse,
+        )
+    if sb == "lifecycle_status":
+        return sorted(
+            items,
+            key=lambda x: (_LEAD_LC_RANK.get(str(x.get("lifecycle_status") or "raw").lower(), 9), int(x.get("id") or 0)),
+            reverse=reverse,
+        )
+    if sb == "score":
+        return sorted(
+            items,
+            key=lambda x: (int(x["score"]) if x.get("score") is not None else -1, int(x.get("id") or 0)),
+            reverse=reverse,
+        )
+    return sorted(
+        items,
+        key=lambda x: (str(x.get("created_at") or ""), int(x.get("id") or 0)),
+        reverse=reverse,
+    )
+
+
+def _query_leads_pool(
+    *,
+    profile_id: int | str | None = None,
+    run_id: str | None = None,
+    product: str | None = None,
+    group_by_product: bool = False,
+    country: str | None = None,
+    city: str | None = None,
+    tier: str | None = None,
+    channel: str | None = None,
+    status: str | None = None,
+    lifecycle_status: str | None = None,
+    q: str | None = None,
+    hide_existing: bool = False,
+    dedup_status: str | None = None,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
+    sort_by: str | None = None,
+    sort_order: str | None = None,
+) -> dict[str, Any]:
+    explicit_all = (isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}) or profile_id == 0
+    explicit_pid_given = not explicit_all and profile_id not in (None, "")
+    cross_product_mode = bool((not explicit_pid_given) and ((product and str(product).strip()) or group_by_product))
+    pmap = get_profiles_product_map()
+
+    if explicit_all or cross_product_mode:
+        scoped_run_id, scope, touched = _resolve_leads_run_scope(None, run_id)
+        items = _filter_leads(
+            None,
+            scoped_run_id,
+            tier,
+            channel,
+            status,
+            lifecycle_status,
+            touched_ids=touched,
+            country=country,
+            city=city,
+            q=q,
+        )
+        stats_pid: int | None = 0
+        needs_profile = len(pmap) == 0
+    else:
+        try:
+            parsed_pid = int(profile_id) if explicit_pid_given else None  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="无效的 profile_id") from exc
+        pid = _optional_profile_id(parsed_pid)
+        if pid is None:
+            scoped_run_id, scope, touched = _resolve_leads_run_scope(None, run_id)
+            items = _filter_leads(
+                None,
+                scoped_run_id,
+                tier,
+                channel,
+                status,
+                lifecycle_status,
+                touched_ids=touched,
+                country=country,
+                city=city,
+                q=q,
+            )
+            stats_pid = None
+            needs_profile = True
+        else:
+            scoped_run_id, scope, touched = _resolve_leads_run_scope(pid, run_id)
+            items = _filter_leads(
+                pid,
+                scoped_run_id,
+                tier,
+                channel,
+                status,
+                lifecycle_status,
+                touched_ids=touched,
+                country=country,
+                city=city,
+                q=q,
+            )
+            if not explicit_pid_given:
+                known_ids = {int(x["id"]) for x in items}
+                for unbound in _filter_leads(
+                    None,
+                    scoped_run_id,
+                    tier,
+                    channel,
+                    status,
+                    lifecycle_status,
+                    touched_ids=touched,
+                    country=country,
+                    city=city,
+                    q=q,
+                ):
+                    if not (unbound.get("profile_ids") or []) and int(unbound["id"]) not in known_ids:
+                        items.append(unbound)
+                        known_ids.add(int(unbound["id"]))
+                items.sort(key=lambda x: int(x["id"]))
+            stats_pid = pid
+            needs_profile = False
+
+    items = filter_items_by_dedup_query(
+        items,
+        hide_existing=hide_existing,
+        dedup_status=dedup_status,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+    )
+    items = [annotate_record_product(x, pmap) for x in items]
+    if product and str(product).strip():
+        items = filter_records_by_product(items, product, product_map=pmap)
+    items = _sort_leads(items, sort_by, sort_order)
+
+    product_groups: list[dict[str, Any]] | None = None
+    if group_by_product:
+        items, product_groups = group_records_by_product(items, product_map=pmap)
+        items = _sort_leads(items, sort_by, sort_order)
+
+    stats = dict(EMPTY_STATS) if stats_pid is None else collect_stats(stats_pid, workflow_run_id=scoped_run_id)
+    result: dict[str, Any] = {
+        "items": items,
+        "total": len(items),
+        "stats": stats,
+        "run_scope": scope,
+        "selected_run_id": scoped_run_id,
+        "needs_profile": needs_profile,
+        "auto_send": False,
+    }
+    if product_groups is not None:
+        result["product_groups"] = product_groups
+    return result
 
 
 @router.get("/leads/export")
@@ -575,23 +859,63 @@ def api_leads_export(
     format: str = Query("csv"),
     profile_id: int | str | None = None,
     run_id: str | None = None,
+    product: str | None = None,
+    group_by_product: bool = False,
+    country: str | None = None,
+    city: str | None = None,
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
     lifecycle_status: str | None = None,
+    q: str | None = None,
+    hide_existing: bool = False,
+    dedup_status: str | None = None,
+    multi_source_verified: bool | None = None,
+    low_completeness: bool | None = None,
+    sort_by: str | None = None,
+    sort_order: str | None = None,
 ):
-    if (isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}) or profile_id == 0:
-        scoped_run_id = None if (not run_id or run_id == "all") else run_id
-        items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
+    queried = _query_leads_pool(
+        profile_id=profile_id,
+        run_id=run_id,
+        product=product,
+        group_by_product=group_by_product,
+        country=country,
+        city=city,
+        tier=tier,
+        channel=channel,
+        status=status,
+        lifecycle_status=lifecycle_status,
+        q=q,
+        hide_existing=hide_existing,
+        dedup_status=dedup_status,
+        multi_source_verified=multi_source_verified,
+        low_completeness=low_completeness,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
+    return export_response(
+        format,
+        "haiyu-leads",
+        CUSTOMER_HEADERS,
+        [lead_export_row(lead) for lead in queried["items"]],
+    )
+
+
+@router.get("/leads/analytics")
+def api_leads_analytics(
+    profile_id: int | str | None = None,
+    limit: int = Query(50, ge=1, le=200),
+) -> dict[str, Any]:
+    if profile_id is None or (isinstance(profile_id, str) and profile_id.strip().lower() in {"", "all", "*", "0"}) or profile_id == 0:
+        pid = None
     else:
-        pid = _optional_profile_id(int(profile_id) if profile_id not in (None, "") else None)
-        if pid is not None:
-            scoped_run_id, _ = _resolve_run_scope(pid, run_id or "all")
-            items = _filter_leads(pid, scoped_run_id, tier, channel, status, lifecycle_status)
-        else:
-            scoped_run_id = None if (not run_id or run_id == "all") else run_id
-            items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
-    return export_response(format, "haiyu-leads", CUSTOMER_HEADERS, [lead_export_row(lead) for lead in items])
+        try:
+            parsed = int(profile_id)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="无效的 profile_id") from exc
+        pid = _profile_id(parsed)
+    return build_leads_analytics(pid, limit=limit)
 
 
 @router.post("/leads/import")
@@ -633,6 +957,21 @@ def api_leads_clean_and_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]
             payload.lead_ids or None,
             profile_id=payload.profile_id,
             check_mx=payload.check_mx,
+            enable_ai_deep=payload.enable_ai_deep,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/leads/ai-deep-enrich")
+def api_leads_ai_deep_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]:
+    try:
+        return ai_deep_enrich_leads(
+            payload.lead_ids or None,
+            profile_id=payload.profile_id,
+            check_mx=payload.check_mx,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -658,80 +997,41 @@ def api_leads_promote(payload: PromoteLeadsRequest) -> dict[str, Any]:
 def api_leads(
     profile_id: int | str | None = None,
     run_id: str | None = None,
+    product: str | None = None,
+    group_by_product: bool = False,
+    country: str | None = None,
+    city: str | None = None,
     tier: str | None = None,
     channel: str | None = None,
     status: str | None = None,
     lifecycle_status: str | None = None,
+    q: str | None = None,
     hide_existing: bool = False,
     dedup_status: str | None = None,
     multi_source_verified: bool | None = None,
     low_completeness: bool | None = None,
+    sort_by: str | None = None,
+    sort_order: str | None = None,
 ) -> dict[str, Any]:
-    explicit_all = (isinstance(profile_id, str) and profile_id.strip().lower() in {"all", "*", "0"}) or profile_id == 0
-    if explicit_all:
-        scoped_run_id = None if (not run_id or run_id == "all") else run_id
-        items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
-        items = filter_items_by_dedup_query(
-            items,
-            hide_existing=hide_existing,
-            dedup_status=dedup_status,
-            multi_source_verified=multi_source_verified,
-            low_completeness=low_completeness,
-        )
-        return {
-            "items": items,
-            "stats": collect_stats(0, workflow_run_id=scoped_run_id),
-            "run_scope": "run" if scoped_run_id else "all",
-            "needs_profile": len(list_profiles()) == 0,
-            "auto_send": False,
-        }
-    explicit_pid_given = profile_id not in (None, "")
-    try:
-        parsed_pid = int(profile_id) if explicit_pid_given else None  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="无效的 profile_id") from exc
-    pid = _optional_profile_id(parsed_pid)
-    if pid is None:
-        scoped_run_id = None if (not run_id or run_id == "all") else run_id
-        items = _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status)
-        items = filter_items_by_dedup_query(
-            items,
-            hide_existing=hide_existing,
-            dedup_status=dedup_status,
-            multi_source_verified=multi_source_verified,
-            low_completeness=low_completeness,
-        )
-        return {
-            "items": items,
-            "stats": dict(EMPTY_STATS),
-            "run_scope": "all",
-            "needs_profile": True,
-            "auto_send": False,
-        }
-    scoped_run_id, scope = _resolve_run_scope(pid, run_id or "all")
-    items = _filter_leads(pid, scoped_run_id, tier, channel, status, lifecycle_status)
-    if not explicit_pid_given:
-        # 未显式指定 profile_id 时，兼容一并返回未绑定任何画像（profile_ids=[]）的导入线索
-        known_ids = {int(x["id"]) for x in items}
-        for unbound in _filter_leads(None, scoped_run_id, tier, channel, status, lifecycle_status):
-            if not (unbound.get("profile_ids") or []) and int(unbound["id"]) not in known_ids:
-                items.append(unbound)
-                known_ids.add(int(unbound["id"]))
-        items.sort(key=lambda x: int(x["id"]))
-    items = filter_items_by_dedup_query(
-        items,
+    return _query_leads_pool(
+        profile_id=profile_id,
+        run_id=run_id,
+        product=product,
+        group_by_product=group_by_product,
+        country=country,
+        city=city,
+        tier=tier,
+        channel=channel,
+        status=status,
+        lifecycle_status=lifecycle_status,
+        q=q,
         hide_existing=hide_existing,
         dedup_status=dedup_status,
         multi_source_verified=multi_source_verified,
         low_completeness=low_completeness,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
-    return {
-        "items": items,
-        "stats": collect_stats(pid, workflow_run_id=scoped_run_id),
-        "run_scope": scope,
-        "needs_profile": False,
-        "auto_send": False,
-    }
 
 
 @router.get("/leads/{lead_id}")

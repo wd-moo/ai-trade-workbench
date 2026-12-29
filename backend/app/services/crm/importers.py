@@ -425,7 +425,10 @@ _DATE_ALIASES = ("date", "shipmentdate", "arrivaldate", "tradedate", "billdate",
 _WEBSITE_ALIASES = ("website", "url", "homepage", "domain", "官网", "网址", "网站")
 _EMAIL_ALIASES = ("email", "contactemail", "mail", "邮箱", "电子邮箱", "联系邮箱")
 _CONTACT_ALIASES = ("contact", "contactname", "fullname", "person", "联系人", "姓名")
+_TITLE_ALIASES = ("contacttitle", "title", "jobtitle", "position", "role", "职位", "职务", "头衔")
 _PHONE_ALIASES = ("phone", "tel", "telephone", "mobile", "电话", "手机号", "联系电话")
+_WHATSAPP_ALIASES = ("whatsapp", "wa", "whatsappno", "whatsappnumber", "whatsapp账号")
+_FOLLOWUP_ALIASES = ("nextfollowupat", "nextactiondue", "followupat", "followupdate", "下次跟进时间", "跟进日期")
 _CITY_ALIASES = ("city", "城市", "所在城市")
 _SOURCE_ALIASES = ("source", "sourcelabel", "channel", "origin", "exhibition", "来源", "来源渠道", "获客途径", "展会")
 _NOTE_ALIASES = ("notes", "note", "remark", "remarks", "booth", "address", "备注", "展位号", "地址")
@@ -436,6 +439,7 @@ def import_customs_records(
     rows: list[dict[str, Any]],
     *,
     source_label: str = "海关提单数据",
+    direct_import: bool = False,
     workspace_id: str = WORKSPACE_ID,
 ) -> dict[str, Any]:
     eff_pid = safe_optional_profile_id(profile_id)
@@ -624,6 +628,8 @@ def import_customs_records(
                     "website": cand["website"],
                     "country": country,
                     "email": email,
+                    "tier": "",
+                    "needs_cleaning_override": 1 if direct_import else 0,
                     "stage": "lead",
                     "expected_amount_usd": total_usd if total_usd > 0 else None,
                     "notes": summary_note,
@@ -633,7 +639,7 @@ def import_customs_records(
                     "customs_summary": merged_summary,
                     "sources": ["customs_import"],
                     "dedup_status": "new",
-                    "low_completeness": cand["low_completeness"],
+                    "low_completeness": True if direct_import else cand["low_completeness"],
                 }
             )
             existing_pool.append(customer)
@@ -656,6 +662,8 @@ def import_customs_records(
         "ok": True,
         "channel": "customs_import",
         "source_label": safe_source,
+        "direct_import": bool(direct_import),
+        "needs_cleaning": True,
         "input_rows": len(rows),
         "merged_groups": len(merged_groups_out),
         "created": created,
@@ -676,6 +684,7 @@ def import_customer_directory(
     *,
     source_label: str = "客户名单导入",
     source_channel: str = "customer_import",
+    direct_import: bool = False,
     workspace_id: str = WORKSPACE_ID,
 ) -> dict[str, Any]:
     eff_pid = safe_optional_profile_id(profile_id)
@@ -712,9 +721,13 @@ def import_customer_directory(
         raw_site = _pick_field(mapped, _WEBSITE_ALIASES)
         email = _optional_clean_email(_pick_field(mapped, _EMAIL_ALIASES))
         phone = _pick_field(mapped, _PHONE_ALIASES)
+        whatsapp = _pick_field(mapped, _WHATSAPP_ALIASES)
         city = _pick_field(mapped, _CITY_ALIASES)
         country_raw = _pick_field(mapped, _COUNTRY_ALIASES)
         contact_raw = _pick_field(mapped, _CONTACT_ALIASES)
+        contact_title = _pick_field(mapped, _TITLE_ALIASES)
+        product_interest = _pick_field(mapped, _PRODUCT_ALIASES)
+        next_followup_at = _pick_field(mapped, _FOLLOWUP_ALIASES)
         raw_note = _pick_field(mapped, _NOTE_ALIASES)
 
         cand = prepare_candidate(
@@ -764,9 +777,23 @@ def import_customer_directory(
 
         if existing:
             merge_patch, _, _ = build_nondestructive_merge_patch(existing, cand, is_customer=True)
+            extra_patch: dict[str, Any] = {}
+            if direct_import:
+                extra_patch["needs_cleaning_override"] = 1
+                if not existing.get("tier"):
+                    extra_patch["tier"] = ""
+            if contact_title and not existing.get("contact_title"):
+                extra_patch["contact_title"] = _safe_text(contact_title, 80)
+            if whatsapp and not existing.get("whatsapp"):
+                extra_patch["whatsapp"] = _safe_text(whatsapp, 40)
+            if product_interest and not existing.get("product_interest"):
+                extra_patch["product_interest"] = _safe_text(product_interest, 160)
+            if next_followup_at and not existing.get("next_followup_at"):
+                extra_patch["next_followup_at"] = _safe_text(next_followup_at, 40)
             customer = update_customer(
                 int(existing["id"]),
                 **merge_patch,
+                **extra_patch,
                 add_profile_ids=merge_profile_ids(eff_pid),
                 expected_amount_usd=amount if amount is not None and existing.get("expected_amount_usd") is None else existing.get("expected_amount_usd"),
                 acquisition_channel=existing.get("acquisition_channel") or normalized_ch,
@@ -787,17 +814,24 @@ def import_customer_directory(
                     "country": country,
                     "city": _safe_text(city, 64),
                     "phone": _safe_text(cand["phone"], 40),
+                    "whatsapp": _safe_text(whatsapp, 40),
                     "contact_name": contact,
+                    "contact_title": _safe_text(contact_title, 80),
+                    "product_interest": _safe_text(product_interest, 160),
                     "social_links": cand["social_links"],
                     "email": cand["email"],
+                    "tier": "",
+                    "needs_cleaning_override": 1 if direct_import else 0,
                     "stage": "lead",
                     "expected_amount_usd": amount,
+                    "estimated_value": amount,
+                    "next_followup_at": _safe_text(next_followup_at, 40),
                     "notes": combined_note,
                     "acquisition_channel": normalized_ch,
                     "source_label": row_source,
                     "sources": [normalized_ch],
                     "dedup_status": "new",
-                    "low_completeness": cand["low_completeness"],
+                    "low_completeness": True if direct_import else cand["low_completeness"],
                 }
             )
             existing_pool.append(customer)
@@ -820,10 +854,19 @@ def import_customer_directory(
     if created == 0 and updated == 0 and suppressed_skipped == 0:
         raise ValueError("未识别到有效的客户公司名称列（支持 company_name / name / 公司名 / 客户名称 等列名）")
 
+    from .customers import enrich_customers, strip_private_customer_fields
+    from .store import get_customer
+
+    imported_items = strip_private_customer_fields(
+        enrich_customers([c for cid in customer_ids if (c := get_customer(cid, workspace_id=workspace_id)) is not None])
+    )
+
     return {
         "ok": True,
         "channel": normalized_ch,
         "source_label": default_label,
+        "direct_import": bool(direct_import),
+        "needs_cleaning": True if direct_import else any(bool(x.get("needs_cleaning")) for x in imported_items),
         "input_rows": len(rows),
         "created": created,
         "updated": updated,
@@ -832,6 +875,7 @@ def import_customer_directory(
         "noise_filtered": noise_filtered,
         "customer_ids": customer_ids,
         "lead_ids": lead_ids,
+        "items": imported_items,
         "cleaning_recommended": True,
         "auto_send": False,
     }

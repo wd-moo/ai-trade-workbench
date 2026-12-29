@@ -97,6 +97,7 @@ def serialize_lead(
     item["profile_id"] = primary_pid
     item["profile_ids"] = pids
     item["profile_names"] = pnames
+    item["city"] = str(item.get("city") or "")
     item["contacts"] = list_contacts(int(item["id"])) if item.get("id") else []
     item["research"] = get_research(int(item["id"])) if item.get("id") else None
     item["drafts"] = list_drafts(int(item["id"])) if item.get("id") else []

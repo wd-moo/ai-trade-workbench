@@ -223,7 +223,10 @@ def build_rpa_install_guide(channel: str) -> dict[str, Any]:
 
 
 def get_rpa_status() -> dict[str, Any]:
-    """汇总本机无头 RPA 运行时状态与各通道可复制安装指引。"""
+    """汇总本机无头 RPA 运行时状态与各通道可复制安装指引。默认标记为可选占位且默认禁用。"""
+    from ..settings_store import get_public_settings
+
+    rpa_enabled = bool(get_public_settings().get("rpa_channels_enabled", False))
     runtime = detect_rpa_runtime()
     guides = {
         "google_maps_rpa": build_rpa_install_guide("google_maps_rpa"),
@@ -231,8 +234,14 @@ def get_rpa_status() -> dict[str, Any]:
     }
     maps_ready = bool(runtime.get("google_maps_rpa_ready"))
     search_ready = bool(runtime.get("google_search_rpa_ready"))
+    overall_status = "placeholder" if not rpa_enabled else ("ready" if (maps_ready or search_ready) else "needs_install")
     return {
         **runtime,
+        "status": overall_status,
+        "enabled": rpa_enabled,
+        "default_enabled": False,
+        "placeholder": not rpa_enabled,
+        "placeholder_note": "浏览器 RPA 保留可选空入口，默认禁用（暂不默认开启）。",
         "runtime": runtime,
         "runtime_ready": bool(maps_ready or search_ready),
         "headless": True,
@@ -241,12 +250,20 @@ def get_rpa_status() -> dict[str, Any]:
         "channels": {
             "google_maps_rpa": {
                 "id": "google_maps_rpa",
+                "status": "placeholder" if not rpa_enabled else ("ready" if maps_ready else "needs_install"),
+                "enabled": rpa_enabled,
+                "default_enabled": False,
+                "placeholder": not rpa_enabled,
                 "ready": maps_ready,
                 "runtime_ready": maps_ready,
                 "install_guide": guides["google_maps_rpa"],
             },
             "google_search_rpa": {
                 "id": "google_search_rpa",
+                "status": "placeholder" if not rpa_enabled else ("ready" if search_ready else "needs_install"),
+                "enabled": rpa_enabled,
+                "default_enabled": False,
+                "placeholder": not rpa_enabled,
                 "ready": search_ready,
                 "runtime_ready": search_ready,
                 "install_guide": guides["google_search_rpa"],
@@ -338,6 +355,12 @@ def run_gmaps_scraper_cli(
 
         raw_output = Path(out_file).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out_file) else combined_log
 
+    try:
+        from ..settings_store import record_provider_usage
+
+        record_provider_usage("gosom", 1)
+    except Exception:
+        pass
     return parse_gmaps_scraper_json_output(raw_output, limit=limit)
 
 

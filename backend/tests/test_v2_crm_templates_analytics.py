@@ -62,7 +62,7 @@ def test_schema_v11_outreach_templates_table_seeds_and_v10_migration(client, tmp
 
     with get_conn() as conn:
         ver = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
-        assert ver is not None and int(ver["value"]) == 11
+        assert ver is not None and int(ver["value"]) >= 11
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(outreach_templates)").fetchall()}
         assert {
             "id",
@@ -128,7 +128,7 @@ def test_schema_v11_outreach_templates_table_seeds_and_v10_migration(client, tmp
     )
     migrate_schema(raw_conn)
     migrate_schema(raw_conn)  # 二次调用验证幂等，不重复插入种子模板
-    assert raw_conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()["value"] == "11"
+    assert int(raw_conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()["value"]) >= 11
     cnt = raw_conn.execute("SELECT COUNT(*) AS cnt FROM outreach_templates").fetchone()["cnt"]
     assert cnt == 3
     raw_conn.close()

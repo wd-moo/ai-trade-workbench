@@ -23,9 +23,22 @@ logger = logging.getLogger(__name__)
 SERPER_ALLOWED_HOST = "google.serper.dev"
 SERPER_SEARCH_URL = "https://google.serper.dev/search"
 SERPER_MAPS_URL = "https://google.serper.dev/maps"
+SERPAPI_ALLOWED_HOST = "serpapi.com"
+SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
+DATAFORSEO_ALLOWED_HOST = "api.dataforseo.com"
+DATAFORSEO_MAPS_URL = "https://api.dataforseo.com/v3/serp/google/maps/live/advanced"
 OVERPASS_ALLOWED_HOST = "overpass-api.de"
 OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
 DEFAULT_SEARCH_TIMEOUT = 12.0
+
+
+def _safe_record_quota(provider: str, count: int = 1) -> None:
+    try:
+        from ..settings_store import record_provider_usage
+
+        record_provider_usage(provider, count)
+    except Exception:
+        pass
 
 SKIP_HOSTS = DIRECTORY_HOSTS | PLATFORM_HOSTS | {
     "duckduckgo.com",
@@ -102,6 +115,7 @@ def _post_serper(endpoint: str, payload: dict[str, Any], *, api_key: str, timeou
         raise SearchProviderError("Serper 接口返回了非 JSON 响应") from exc
     if not isinstance(data, dict):
         raise SearchProviderError("Serper 接口响应结构异常")
+    _safe_record_quota("serper", 1)
     return data
 
 
@@ -379,6 +393,7 @@ def search_osm_overpass(
         raise SearchProviderError("Overpass 接口返回了非 JSON 响应") from exc
     if not isinstance(data, dict):
         return []
+    _safe_record_quota("osm_overpass", 1)
     return parse_overpass_elements(data, fallback_country=country, limit=limit)
 
 
@@ -437,3 +452,267 @@ def parse_overpass_elements(
         if len(items) >= limit:
             break
     return items
+
+
+# ---------- SerpApi / DataForSEO Google Maps 数据源与优先级路由 ----------
+
+
+def _assert_fixed_serpapi_url(endpoint: str) -> None:
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https" or parsed.hostname != SERPAPI_ALLOWED_HOST or parsed.port not in (None, 443):
+        raise SearchProviderError("非法的 SerpApi 接口地址，已被 SSRF 安全策略拦截")
+    if endpoint != SERPAPI_SEARCH_URL:
+        raise SearchProviderError("不允许访问未注册的 SerpApi 路径")
+
+
+def search_google_maps_serpapi(
+    query: str,
+    *,
+    api_key: str,
+    limit: int = 8,
+    timeout: float = DEFAULT_SEARCH_TIMEOUT,
+) -> list[dict[str, Any]]:
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key:
+        raise SearchProviderError("未配置 serpapi_api_key，无法请求 SerpApi 接口")
+    _assert_fixed_serpapi_url(SERPAPI_SEARCH_URL)
+    capped = max(1, min(int(limit or 8), 20))
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "HaiyuWorkbench/0.2",
+    }
+    client_timeout = httpx.Timeout(timeout, connect=min(5.0, timeout))
+    try:
+        with httpx.Client(follow_redirects=False, timeout=client_timeout) as client:
+            response = client.get(
+                SERPAPI_SEARCH_URL,
+                params={"engine": "google_maps", "q": query, "type": "search", "api_key": cleaned_key},
+                headers=headers,
+            )
+    except httpx.TimeoutException as exc:
+        logger.warning("SerpApi 请求超时")
+        raise SearchProviderError("SerpApi 搜索请求超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        logger.warning("SerpApi 网络异常 err_type=%s", exc.__class__.__name__)
+        raise SearchProviderError("SerpApi 网络连接失败，请检查本机网络") from exc
+
+    status = response.status_code
+    if 300 <= status < 400:
+        raise SearchProviderError("SerpApi 接口返回重定向响应，已按防 SSRF 策略中止")
+    if status in {401, 403}:
+        raise SearchProviderError("SerpApi API Key 无效或无访问权限，请在系统设置中核对")
+    if status == 429:
+        raise SearchProviderError("SerpApi 调用额度不足或请求过于频繁（HTTP 429）")
+    if status >= 400:
+        raise SearchProviderError(f"SerpApi 接口返回异常状态（HTTP {status}）")
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise SearchProviderError("SerpApi 接口返回了非 JSON 响应") from exc
+    if not isinstance(data, dict):
+        raise SearchProviderError("SerpApi 接口响应结构异常")
+    _safe_record_quota("serpapi", 1)
+    places = data.get("local_results") if isinstance(data.get("local_results"), list) else data.get("places")
+    parsed_items = parse_serper_maps_results({"places": places if isinstance(places, list) else []}, limit=capped)
+    for item in parsed_items:
+        item["source_name"] = "Google Maps (SerpApi)"
+    return parsed_items
+
+
+def _assert_fixed_dataforseo_url(endpoint: str) -> None:
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https" or parsed.hostname != DATAFORSEO_ALLOWED_HOST or parsed.port not in (None, 443):
+        raise SearchProviderError("非法的 DataForSEO 接口地址，已被 SSRF 安全策略拦截")
+    if endpoint != DATAFORSEO_MAPS_URL:
+        raise SearchProviderError("不允许访问未注册的 DataForSEO 路径")
+
+
+def search_google_maps_dataforseo(
+    query: str,
+    *,
+    login: str,
+    password: str,
+    limit: int = 8,
+    timeout: float = DEFAULT_SEARCH_TIMEOUT,
+) -> list[dict[str, Any]]:
+    cleaned_login = (login or "").strip()
+    cleaned_pwd = (password or "").strip()
+    if not cleaned_login or not cleaned_pwd:
+        raise SearchProviderError("未配置 dataforseo_login 或 dataforseo_password，无法请求 DataForSEO 接口")
+    _assert_fixed_dataforseo_url(DATAFORSEO_MAPS_URL)
+    capped = max(1, min(int(limit or 8), 20))
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "HaiyuWorkbench/0.2",
+    }
+    payload = [{"keyword": query, "language_code": "en", "depth": capped}]
+    client_timeout = httpx.Timeout(timeout, connect=min(5.0, timeout))
+    try:
+        with httpx.Client(follow_redirects=False, timeout=client_timeout) as client:
+            response = client.post(
+                DATAFORSEO_MAPS_URL,
+                json=payload,
+                headers=headers,
+                auth=(cleaned_login, cleaned_pwd),
+            )
+    except httpx.TimeoutException as exc:
+        logger.warning("DataForSEO 请求超时")
+        raise SearchProviderError("DataForSEO 搜索请求超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        logger.warning("DataForSEO 网络异常 err_type=%s", exc.__class__.__name__)
+        raise SearchProviderError("DataForSEO 网络连接失败，请检查本机网络") from exc
+
+    status = response.status_code
+    if 300 <= status < 400:
+        raise SearchProviderError("DataForSEO 接口返回重定向响应，已按防 SSRF 策略中止")
+    if status in {401, 403}:
+        raise SearchProviderError("DataForSEO 凭证无效或无访问权限，请在系统设置中核对")
+    if status == 429:
+        raise SearchProviderError("DataForSEO 请求过于频繁或余额不足（HTTP 429）")
+    if status >= 400:
+        raise SearchProviderError(f"DataForSEO 接口返回异常状态（HTTP {status}）")
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise SearchProviderError("DataForSEO 接口返回了非 JSON 响应") from exc
+    if not isinstance(data, dict):
+        raise SearchProviderError("DataForSEO 接口响应结构异常")
+    _safe_record_quota("dataforseo", 1)
+
+    raw_items: list[dict[str, Any]] = []
+    for task in data.get("tasks") or []:
+        if not isinstance(task, dict):
+            continue
+        for res_block in task.get("result") or []:
+            if not isinstance(res_block, dict):
+                continue
+            for entry in res_block.get("items") or []:
+                if isinstance(entry, dict):
+                    raw_items.append(
+                        {
+                            "title": entry.get("title") or entry.get("name"),
+                            "website": entry.get("url") or entry.get("website") or entry.get("domain"),
+                            "address": entry.get("address") or "",
+                            "category": entry.get("category") or "",
+                        }
+                    )
+    parsed_items = parse_serper_maps_results({"places": raw_items}, limit=capped)
+    for item in parsed_items:
+        item["source_name"] = "Google Maps (DataForSEO)"
+    return parsed_items
+
+
+def resolve_google_maps_candidate_order(*, include_osm_free: bool = False) -> list[str]:
+    """根据配置的 gmaps_provider_priority 解析当前已就绪的 Google Maps 数据源优先级列表。"""
+    from ..settings_store import (
+        DEFAULT_GMAPS_PROVIDER_PRIORITY,
+        get_dataforseo_login,
+        get_dataforseo_password,
+        get_provider_quotas,
+        get_public_settings,
+        get_serpapi_api_key,
+        get_serper_api_key,
+        normalize_gmaps_provider_priority,
+    )
+    from .rpa import _discover_gmaps_scraper_cli
+
+    st = get_public_settings()
+    try:
+        priority = normalize_gmaps_provider_priority(st.get("gmaps_provider_priority"))
+    except ValueError:
+        priority = list(DEFAULT_GMAPS_PROVIDER_PRIORITY)
+
+    gosom_cli = _discover_gmaps_scraper_cli(str(st.get("gmaps_scraper_cli_path") or "").strip())
+    ready_map = {
+        "gosom": bool(gosom_cli),
+        "osm_overpass": bool(include_osm_free),
+        "serper": bool(get_serper_api_key().strip()),
+        "serpapi": bool(get_serpapi_api_key().strip()),
+        "dataforseo": bool(get_dataforseo_login().strip() and get_dataforseo_password().strip()),
+    }
+    quotas = get_provider_quotas()
+
+    expanded: list[str] = []
+    for token in priority:
+        if token == "free_first":
+            for free_p in ("gosom", "osm_overpass"):
+                if ready_map.get(free_p) and free_p not in expanded:
+                    expanded.append(free_p)
+        elif token in ready_map and ready_map[token] and token not in expanded:
+            expanded.append(token)
+
+    for fallback_p in ("gosom", "serper", "serpapi", "dataforseo"):
+        if ready_map.get(fallback_p) and fallback_p not in expanded:
+            expanded.append(fallback_p)
+
+    with_quota: list[str] = []
+    exhausted: list[str] = []
+    for prov in expanded:
+        q_info = quotas.get(prov) or {}
+        rem = q_info.get("free_quota_remaining")
+        is_free = bool(q_info.get("is_free_source"))
+        if is_free or rem is None or int(rem) > 0 or q_info.get("free_quota_limit") == 0:
+            with_quota.append(prov)
+        else:
+            exhausted.append(prov)
+    return with_quota + exhausted
+
+
+def search_google_maps_routed(
+    query: str,
+    *,
+    country: str = "",
+    serper_key: str = "",
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """按用户配置的 Google Maps 数据源优先级执行检索并累计额度计数。"""
+    from ..settings_store import (
+        get_dataforseo_login,
+        get_dataforseo_password,
+        get_public_settings,
+        get_serpapi_api_key,
+        get_serper_api_key,
+    )
+    from .rpa import _discover_gmaps_scraper_cli, run_gmaps_scraper_cli
+
+    order = resolve_google_maps_candidate_order(include_osm_free=False)
+    if not order and serper_key.strip():
+        order = ["serper"]
+    if not order:
+        raise SearchProviderError("未配置任何可用的 Google Maps 数据源（如 serper_api_key / serpapi_api_key / dataforseo）")
+
+    last_err: Exception | None = None
+    for prov in order:
+        try:
+            if prov == "gosom":
+                cli = _discover_gmaps_scraper_cli(str(get_public_settings().get("gmaps_scraper_cli_path") or "").strip())
+                if cli:
+                    items = run_gmaps_scraper_cli(query, cli_path=cli, limit=limit)
+                    for item in items:
+                        item["acquisition_channel"] = "google_maps"
+                        item["source_name"] = "Google Maps (Gosom CLI)"
+                    return items
+            elif prov == "serper":
+                key = serper_key.strip() or get_serper_api_key().strip()
+                if key:
+                    return search_google_maps_serper(query, api_key=key, limit=limit)
+            elif prov == "serpapi":
+                key = get_serpapi_api_key().strip()
+                if key:
+                    return search_google_maps_serpapi(query, api_key=key, limit=limit)
+            elif prov == "dataforseo":
+                login = get_dataforseo_login().strip()
+                pwd = get_dataforseo_password().strip()
+                if login and pwd:
+                    return search_google_maps_dataforseo(query, login=login, password=pwd, limit=limit)
+            elif prov == "osm_overpass":
+                return search_osm_overpass(query, country=country, limit=limit)
+        except SearchProviderError as exc:
+            last_err = exc
+            continue
+    if last_err is not None:
+        raise last_err
+    return []

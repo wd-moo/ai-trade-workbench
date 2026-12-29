@@ -86,7 +86,9 @@ def serialize_search_template(row: dict[str, Any] | None) -> dict[str, Any] | No
         return None
     keywords = loads(row.get("keywords_json"), [])
     countries = loads(row.get("countries_json"), [])
+    cities = loads(row.get("cities_json"), [])
     channels = loads(row.get("channels_json"), [])
+    clean_cities = cities if isinstance(cities, list) else []
     return {
         "id": int(row["id"]),
         "name": str(row.get("name") or ""),
@@ -95,6 +97,9 @@ def serialize_search_template(row: dict[str, Any] | None) -> dict[str, Any] | No
         "keyword_mode": str(row.get("keyword_mode") or "separate"),
         "countries": countries if isinstance(countries, list) else [],
         "countries_json": row.get("countries_json") or "[]",
+        "cities": clean_cities,
+        "cities_json": row.get("cities_json") or "[]",
+        "city": clean_cities[0] if len(clean_cities) == 1 else (clean_cities[0] if clean_cities else ""),
         "channels": channels if isinstance(channels, list) else [],
         "channels_json": row.get("channels_json") or "[]",
         "profile_id": safe_optional_profile_id(row.get("profile_id")),
@@ -149,6 +154,8 @@ def create_search_template(payload: dict[str, Any], *, workspace_id: str = "defa
     keywords = _normalize_str_list(payload.get("keywords"), field_label="keywords", max_items=30)
     keyword_mode = normalize_template_keyword_mode(payload.get("keyword_mode"))
     countries = _normalize_str_list(payload.get("countries"), field_label="countries", max_items=30)
+    raw_cities = payload.get("cities") if payload.get("cities") is not None else payload.get("city")
+    cities = _normalize_str_list(raw_cities, field_label="cities", max_items=30)
     channels = _normalize_template_channels(payload.get("channels"))
     pid = _resolve_optional_template_profile(payload.get("profile_id"))
     is_default = bool(payload.get("is_default"))
@@ -158,9 +165,9 @@ def create_search_template(payload: dict[str, Any], *, workspace_id: str = "defa
         cur = conn.execute(
             """
             INSERT INTO search_templates (
-                workspace_id, name, keywords_json, keyword_mode, countries_json, channels_json,
+                workspace_id, name, keywords_json, keyword_mode, countries_json, cities_json, channels_json,
                 profile_id, is_default, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 workspace_id,
@@ -168,6 +175,7 @@ def create_search_template(payload: dict[str, Any], *, workspace_id: str = "defa
                 dumps(keywords),
                 keyword_mode,
                 dumps(countries),
+                dumps(cities),
                 dumps(channels),
                 pid,
                 1 if is_default else 0,
@@ -223,6 +231,12 @@ def update_search_template(
         if "countries" in payload
         else existing["countries"]
     )
+    if "cities" in payload:
+        cities = _normalize_str_list(payload.get("cities"), field_label="cities", max_items=30)
+    elif "city" in payload:
+        cities = _normalize_str_list(payload.get("city"), field_label="cities", max_items=30)
+    else:
+        cities = existing["cities"]
     channels = (
         _normalize_template_channels(payload.get("channels"))
         if "channels" in payload
@@ -244,7 +258,7 @@ def update_search_template(
         conn.execute(
             """
             UPDATE search_templates
-            SET name = ?, keywords_json = ?, keyword_mode = ?, countries_json = ?, channels_json = ?,
+            SET name = ?, keywords_json = ?, keyword_mode = ?, countries_json = ?, cities_json = ?, channels_json = ?,
                 profile_id = ?, is_default = ?, updated_at = ?
             WHERE id = ? AND workspace_id = ?
             """,
@@ -253,6 +267,7 @@ def update_search_template(
                 dumps(keywords),
                 keyword_mode,
                 dumps(countries),
+                dumps(cities),
                 dumps(channels),
                 pid,
                 1 if is_default else 0,

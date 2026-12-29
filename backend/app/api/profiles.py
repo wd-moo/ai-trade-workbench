@@ -23,6 +23,7 @@ router = APIRouter(prefix="/api/v1/profiles", tags=["profiles"])
 
 class ProfilePayload(BaseModel):
     name: str | None = None
+    target_product: str | None = None
     company_name: str | None = None
     website: str | None = None
     marketplace_url: str | None = None

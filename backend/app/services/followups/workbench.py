@@ -616,12 +616,22 @@ def _review_followup(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, A
     return result
 
 
+def _compute_first_touch_progress(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
+    from ..pipeline.runner import compute_outreach_progress
+
+    return compute_outreach_progress(lead, draft)
+
+
 def _serialize_first_touch(lead: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
     contact = _primary_contact(lead)
     profile = get_profile(int(lead["profile_id"])) if lead.get("profile_id") else None
+    progress = _compute_first_touch_progress(lead, draft)
     return {
         "lead_id": lead["id"],
         "draft_id": draft["id"],
+        "round": progress["round"],
+        "total_rounds": progress["total_rounds"],
+        "progress_label": progress["progress_label"],
         "company_name": lead.get("company_name"),
         "website": lead.get("website"),
         "domain": lead.get("domain") or normalize_domain(lead.get("website") or ""),
@@ -663,11 +673,17 @@ def _serialize_task(task: dict[str, Any]) -> dict[str, Any]:
     review = (draft or {}).get("review_result")
     if draft and not review:
         review = _review_followup(lead, draft) if lead else None
+    schedule_days = get_public_settings().get("follow_up_schedule_days") or [3, 7, 14]
+    total_rounds = max(len(lead.get("drafts") or []), 1 + len(schedule_days), 1)
+    disp_round = int(task.get("round") or 1) + 1
     return {
         "id": task.get("id"),
         "lead_id": task.get("lead_id"),
         "draft_id": task.get("draft_id"),
         "round": task.get("round"),
+        "outreach_round": disp_round,
+        "total_rounds": total_rounds,
+        "progress_label": f"第 {disp_round} 轮 · 跟进",
         "offset_days": task.get("offset_days"),
         "due_date": due,
         "status": task.get("status"),

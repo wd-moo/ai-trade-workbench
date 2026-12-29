@@ -40,10 +40,10 @@ PLUGGABLE_CHANNELS: tuple[PluggableChannelSpec, ...] = (
         category="maps",
         requires_api_key=False,
         implemented=True,
-        recommended=True,
-        quality_note="免费免 API Key，通过本机 Playwright/Chromium 或白名单 google-maps-scraper 提取海外商家名、官网、电话、地址与评分。",
-        config_hint_ready="本机 RPA 抓取组件已就绪，支持随机限速滚动抓取与验证码人工介入联动。",
-        config_hint_unconfigured="免 API Key；请先在本机虚拟环境安装 Playwright（pip install playwright && playwright install chromium）或配置白名单 google-maps-scraper。",
+        recommended=False,
+        quality_note="可选占位（默认禁用）：通过本机 Playwright/Chromium 或白名单 google-maps-scraper 提取海外商家名、官网、电话、地址与评分。",
+        config_hint_ready="本机 RPA 抓取组件已就绪（默认禁用占位，可按需显式调用）。",
+        config_hint_unconfigured="可选占位入口（默认禁用）；如需启用可安装 Playwright（pip install playwright && playwright install chromium）或配置白名单 google-maps-scraper。",
         key_provider="rpa_maps",
     ),
     PluggableChannelSpec(
@@ -52,10 +52,10 @@ PLUGGABLE_CHANNELS: tuple[PluggableChannelSpec, ...] = (
         category="search",
         requires_api_key=False,
         implemented=True,
-        recommended=True,
-        quality_note="免费免 API Key，通过本机 Playwright 浏览器模拟限速检索公开企业官网，遇风控自动转人工介入。",
-        config_hint_ready="本机 Playwright 浏览器已就绪，可免 Key 运行。",
-        config_hint_unconfigured="免 API Key；请先在本机虚拟环境执行 pip install playwright && playwright install chromium。",
+        recommended=False,
+        quality_note="可选占位（默认禁用）：通过本机 Playwright 浏览器模拟限速检索公开企业官网，遇风控自动转人工介入。",
+        config_hint_ready="本机 Playwright 浏览器已就绪（默认禁用占位，可按需显式调用）。",
+        config_hint_unconfigured="可选占位入口（默认禁用）；如需启用可在本机虚拟环境执行 pip install playwright && playwright install chromium。",
         key_provider="rpa_search",
     ),
     PluggableChannelSpec(
@@ -240,6 +240,18 @@ def _serper_configured() -> bool:
     return bool(get_serper_api_key().strip())
 
 
+def _gmaps_configured() -> bool:
+    from .search import resolve_google_maps_candidate_order
+
+    return bool(resolve_google_maps_candidate_order(include_osm_free=False))
+
+
+def _rpa_channels_enabled() -> bool:
+    from ..settings_store import get_public_settings
+
+    return bool(get_public_settings().get("rpa_channels_enabled", False))
+
+
 def normalize_channel(value: Any) -> str:
     key = str(value or "").strip().lower()
     return _ALIASES.get(key, "unknown")
@@ -268,7 +280,10 @@ def serialize_pluggable_channel(
         status = "pending"
         hint = spec.config_hint_unconfigured
     elif spec.key_provider == "serper":
-        configured = bool(serper_ready)
+        if spec.id == "google_maps":
+            configured = bool(serper_ready or _gmaps_configured())
+        else:
+            configured = bool(serper_ready)
         status = "ready" if configured else "needs_config"
         hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
     elif spec.key_provider == "rpa_maps":
@@ -286,6 +301,9 @@ def serialize_pluggable_channel(
         status = "ready"
         hint = spec.config_hint_ready
 
+    is_rpa_channel = spec.key_provider in {"rpa_maps", "rpa_search"}
+    rpa_enabled = _rpa_channels_enabled() if is_rpa_channel else True
+
     payload: dict[str, Any] = {
         "id": spec.id,
         "name": spec.name,
@@ -294,10 +312,17 @@ def serialize_pluggable_channel(
         "configured": configured,
         "runtime_ready": bool(configured),
         "status": status,
+        "enabled": bool(rpa_enabled) if is_rpa_channel else bool(configured),
+        "default_enabled": False if is_rpa_channel else True,
         "quality_note": spec.quality_note,
         "recommended": spec.recommended,
         "config_hint": hint,
     }
+    if is_rpa_channel:
+        payload["placeholder"] = not rpa_enabled
+        payload["is_placeholder"] = True
+        payload["placeholder_status"] = "placeholder"
+        payload["ui_status"] = "placeholder" if not rpa_enabled else status
     if install_guide is not None:
         payload["install_guide"] = install_guide
     return payload
@@ -315,11 +340,13 @@ def list_pluggable_channels() -> list[dict[str, Any]]:
 
 
 def list_channels() -> list[dict[str, Any]]:
-    """兼容既有前端 /api/v1/pipeline/channels 卡片结构（key / label / status: live|pending / note）。"""
+    """兼容既有前端 /api/v1/pipeline/channels 卡片结构（key / label / status: live|pending|placeholder / note）。"""
     from .rpa import detect_rpa_runtime
 
     serper_ready = _serper_configured()
+    gmaps_ready = bool(serper_ready or _gmaps_configured())
     rpa_runtime = detect_rpa_runtime()
+    rpa_enabled = _rpa_channels_enabled()
     return [
         {
             "key": "web_search",
@@ -336,8 +363,15 @@ def list_channels() -> list[dict[str, Any]]:
         {
             "key": "google_maps_rpa",
             "label": "Google Maps (免Key RPA)",
-            "status": "live" if rpa_runtime["google_maps_rpa_ready"] else "pending",
-            "note": "本机 RPA 已就绪" if rpa_runtime["google_maps_rpa_ready"] else "需安装 Playwright 或 google-maps-scraper",
+            "status": "placeholder" if not rpa_enabled else ("live" if rpa_runtime["google_maps_rpa_ready"] else "pending"),
+            "enabled": rpa_enabled,
+            "default_enabled": False,
+            "placeholder": not rpa_enabled,
+            "note": (
+                "可选占位（默认禁用，RPA 保留空入口）"
+                if not rpa_enabled
+                else ("本机 RPA 已就绪" if rpa_runtime["google_maps_rpa_ready"] else "需安装 Playwright 或 google-maps-scraper")
+            ),
         },
         {
             "key": "google_search",
@@ -350,8 +384,8 @@ def list_channels() -> list[dict[str, Any]]:
         {
             "key": "google_maps",
             "label": "Google Maps",
-            "status": "live" if serper_ready else "pending",
-            "note": "已配置 Serper API Key，可直连 Google Maps" if serper_ready else GOOGLE_MAPS_PENDING,
+            "status": "live" if gmaps_ready else "pending",
+            "note": "已配置 Google Maps 数据源，可按优先级路由检索" if gmaps_ready else GOOGLE_MAPS_PENDING,
         },
     ]
 
@@ -373,7 +407,7 @@ def validate_pipeline_channel(channel: str | None) -> str | None:
             raise ChannelConfigError(GOOGLE_SEARCH_NEEDS_KEY)
         return "google_search"
     if canonical == "google_maps":
-        if not _serper_configured():
+        if not (_serper_configured() or _gmaps_configured()):
             raise ChannelConfigError(GOOGLE_MAPS_PENDING)
         return "google_maps"
     if canonical == "google_maps_rpa":
@@ -423,7 +457,13 @@ def resolve_pipeline_channels(
         return []
 
     if any(item.lower() in {"all", "*"} for item in raw_items):
-        ready_map = {c["id"]: c for c in list_pluggable_channels() if c["status"] == "ready"}
+        rpa_enabled = _rpa_channels_enabled()
+        ready_map = {
+            c["id"]: c
+            for c in list_pluggable_channels()
+            if c["status"] == "ready"
+            and (rpa_enabled or c["id"] not in {"google_maps_rpa", "google_search_rpa"})
+        }
         selected = [cid for cid in BATCH_SEARCHABLE_ORDER if cid in ready_map]
         return selected or ["duckduckgo"]
 

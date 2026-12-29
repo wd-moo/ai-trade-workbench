@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..db import dumps, get_conn, loads, row_to_dict
@@ -23,6 +24,7 @@ JSON_FIELDS = {
 
 SCALAR_FIELDS = [
     "name",
+    "target_product",
     "company_name",
     "website",
     "marketplace_url",
@@ -37,9 +39,65 @@ SCALAR_FIELDS = [
 ]
 
 
+def _singularize_ascii_token(tok: str) -> str:
+    if len(tok) < 4 or not tok.isascii() or not tok.isalpha():
+        return tok
+    if tok.endswith("ies") and len(tok) >= 5:
+        return tok[:-3] + "y"
+    if any(tok.endswith(suf) for suf in ("shes", "ches", "xes", "zes", "sses")):
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def normalize_product_key(value: Any) -> str:
+    """将目标产品名称归一化（大小写、连字符/标点空白、英文单复数），用于跨国家/跨画像同产品自动合并。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    cleaned = re.sub(r"[\-_/.,;:|()\[\]{}]+", " ", text)
+    tokens = [_singularize_ascii_token(t) for t in cleaned.split() if t]
+    return " ".join(tokens)
+
+
+def extract_target_product(profile: dict[str, Any] | None) -> str:
+    if not profile:
+        return ""
+    explicit = str(profile.get("target_product") or "").strip()
+    if explicit:
+        return explicit
+    extra = profile.get("extra") if isinstance(profile.get("extra"), dict) else {}
+    if extra and str(extra.get("target_product") or "").strip():
+        return str(extra["target_product"]).strip()
+    for line in profile.get("product_lines") or []:
+        if isinstance(line, dict):
+            cand = str(line.get("name") or line.get("zh") or "").strip()
+        else:
+            cand = str(line or "").strip()
+        if cand:
+            return cand
+    kw = profile.get("keywords")
+    if isinstance(kw, dict):
+        for k, vals in kw.items():
+            if k and str(k).strip() and str(k).strip().lower() not in {"core", "quick"}:
+                return str(k).strip()
+            if isinstance(vals, list):
+                for v in vals:
+                    if str(v or "").strip():
+                        return str(v).strip()
+            elif vals and str(vals).strip():
+                return str(vals).strip()
+    raw_name = str(profile.get("name") or "").strip()
+    if raw_name:
+        return re.sub(r"-[^-]+-\d{4}(?:-\d+)?$", "", raw_name).strip() or raw_name
+    return ""
+
+
 def empty_profile_payload() -> dict[str, Any]:
     return {
         "name": "",
+        "target_product": "",
         "company_name": "",
         "website": "",
         "marketplace_url": "",
@@ -92,6 +150,9 @@ def serialize_profile(row: dict[str, Any], *, link_counts: dict[str, int] | None
     data["pending_tags"] = collect_pending_tags(data)
     data["completeness"] = profile_completeness(data)
     data["display_label"] = profile_display_label(data)
+    resolved_tp = extract_target_product(data)
+    data["target_product"] = resolved_tp
+    data["normalized_target_product"] = normalize_product_key(resolved_tp)
     counts = link_counts
     if counts is None and data.get("id"):
         counts = compute_all_profile_counts().get(int(data["id"]))
@@ -424,13 +485,13 @@ def create_profile(payload: dict[str, Any]) -> dict[str, Any]:
         cur = conn.execute(
             """
             INSERT INTO product_profiles (
-                name, company_name, website, marketplace_url, location, positioning,
+                name, target_product, company_name, website, marketplace_url, location, positioning,
                 product_lines_json, selling_points_json, certifications_json,
                 moq, lead_time, price_range, trade_terms,
                 target_markets_json, buyer_types_json, keywords_json, hs_codes_json,
                 exclusion_rules_json, pending_fields_json, sender_signature, extra_json,
                 is_seed, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             _profile_values(data, stamp, stamp),
         )
@@ -465,7 +526,7 @@ def update_profile(profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         conn.execute(
             """
             UPDATE product_profiles SET
-                name=?, company_name=?, website=?, marketplace_url=?, location=?, positioning=?,
+                name=?, target_product=?, company_name=?, website=?, marketplace_url=?, location=?, positioning=?,
                 product_lines_json=?, selling_points_json=?, certifications_json=?,
                 moq=?, lead_time=?, price_range=?, trade_terms=?,
                 target_markets_json=?, buyer_types_json=?, keywords_json=?, hs_codes_json=?,
@@ -543,8 +604,10 @@ def apply_sourcing_result(profile_id: int, result: dict[str, Any]) -> dict[str, 
 
 
 def _profile_values(data: dict[str, Any], created_at: str, updated_at: str) -> tuple[Any, ...]:
+    raw_tp = str(data.get("target_product") or "").strip()
     return (
         str(data.get("name") or "").strip(),
+        raw_tp,
         data.get("company_name") or "",
         data.get("website") or "",
         data.get("marketplace_url") or "",
@@ -569,3 +632,167 @@ def _profile_values(data: dict[str, Any], created_at: str, updated_at: str) -> t
         created_at,
         updated_at,
     )
+
+
+def get_profiles_product_map() -> dict[int, dict[str, str]]:
+    """返回 {profile_id: {'target_product': ..., 'normalized_target_product': ...}}。"""
+    out: dict[int, dict[str, str]] = {}
+    for prof in list_profiles():
+        pid = int(prof["id"])
+        tp = str(prof.get("target_product") or extract_target_product(prof))
+        out[pid] = {
+            "target_product": tp,
+            "normalized_target_product": normalize_product_key(tp),
+            "name": str(prof.get("name") or ""),
+        }
+    return out
+
+
+def annotate_record_product(
+    item: dict[str, Any],
+    product_map: dict[int, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    pmap = product_map if product_map is not None else get_profiles_product_map()
+    pids = [int(x) for x in (item.get("profile_ids") or []) if x]
+    if not pids and item.get("profile_id"):
+        pids = [int(item["profile_id"])]
+    labels: list[str] = []
+    norm_keys: list[str] = []
+    for pid in pids:
+        info = pmap.get(pid)
+        if not info:
+            continue
+        tp = info.get("target_product") or ""
+        nk = info.get("normalized_target_product") or ""
+        if tp and tp not in labels:
+            labels.append(tp)
+        if nk and nk not in norm_keys:
+            norm_keys.append(nk)
+    fallback_prod = str(item.get("product_interest") or item.get("product_keywords") or "").strip()
+    if not labels and fallback_prod:
+        labels.append(fallback_prod)
+        nk_fb = normalize_product_key(fallback_prod)
+        if nk_fb:
+            norm_keys.append(nk_fb)
+    enriched = dict(item)
+    enriched["target_product"] = labels[0] if labels else ""
+    enriched["normalized_target_product"] = norm_keys[0] if norm_keys else ""
+    enriched["target_products"] = labels
+    enriched["normalized_target_products"] = norm_keys
+    return enriched
+
+
+def filter_records_by_product(
+    items: list[dict[str, Any]],
+    product: str | None,
+    *,
+    product_map: dict[int, dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    wanted = normalize_product_key(product)
+    if not wanted:
+        return items
+    pmap = product_map if product_map is not None else get_profiles_product_map()
+    out: list[dict[str, Any]] = []
+    for raw in items:
+        rec = annotate_record_product(raw, pmap) if "normalized_target_products" not in raw else raw
+        norm_list = list(rec.get("normalized_target_products") or [])
+        extra_cand = normalize_product_key(rec.get("product_interest") or rec.get("product_keywords") or "")
+        if extra_cand and extra_cand not in norm_list:
+            norm_list.append(extra_cand)
+        if any(wanted == nk or wanted in nk or nk in wanted for nk in norm_list if nk):
+            out.append(rec)
+    return out
+
+
+def _record_dedup_identity(item: dict[str, Any]) -> str:
+    from .pipeline.textutil import normalize_domain, normalize_name
+
+    dom = normalize_domain(item.get("domain") or item.get("website") or "")
+    if dom:
+        return f"dom:{dom}"
+    email = str(item.get("email") or "").strip().lower()
+    if not email:
+        for c in item.get("contacts") or []:
+            if isinstance(c, dict) and str(c.get("email") or "").strip():
+                email = str(c["email"]).strip().lower()
+                break
+    if email:
+        return f"em:{email}"
+    cname = normalize_name(str(item.get("company_name") or ""))
+    if cname:
+        return f"co:{cname}"
+    return f"id:{item.get('id')}"
+
+
+def group_records_by_product(
+    items: list[dict[str, Any]],
+    *,
+    product_map: dict[int, dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按归一化后的 target_product 跨国家合并与去重线索或 CRM 客户，返回 (去重合并后的列表, product_groups)。"""
+    pmap = product_map if product_map is not None else get_profiles_product_map()
+    buckets: dict[str, dict[str, Any]] = {}
+    deduped_flat: dict[str, dict[str, Any]] = {}
+
+    for raw in items:
+        rec = annotate_record_product(raw, pmap)
+        norm_key = str(rec.get("normalized_target_product") or "") or "__unassigned__"
+        display_label = str(rec.get("target_product") or "") or "未关联产品"
+        ident = _record_dedup_identity(rec)
+
+        bucket = buckets.get(norm_key)
+        if bucket is None:
+            bucket = {
+                "normalized_product": "" if norm_key == "__unassigned__" else norm_key,
+                "target_product": display_label,
+                "profile_ids": [],
+                "countries": [],
+                "_items_by_ident": {},
+            }
+            buckets[norm_key] = bucket
+
+        for pid in rec.get("profile_ids") or []:
+            if int(pid) not in bucket["profile_ids"]:
+                bucket["profile_ids"].append(int(pid))
+        country_val = str(rec.get("country") or "").strip()
+        if country_val and country_val not in bucket["countries"]:
+            bucket["countries"].append(country_val)
+
+        existing_in_group = bucket["_items_by_ident"].get(ident)
+        if existing_in_group is None:
+            merged_rec = dict(rec)
+            merged_rec["merged_countries"] = [country_val] if country_val else []
+            bucket["_items_by_ident"][ident] = merged_rec
+        else:
+            if country_val and country_val not in existing_in_group["merged_countries"]:
+                existing_in_group["merged_countries"].append(country_val)
+            for pid in rec.get("profile_ids") or []:
+                if int(pid) not in (existing_in_group.get("profile_ids") or []):
+                    existing_in_group.setdefault("profile_ids", []).append(int(pid))
+            for pname in rec.get("profile_names") or []:
+                if pname not in (existing_in_group.get("profile_names") or []):
+                    existing_in_group.setdefault("profile_names", []).append(pname)
+            for src in rec.get("sources") or []:
+                if src not in (existing_in_group.get("sources") or []):
+                    existing_in_group.setdefault("sources", []).append(src)
+            for fill_k in ("website", "domain", "email", "phone", "city", "country", "contact_name"):
+                if not existing_in_group.get(fill_k) and rec.get(fill_k):
+                    existing_in_group[fill_k] = rec[fill_k]
+
+        flat_key = f"{norm_key}::{ident}"
+        deduped_flat[flat_key] = bucket["_items_by_ident"][ident]
+
+    groups_out: list[dict[str, Any]] = []
+    for bucket in buckets.values():
+        group_items = list(bucket["_items_by_ident"].values())
+        groups_out.append(
+            {
+                "normalized_product": bucket["normalized_product"],
+                "target_product": bucket["target_product"],
+                "profile_ids": bucket["profile_ids"],
+                "countries": bucket["countries"],
+                "count": len(group_items),
+                "items": group_items,
+            }
+        )
+    return list(deduped_flat.values()), groups_out

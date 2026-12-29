@@ -143,9 +143,15 @@ def clean_and_enrich_leads(
     profile_id: int | None = None,
     fetch_fn: FetchFn | None = None,
     check_mx: bool = True,
+    enable_ai_deep: bool = False,
+    target_lifecycles: set[str] | None = None,
     workspace_id: str = "default",
 ) -> dict[str, Any]:
-    """对选中线索（为空时处理全部 raw 未清洗线索）执行四阶段统一清洗深挖。"""
+    """对选中线索（为空时默认处理全部 raw 未清洗线索）执行清洗与分级。
+
+    V2.1 默认 enable_ai_deep=False：只做规则去重 + 邮箱格式/MX/退订检查 + 确定性规则分级，零 LLM 调用；
+    仅当显式 enable_ai_deep=True（或调用 ai_deep_enrich_leads）时才调用大模型做 AI 深度挖掘与 AI 同行审核。
+    """
     explicit_pid = safe_optional_profile_id(profile_id)
     if explicit_pid is not None and get_profile(explicit_pid) is None:
         raise LookupError("档案不存在")
@@ -172,18 +178,87 @@ def clean_and_enrich_leads(
         if not targets and missing_ids and not skipped_promoted:
             raise LookupError("未找到指定线索")
     else:
+        wanted_lcs = target_lifecycles or {"raw"}
         pool = list_leads(explicit_pid, workspace_id=workspace_id)
-        targets = [item for item in pool if (item.get("lifecycle_status") or "raw") == "raw"]
+        targets = [item for item in pool if (item.get("lifecycle_status") or "raw") in wanted_lcs]
 
     eff_fetch = fetch_fn
     if eff_fetch is None and runner_mod.fetch_url is not _default_fetch_url:
         eff_fetch = runner_mod.fetch_url
+
+    allow_llm = bool(enable_ai_deep and runner_mod.llm_available())
+    llm_calls = 0
+    dedup_merged_count = 0
+
+    target_id_set = {int(x["id"]) for x in targets}
+    canonical_pool: list[dict[str, Any]] = [
+        item
+        for item in list_leads(None, workspace_id=workspace_id)
+        if int(item["id"]) not in target_id_set and (item.get("lifecycle_status") or "raw") != "rejected"
+    ]
 
     cleaned_items: list[dict[str, Any]] = []
     counts = {"ready": 0, "needs_review": 0, "rejected": 0}
 
     for initial_lead in targets:
         lid = int(initial_lead["id"])
+        # ---------- 规则去重（同域名 / 邮箱 / 归一化公司名合并去重） ----------
+        init_contacts = list_contacts(lid)
+        init_email = next((str(c.get("email") or "").strip() for c in init_contacts if str(c.get("email") or "").strip()), "")
+        cand_for_dedup = prepare_candidate(
+            {
+                "company_name": initial_lead.get("company_name") or "",
+                "website": initial_lead.get("website") or "",
+                "domain": initial_lead.get("domain") or "",
+                "email": init_email,
+                "phone": initial_lead.get("phone") or "",
+                "city": initial_lead.get("city") or "",
+                "country": initial_lead.get("country") or "",
+                "address": initial_lead.get("address") or "",
+                "contact_name": initial_lead.get("contact_name") or "",
+                "social_links": initial_lead.get("social_links") or [],
+                "acquisition_channel": initial_lead.get("acquisition_channel") or "web_search",
+            },
+            default_channel=str(initial_lead.get("acquisition_channel") or "web_search"),
+        )
+        dup_target, _ = find_matching_record(cand_for_dedup, canonical_pool)
+        if dup_target is not None and int(dup_target["id"]) != lid:
+            merge_patch, _, _ = build_nondestructive_merge_patch(dup_target, cand_for_dedup, is_customer=False)
+            merge_patch.pop("_new_primary_email", None)
+            merge_patch["add_profile_ids"] = merge_profile_ids(
+                initial_lead.get("profile_id"),
+                initial_lead.get("profile_ids"),
+            )
+            refreshed_canon = update_lead(int(dup_target["id"]), **merge_patch)
+            canonical_pool = [
+                refreshed_canon if int(x["id"]) == int(refreshed_canon["id"]) else x for x in canonical_pool
+            ]
+            dup_reason = f"规则去重：与线索 #{dup_target['id']} 重复并已合并字段"
+            rejected_dup = update_lead(
+                lid,
+                lifecycle_status="rejected",
+                tier="excluded",
+                tier_auto="excluded",
+                exclusion_flag="duplicate",
+                exclusion_reason=dup_reason,
+                veto_reason=dup_reason,
+                dedup_status="duplicate_unchanged",
+                status="excluded",
+                pipeline_status="completed",
+                clean_stage={
+                    "completed_stages": ["rule_dedup"],
+                    "lifecycle_status": "rejected",
+                    "duplicate_of": int(dup_target["id"]),
+                    "ai_deep_enabled": bool(enable_ai_deep),
+                    "requires_human_gate": True,
+                    "auto_send": False,
+                },
+            )
+            dedup_merged_count += 1
+            counts["rejected"] = counts.get("rejected", 0) + 1
+            cleaned_items.append(rejected_dup)
+            continue
+
         lead = update_lead(lid, lifecycle_status="cleaning")
         profile = _resolve_lead_profile(lead, explicit_pid)
 
@@ -275,12 +350,13 @@ def clean_and_enrich_leads(
 
         enrich_engine = "deterministic_fallback"
         ai_business_focus = ""
-        if runner_mod.llm_available():
+        if allow_llm:
             try:
                 enrich_prompt = (
                     "根据企业公开信息提取主营业务一句话摘要（不超过80字），不要编造联系方式。返回 JSON：{\"business_focus\": \"...\"}\n"
                     f"公司：{lead.get('company_name')}\n官网：{website}\n标题：{title}\n摘要：{excerpt[:400]}"
                 )
+                llm_calls += 1
                 llm_enrich = runner_mod.complete_json(enrich_prompt)
                 if isinstance(llm_enrich, dict) and llm_enrich.get("business_focus"):
                     ai_business_focus = str(llm_enrich["business_focus"]).strip()[:200]
@@ -478,7 +554,7 @@ def clean_and_enrich_leads(
         )
 
         review_engine = "deterministic_fallback"
-        if not hard_compliance_veto and runner_mod.llm_available():
+        if not hard_compliance_veto and allow_llm:
             try:
                 peer_prompt = (
                     "判断该企业对我们而言是目标海外采购商(pass)、明确同行制造商(suspected_competitor)、"
@@ -488,6 +564,7 @@ def clean_and_enrich_leads(
                     f"目标公司：{lead.get('company_name')} ({website})\n"
                     f"文本摘要：{excerpt[:500]}"
                 )
+                llm_calls += 1
                 model_peer = runner_mod.complete_json(peer_prompt)
                 m_dec = str((model_peer or {}).get("decision") or "").strip().lower()
                 if m_dec in VALID_AI_REVIEW_DECISIONS:
@@ -568,8 +645,9 @@ def clean_and_enrich_leads(
         }
         research = research_and_score(lead_for_scoring, profile, page_for_scoring)
         research_engine = "deterministic_fallback"
-        if runner_mod.llm_available():
+        if allow_llm:
             try:
+                llm_calls += 1
                 model_res = runner_mod.complete_json(research_prompt(lead_for_scoring, profile, page_for_scoring))
                 research = runner_mod._merge_research(research, model_res, page_for_scoring)
                 research_engine = "api_ai"
@@ -613,6 +691,7 @@ def clean_and_enrich_leads(
                 "d_research",
             ],
             "lifecycle_status": lifecycle_status,
+            "ai_deep_enabled": bool(enable_ai_deep),
             "requires_human_gate": True,
             "auto_send": False,
         }
@@ -671,11 +750,16 @@ def clean_and_enrich_leads(
             fail_reason=None,
         )
         counts[lifecycle_status] = counts.get(lifecycle_status, 0) + 1
+        if lifecycle_status != "rejected":
+            canonical_pool.append(updated)
         cleaned_items.append(updated)
 
     return {
         "processed": len(cleaned_items),
         "counts": counts,
+        "dedup_merged_count": dedup_merged_count,
+        "enable_ai_deep": bool(enable_ai_deep),
+        "llm_calls": llm_calls,
         "lead_ids": [int(item["id"]) for item in cleaned_items],
         "skipped_promoted": skipped_promoted,
         "missing_ids": missing_ids,
@@ -683,6 +767,26 @@ def clean_and_enrich_leads(
         "requires_human_gate": True,
         "auto_send": False,
     }
+
+
+def ai_deep_enrich_leads(
+    lead_ids: list[int] | None = None,
+    *,
+    profile_id: int | None = None,
+    fetch_fn: FetchFn | None = None,
+    check_mx: bool = True,
+    workspace_id: str = "default",
+) -> dict[str, Any]:
+    """显式执行 AI 深度挖掘与 AI 同行/背调审核接口（enable_ai_deep=True）。"""
+    return clean_and_enrich_leads(
+        lead_ids,
+        profile_id=profile_id,
+        fetch_fn=fetch_fn,
+        check_mx=check_mx,
+        enable_ai_deep=True,
+        target_lifecycles={"raw", "ready", "needs_review"},
+        workspace_id=workspace_id,
+    )
 
 
 def _pick_lead_email(lead: dict[str, Any]) -> tuple[str, str]:
@@ -888,12 +992,23 @@ def promote_selected_leads(
     if not found_any and missing_ids:
         raise LookupError("未找到指定线索")
 
+    selected_count = len(ordered_ids)
+    skipped_count = len(already_promoted) + len(ineligible) + len(missing_ids)
+    summary = {
+        "selected_count": selected_count,
+        "created_count": created_customers,
+        "merged_count": merged_customers,
+        "skipped_count": skipped_count,
+        "customer_ids": customer_ids,
+    }
+
     return {
+        **summary,
+        "summary": summary,
         "promoted": len(promoted_lead_ids),
         "created_customers": created_customers,
         "merged_customers": merged_customers,
         "promoted_lead_ids": promoted_lead_ids,
-        "customer_ids": customer_ids,
         "already_promoted": already_promoted,
         "ineligible": ineligible,
         "ineligible_ids": [int(x["lead_id"]) for x in ineligible],
