@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { api } from "../api";
 import {
+  AI_AUTO_MODE_LABEL,
   NAV_GROUPS,
   SIDEBAR_COLLAPSED_KEY,
   SIDEBAR_GROUPS_KEY,
@@ -38,7 +39,9 @@ export default function Layout() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [enabledModules, setEnabledModules] = useState<Record<string, boolean> | null>(null);
   const [robotStatus, setRobotStatus] = useState<RobotStatus | null>(null);
+  const [peerReviewCount, setPeerReviewCount] = useState(0);
   const [robotOpen, setRobotOpen] = useState(false);
+  const [robotFullscreen, setRobotFullscreen] = useState(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(readOpenGroups);
   const [profileEpoch, setProfileEpoch] = useState(0);
@@ -60,8 +63,12 @@ export default function Layout() {
 
   async function refreshRobot() {
     try {
-      const st = await api.robotStatus();
+      const [st, peers] = await Promise.all([
+        api.robotStatus(),
+        api.peerReviewQueue().catch(() => ({ items: [], auto_send: false })),
+      ]);
       setRobotStatus(st);
+      setPeerReviewCount(peers.items?.length || 0);
     } catch {
       /* ignore */
     }
@@ -73,6 +80,12 @@ export default function Layout() {
     setProfiles(list.items);
   }
 
+  function openAutoMode(fullscreen = false) {
+    setRobotFullscreen(fullscreen);
+    setRobotOpen(true);
+    refreshRobot();
+  }
+
   useEffect(() => {
     refreshModules();
     refreshRobot();
@@ -82,9 +95,9 @@ export default function Layout() {
     function onModulesUpdated() {
       refreshModules();
     }
-    function onOpenRobot() {
-      refreshRobot();
-      setRobotOpen(true);
+    function onOpenRobot(event: Event) {
+      const custom = event as CustomEvent<{ fullscreen?: boolean }>;
+      openAutoMode(Boolean(custom.detail?.fullscreen));
     }
     window.addEventListener("haiyu:modules-updated", onModulesUpdated);
     window.addEventListener("haiyu:open-robot", onOpenRobot);
@@ -133,11 +146,7 @@ export default function Layout() {
   }
 
   function openCreateProfileDrawer() {
-    if (location.pathname === "/pipeline") {
-      navigate("/pipeline?tab=profiles&create=1");
-    } else {
-      setCreateOpen(true);
-    }
+    navigate("/pipeline?tab=profiles&create=1");
   }
 
   const outletContext = useMemo(
@@ -145,7 +154,9 @@ export default function Layout() {
       refreshDash,
       refreshModules,
       refreshRobot,
-      openRobotPanel: () => setRobotOpen(true),
+      openRobotPanel: (fullscreen = false) => openAutoMode(fullscreen),
+      robotStatus,
+      peerReviewCount,
       enabledModules,
       currentProfileId,
       currentProfile,
@@ -154,17 +165,25 @@ export default function Layout() {
       switchProfile,
       openCreateCategory: openCreateProfileDrawer,
     }),
-    [currentProfileId, currentProfile, profileEpoch, profiles, enabledModules, location.pathname],
+    [
+      currentProfileId,
+      currentProfile,
+      profileEpoch,
+      profiles,
+      enabledModules,
+      robotStatus,
+      peerReviewCount,
+      location.pathname,
+    ],
   );
 
   function toggleGroup(id: string) {
     setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
   }
 
+  const alertCount = (robotStatus?.pending_interventions_count ?? 0) + peerReviewCount;
   const robotIsAlert = Boolean(
-    robotStatus?.is_alert ||
-      robotStatus?.needs_human ||
-      (robotStatus?.pending_interventions_count ?? 0) > 0,
+    robotStatus?.is_alert || robotStatus?.needs_human || alertCount > 0,
   );
   const robotIsRunning = robotStatus?.status === "running" && !robotIsAlert;
   const robotDotClass = robotIsAlert
@@ -174,6 +193,8 @@ export default function Layout() {
       : robotStatus?.status === "paused"
         ? "paused"
         : "";
+
+  const displayAiMode = dash?.ai_mode_code || (dash?.ai_mode === "local_cli" ? "C" : dash?.ai_mode) || "A";
 
   return (
     <div className={`console-shell ${collapsed ? "is-collapsed" : ""}`}>
@@ -204,20 +225,49 @@ export default function Layout() {
                   </button>
                 ) : null}
                 {opened
-                  ? group.items.map((item) => (
-                      <NavLink
-                        key={item.to}
-                        to={item.to}
-                        title={item.stage ? `${item.label}（${item.stage}）` : item.label}
-                        className={({ isActive }) => `nav-item ${isActive ? "active" : ""}`}
-                      >
-                        <Icon name={item.icon} />
-                        {!collapsed ? <span className="nav-label">{item.label}</span> : null}
-                        {!collapsed && item.stage ? (
-                          <span className="nav-stage">{item.stage}</span>
-                        ) : null}
-                      </NavLink>
-                    ))
+                  ? group.items.map((item) => {
+                      if (item.action === "ai_auto_mode") {
+                        return (
+                          <button
+                            key={item.to}
+                            type="button"
+                            className={`nav-item ${robotOpen && robotFullscreen ? "active" : ""}`}
+                            style={{
+                              width: "calc(100% - 16px)",
+                              border: 0,
+                              background:
+                                robotOpen && robotFullscreen ? "var(--brand-soft)" : undefined,
+                              justifyContent: collapsed ? "center" : "flex-start",
+                              textAlign: "left",
+                            }}
+                            title={`${AI_AUTO_MODE_LABEL}（一键进入纯黑全屏视图）`}
+                            onClick={() => openAutoMode(true)}
+                          >
+                            <Icon name={item.icon} />
+                            {!collapsed ? (
+                              <>
+                                <span className="nav-label">{item.label}</span>
+                                <span className={`robot-dot ${robotDotClass}`} />
+                              </>
+                            ) : null}
+                          </button>
+                        );
+                      }
+                      return (
+                        <NavLink
+                          key={item.to}
+                          to={item.to}
+                          title={item.stage ? `${item.label}（${item.stage}）` : item.label}
+                          className={({ isActive }) => `nav-item ${isActive ? "active" : ""}`}
+                        >
+                          <Icon name={item.icon} />
+                          {!collapsed ? <span className="nav-label">{item.label}</span> : null}
+                          {!collapsed && item.stage ? (
+                            <span className="nav-stage">{item.stage}</span>
+                          ) : null}
+                        </NavLink>
+                      );
+                    })
                   : null}
               </div>
             );
@@ -259,21 +309,30 @@ export default function Layout() {
               className={`robot-topbar-btn ${
                 robotIsAlert ? "is-alert" : robotIsRunning ? "is-running" : ""
               }`}
-              onClick={() => setRobotOpen(true)}
-              title="打开 AI 机器人自动运行与工作日报面板"
+              onClick={() => openAutoMode(true)}
+              title="一键进入 AI 自动模式纯黑全屏科技视图"
             >
               <span className={`robot-dot ${robotDotClass}`} />
               <Icon name="robot" />
               <span>
-                AI 机器人
+                {AI_AUTO_MODE_LABEL}
                 {robotIsAlert
-                  ? ` · 需人工介入(${robotStatus?.pending_interventions_count || 1})`
+                  ? ` · 需人工介入(${alertCount || 1})`
                   : robotIsRunning
                     ? " · 运行中"
                     : ""}
               </span>
             </button>
-            <span className="status-chip">AI 模式 {dash?.ai_mode || "A"}</span>
+            <button
+              type="button"
+              className="robot-topbar-btn"
+              onClick={() => openAutoMode(false)}
+              title="打开 AI 自动模式运行参数与每日报告抽屉"
+              style={{ padding: "0 8px", fontWeight: 500 }}
+            >
+              <span>参数 / 日报</span>
+            </button>
+            <span className="status-chip">AI 模式 {displayAiMode}</span>
             {enabledModules?.followups !== false ? (
               <NavLink className="status-chip muted-chip" to="/followups">
                 待跟进 {dash?.follow_up_due_today ?? 0}
@@ -317,10 +376,18 @@ export default function Layout() {
       />
       <RobotDrawer
         open={robotOpen}
-        onClose={() => setRobotOpen(false)}
+        fullscreen={robotFullscreen}
+        onFullscreenChange={setRobotFullscreen}
+        onClose={() => {
+          setRobotOpen(false);
+          setRobotFullscreen(false);
+        }}
         profiles={profiles}
         initialStatus={robotStatus}
-        onStatusChange={setRobotStatus}
+        onStatusChange={(st) => {
+          setRobotStatus(st);
+          refreshRobot();
+        }}
       />
     </div>
   );

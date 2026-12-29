@@ -67,6 +67,8 @@ export interface Completeness {
 export interface Profile {
   id: number;
   name: string;
+  target_product?: string;
+  normalized_target_product?: string;
   company_name: string;
   website: string;
   marketplace_url: string;
@@ -139,8 +141,90 @@ export interface WebAiTarget {
   enabled: boolean;
 }
 
+export interface AiModeMeta {
+  code: "A" | "B" | "C";
+  id: string;
+  value: string;
+  aliases?: string[];
+  number?: number;
+  badge: string;
+  name: string;
+  title: string;
+  summary: string;
+  available: boolean;
+  configured: boolean;
+  requires_api_key: boolean;
+}
+
+export interface ProviderQuotaInfo {
+  provider: string;
+  configured: boolean;
+  key_masked: string;
+  month_key: string;
+  monthly_requests: number;
+  monthly_used: number;
+  total_requests: number;
+  total_used: number;
+  free_quota_limit: number | null;
+  free_quota_remaining: number | null;
+  quota_period: string;
+  is_free_source: boolean;
+  login_configured?: boolean;
+  login_masked?: string;
+  password_configured?: boolean;
+  password_masked?: string;
+}
+
+export interface GoogleMapsConfig {
+  priority: string[];
+  gmaps_provider_priority: string[];
+  free_quota_defaults: {
+    serper: number;
+    serpapi: number;
+  };
+  quota_limits: Record<string, number>;
+  quotas: Record<string, ProviderQuotaInfo>;
+  credentials: {
+    serper_api_key_configured: boolean;
+    serper_api_key_masked: string;
+    serpapi_api_key_configured: boolean;
+    serpapi_api_key_masked: string;
+    dataforseo_configured: boolean;
+    dataforseo_login_configured: boolean;
+    dataforseo_login_masked: string;
+    dataforseo_password_configured: boolean;
+    dataforseo_password_masked: string;
+  };
+  browser_rpa: {
+    id: string;
+    status: string;
+    enabled: boolean;
+    default_enabled: boolean;
+    note: string;
+  };
+  auto_send: boolean;
+}
+
+export interface SearchTemplate {
+  id: number;
+  name: string;
+  keywords: string[];
+  keyword_mode: string;
+  countries: string[];
+  cities: string[];
+  city?: string;
+  channels: string[];
+  profile_id: number | null;
+  is_default: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface Settings {
   ai_mode: "A" | "B" | "C" | "local_cli";
+  ai_mode_code?: "A" | "B" | "C";
+  ai_mode_display?: string;
+  ai_modes?: AiModeMeta[];
   web_ai_targets: WebAiTarget[];
   default_web_ai_id: string;
   api_provider: string;
@@ -152,6 +236,15 @@ export interface Settings {
   hunter_key_set: boolean;
   serper_api_key_masked?: string;
   serper_api_key_set?: boolean;
+  serper_api_key_configured?: boolean;
+  serpapi_api_key_masked?: string;
+  serpapi_api_key_set?: boolean;
+  serpapi_api_key_configured?: boolean;
+  dataforseo_configured?: boolean;
+  dataforseo_login_masked?: string;
+  dataforseo_login_configured?: boolean;
+  dataforseo_password_masked?: string;
+  dataforseo_password_configured?: boolean;
   cli_name: string;
   cli_path: string;
   local_cli_provider: string;
@@ -165,6 +258,10 @@ export interface Settings {
   module_toggles?: Record<string, boolean>;
   noise_filter_domains?: string[];
   gmaps_scraper_cli_path?: string;
+  gmaps_provider_priority?: string[];
+  gmaps_quota_limits?: Record<string, number>;
+  gmaps_quotas?: Record<string, ProviderQuotaInfo>;
+  rpa_channels_enabled?: boolean;
 }
 
 export interface ModuleConfigItem {
@@ -212,6 +309,7 @@ export interface Dashboard {
   follow_up_due_on_today?: number;
   follow_up_upcoming?: number;
   ai_mode: string;
+  ai_mode_code?: string;
   data_dir_ephemeral?: boolean;
   compliance: { auto_send: boolean; note: string };
   needs_profile?: boolean;
@@ -380,8 +478,10 @@ export interface WorkflowRun {
   progress_pct?: number;
   current_channel?: string;
   current_country?: string;
+  current_city?: string;
   channels?: string[];
   countries?: string[];
+  cities?: string[];
   needs_human_intervention?: boolean;
   intervention_id?: number | null;
   stats?: PipelineStats;
@@ -411,8 +511,10 @@ export interface RunProgress {
   progress_pct: number;
   current_channel: string;
   current_country: string;
+  current_city?: string;
   channels: string[];
   countries: string[];
+  cities?: string[];
   found_count: number;
   needs_human_intervention: boolean;
   intervention_id?: number | null;

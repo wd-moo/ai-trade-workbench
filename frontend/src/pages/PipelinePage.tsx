@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useOutletContext, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import CollapsibleSection from "../components/CollapsibleSection";
+import Icon from "../components/Icons";
 import MultiSelectDropdown, { type MultiSelectOption } from "../components/MultiSelectDropdown";
 import {
+  COUNTRY_CITIES_MAP,
   COUNTRY_OPTIONS,
   DEDUP_LABEL_MAP,
+  MAJOR_GRID_CITIES,
   channelShortLabel,
   extractProfileCountries,
   extractProfileKeywords,
@@ -21,6 +24,7 @@ import type {
   PluggableChannel,
   Profile,
   RunProgress,
+  SearchTemplate,
   StepResult,
 } from "../types";
 import ProfilesPage from "./ProfilesPage";
@@ -30,12 +34,12 @@ type Ctx = {
   currentProfileId?: number | null;
   profileEpoch?: number;
   enabledModules?: Record<string, boolean> | null;
-  openRobotPanel?: () => void;
+  openRobotPanel?: (fullscreen?: boolean) => void;
   refreshDash?: () => Promise<void>;
 };
 
 const STEPS = [
-  { key: "collect", no: "①", title: "搜集 / 导入线索", desc: "多源搜索、手动网址或 CSV，写入线索池并自动三级去重" },
+  { key: "collect", no: "①", title: "搜集线索", desc: "按平权多搜索词、国家与城市多源检索，写入线索池并自动三级去重" },
   { key: "clean", no: "②", title: "线索清洗与邮箱校验", desc: "抓取官网、判定买家角色、提取邮箱并做 MX 校验" },
   { key: "research", no: "③", title: "背调与 A/B/C 分级", desc: "提取买家主营业务摘要并给出 A/B/C 分层" },
   { key: "draft", no: "④", title: "生成开发信草稿", desc: "生成个性化英文开发信草稿，强制停在人工审核门禁" },
@@ -43,15 +47,198 @@ const STEPS = [
 
 type StepState = { busy: boolean; ok?: string; err?: string };
 
+function formatTimer(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 function describeStepResult(step: string, r: StepResult): string {
   if (step === "collect") {
     const imp = r.imported;
-    return `新增 ${imp?.created ?? 0} 条，合并补全 ${imp?.merged_enriched ?? 0} 条，重复 ${imp?.duplicate_unchanged ?? imp?.duplicates ?? 0} 条${
-      imp?.suppressed_skipped ? `，黑名单跳过 ${imp.suppressed_skipped} 条` : ""
-    }`;
+    return `新增 ${imp?.created ?? 0} 条，合并补全 ${imp?.merged_enriched ?? 0} 条，重复 ${
+      imp?.duplicate_unchanged ?? imp?.duplicates ?? 0
+    } 条${imp?.suppressed_skipped ? `，黑名单跳过 ${imp.suppressed_skipped} 条` : ""}`;
   }
   const extra = r.auto_prepared ? `（其中 ${r.auto_prepared} 条已自动补做前置步骤）` : "";
   return `处理 ${r.processed ?? 0} 条，跳过 ${r.skipped ?? 0} 条，失败隔离 ${r.failed ?? 0} 条${extra}`;
+}
+
+type CitySelectProps = {
+  countries: string[];
+  selectedCities: string[];
+  onChange: (cities: string[]) => void;
+};
+
+function CitySelectDropdown({ countries, selectedCities, onChange }: CitySelectProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onDocClick(e: MouseEvent) {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [open]);
+
+  const suggestedCities = useMemo(() => {
+    const pool: { city: string; country: string }[] = [];
+    const seen = new Set<string>();
+    const targetCountries =
+      countries.length > 0
+        ? countries
+        : ["United States", "Germany", "United Kingdom", "Australia", "United Arab Emirates"];
+    for (const ctry of targetCountries) {
+      for (const city of COUNTRY_CITIES_MAP[ctry] || []) {
+        const key = city.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          pool.push({ city, country: ctry });
+        }
+      }
+    }
+    for (const custom of selectedCities) {
+      const key = custom.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        pool.push({ city: custom, country: "自定义城市" });
+      }
+    }
+    return pool;
+  }, [countries, selectedCities]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return suggestedCities;
+    return suggestedCities.filter(
+      (item) => item.city.toLowerCase().includes(q) || item.country.toLowerCase().includes(q),
+    );
+  }, [suggestedCities, query]);
+
+  function toggleCity(city: string) {
+    if (selectedCities.includes(city)) {
+      onChange(selectedCities.filter((c) => c !== city));
+    } else {
+      onChange([...selectedCities, city]);
+    }
+  }
+
+  function addCustomCity() {
+    const val = query.trim();
+    if (!val) return;
+    const existing = suggestedCities.find((c) => c.city.toLowerCase() === val.toLowerCase());
+    const canonical = existing ? existing.city : val;
+    if (!selectedCities.includes(canonical)) {
+      onChange([...selectedCities, canonical]);
+    }
+    setQuery("");
+  }
+
+  const trimmedQuery = query.trim();
+  const canAddCustom =
+    trimmedQuery.length > 0 &&
+    !selectedCities.some((c) => c.toLowerCase() === trimmedQuery.toLowerCase());
+
+  return (
+    <div className="ms-dropdown" ref={rootRef}>
+      <button
+        type="button"
+        className={`ms-trigger ${open ? "is-open" : ""}`}
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <span className="ms-trigger-values">
+          {selectedCities.length === 0 ? (
+            <span className="ms-placeholder">全部城市（默认）</span>
+          ) : (
+            <>
+              {selectedCities.slice(0, 3).map((city) => (
+                <span className="ms-chip" key={city}>
+                  {city}
+                </span>
+              ))}
+              {selectedCities.length > 3 ? (
+                <span className="ms-chip ms-chip-more">+{selectedCities.length - 3}</span>
+              ) : null}
+            </>
+          )}
+        </span>
+        <span className="ms-caret">{open ? "▴" : "▾"}</span>
+      </button>
+
+      {open ? (
+        <div className="ms-menu" role="listbox" aria-multiselectable="true">
+          <div className="ms-menu-toolbar">
+            <input
+              className="ms-menu-search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addCustomCity();
+                }
+              }}
+              placeholder="搜索城市或输入任意英文城市名回车添加…"
+            />
+            <div className="ms-menu-actions">
+              {canAddCustom ? (
+                <button type="button" className="ms-action-btn" onClick={addCustomCity}>
+                  + 添加
+                </button>
+              ) : null}
+              <button type="button" className="ms-action-btn" onClick={() => onChange([])}>
+                全部城市
+              </button>
+            </div>
+          </div>
+
+          <div className="ms-options-list">
+            {canAddCustom ? (
+              <div
+                className="ms-option"
+                onClick={addCustomCity}
+                style={{ color: "var(--brand)", fontWeight: 600 }}
+              >
+                + 添加自定义城市「{trimmedQuery}」
+              </div>
+            ) : null}
+            {filtered.length === 0 ? (
+              <div className="muted" style={{ padding: 12, textAlign: "center" }}>
+                输入英文城市名称后按回车即可指定城市
+              </div>
+            ) : (
+              filtered.map((item) => {
+                const checked = selectedCities.includes(item.city);
+                return (
+                  <label key={item.city} className="ms-option">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCity(item.city)}
+                    />
+                    <div className="ms-option-body">
+                      <div className="ms-option-title">
+                        <span>{item.city}</span>
+                        <span className="muted" style={{ fontSize: 11 }}>
+                          {item.country}
+                        </span>
+                      </div>
+                    </div>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export default function PipelinePage() {
@@ -73,13 +260,34 @@ export default function PipelinePage() {
   const [overview, setOverview] = useState<PipelineOverview | null>(null);
   const [pluggableChannels, setPluggableChannels] = useState<PluggableChannel[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null);
-  const [keywords, setKeywords] = useState("");
-  const [selectedCountries, setSelectedCountries] = useState<string[]>([]);
-  const [selectedChannels, setSelectedChannels] = useState<string[]>(["duckduckgo"]);
-  const [urls, setUrls] = useState("");
-  const [csvText, setCsvText] = useState("");
+  const [bottomProfilePickerId, setBottomProfilePickerId] = useState<string>("");
 
-  // 搜索进度与结果区状态（默认展示「上次搜索结果」，启动运行后切换为「本次搜索结果」）
+  // 并列平权搜索词（动态增删，固定提交 keyword_mode: "separate"）
+  const [keywordInputs, setKeywordInputs] = useState<string[]>([""]);
+  const [selectedCountries, setSelectedCountries] = useState<string[]>([]);
+  const [selectedCities, setSelectedCities] = useState<string[]>([]);
+  const [selectedChannels, setSelectedChannels] = useState<string[]>(["duckduckgo"]);
+  const [gridCoverageHintEnabled, setGridCoverageHintEnabled] = useState(false);
+
+  // 常用搜索模板与右侧管理抽屉
+  const [templates, setTemplates] = useState<SearchTemplate[]>([]);
+  const [activeTemplateId, setActiveTemplateId] = useState<number | null>(null);
+  const [tplDrawerOpen, setTplDrawerOpen] = useState(false);
+  const [editingTplId, setEditingTplId] = useState<number | null>(null);
+  const [tplName, setTplName] = useState("");
+  const [tplKeywords, setTplKeywords] = useState<string[]>([""]);
+  const [tplCountries, setTplCountries] = useState<string[]>([]);
+  const [tplCities, setTplCities] = useState<string[]>([]);
+  const [tplChannels, setTplChannels] = useState<string[]>(["duckduckgo"]);
+  const [tplProfileId, setTplProfileId] = useState<number | null>(null);
+  const [tplIsDefault, setTplIsDefault] = useState(false);
+  const [tplBusy, setTplBusy] = useState(false);
+  const [tplNotice, setTplNotice] = useState("");
+
+  // 实时计时器与运行进度（查找完成后自动收起，支持点击重新展开）
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [lastElapsedSeconds, setLastElapsedSeconds] = useState<number | null>(null);
+  const [progressCollapsed, setProgressCollapsed] = useState(false);
   const [hasStartedCurrentRun, setHasStartedCurrentRun] = useState(false);
   const [latestResults, setLatestResults] = useState<LatestRunResults | null>(null);
   const [dedupFilter, setDedupFilter] = useState<string>("");
@@ -93,11 +301,22 @@ export default function PipelinePage() {
   const [message, setMessage] = useState("");
   const progressLogEndRef = useRef<HTMLDivElement | null>(null);
   const appliedUrlProfileRef = useRef<string | null>(null);
+  const appliedUrlQueryRef = useRef<string | null>(null);
+  const appliedUrlTplRef = useRef<string | null>(null);
 
   const profiles = ctx.profiles || [];
 
-  // 加载可插拔数据源列表
+  async function loadSearchTemplates() {
+    try {
+      const res = await api.listSearchTemplates({ include_global: true });
+      setTemplates(res.items || []);
+    } catch {
+      /* ignore */
+    }
+  }
+
   useEffect(() => {
+    loadSearchTemplates();
     api
       .pluggableChannels()
       .then((res) => {
@@ -106,30 +325,49 @@ export default function PipelinePage() {
         const readyIds = list.filter((c) => c.status === "ready").map((c) => c.id);
         if (readyIds.length > 0) {
           const preferred = ["duckduckgo", "osm_overpass"].filter((id) => readyIds.includes(id));
-          setSelectedChannels((prev) =>
-            prev.length > 0 ? prev.filter((id) => readyIds.includes(id)) : preferred.length ? preferred : [readyIds[0]],
-          );
+          setSelectedChannels((prev) => {
+            const validPrev = prev.filter((id) => readyIds.includes(id));
+            return validPrev.length > 0
+              ? validPrev
+              : preferred.length
+                ? preferred
+                : [readyIds[0]];
+          });
         }
       })
       .catch(() => undefined);
   }, []);
 
-  // 应用某个客户画像到搜索条件
+  // 实时计时器（00:00 递增）
+  useEffect(() => {
+    if (!busy) return;
+    setElapsedSeconds(0);
+    const timer = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
   function applyProfileToForm(profile: Profile | null) {
     if (!profile) {
       setSelectedProfileId(null);
+      setBottomProfilePickerId("");
       return;
     }
     setSelectedProfileId(profile.id);
+    setBottomProfilePickerId(String(profile.id));
+    setActiveTemplateId(null);
     const kws = extractProfileKeywords(profile);
     if (kws.length > 0) {
-      setKeywords(kws.join(", "));
+      setKeywordInputs(kws.slice(0, 6));
+    } else if (profile.target_product?.trim()) {
+      setKeywordInputs([profile.target_product.trim()]);
     } else if (profile.product_lines?.length) {
       const prodWords = profile.product_lines
         .map((l) => l.name || l.zh || "")
         .map((s) => s.trim())
         .filter(Boolean);
-      if (prodWords.length) setKeywords(prodWords.join(", "));
+      if (prodWords.length) setKeywordInputs(prodWords.slice(0, 4));
     }
     const countries = extractProfileCountries(profile);
     if (countries.length > 0) {
@@ -137,20 +375,60 @@ export default function PipelinePage() {
     }
   }
 
-  // 支持从 URL ?profile_id=<id> 一键带入客户画像并填入条件
+  function applyTemplateToForm(tpl: SearchTemplate) {
+    setActiveTemplateId(tpl.id);
+    setKeywordInputs(tpl.keywords && tpl.keywords.length > 0 ? [...tpl.keywords] : [""]);
+    setSelectedCountries(tpl.countries ? [...tpl.countries] : []);
+    setSelectedCities(tpl.cities ? [...tpl.cities] : []);
+    if (tpl.channels && tpl.channels.length > 0) {
+      setSelectedChannels([...tpl.channels]);
+    }
+    if (tpl.profile_id) {
+      setSelectedProfileId(tpl.profile_id);
+      setBottomProfilePickerId(String(tpl.profile_id));
+    }
+  }
+
+  // 支持 URL 参数：?profile_id= / ?q= / ?template_id= / ?manage_templates=1
   useEffect(() => {
     const pidParam = searchParams.get("profile_id");
-    if (!pidParam || profiles.length === 0) return;
-    if (appliedUrlProfileRef.current === pidParam) return;
-    const pid = Number(pidParam);
-    if (Number.isInteger(pid) && pid > 0) {
+    if (pidParam && profiles.length > 0 && appliedUrlProfileRef.current !== pidParam) {
+      const pid = Number(pidParam);
       const target = profiles.find((p) => p.id === pid);
       if (target) {
         appliedUrlProfileRef.current = pidParam;
         applyProfileToForm(target);
       }
     }
+    const qParam = searchParams.get("q");
+    if (qParam && appliedUrlQueryRef.current !== qParam) {
+      appliedUrlQueryRef.current = qParam;
+      setKeywordInputs([qParam]);
+    }
+    if (searchParams.get("manage_templates") === "1") {
+      openCreateTemplateDrawer();
+      const next = new URLSearchParams(searchParams);
+      next.delete("manage_templates");
+      setSearchParams(next, { replace: true });
+    }
   }, [searchParams, profiles]);
+
+  useEffect(() => {
+    const tplParam = searchParams.get("template_id");
+    if (!tplParam || templates.length === 0) return;
+    if (appliedUrlTplRef.current === tplParam) return;
+    const target = templates.find((t) => String(t.id) === tplParam);
+    if (target) {
+      appliedUrlTplRef.current = tplParam;
+      applyTemplateToForm(target);
+    }
+  }, [searchParams, templates]);
+
+  useEffect(() => {
+    if (!bottomProfilePickerId && ctx.currentProfileId) {
+      setBottomProfilePickerId(String(ctx.currentProfileId));
+    }
+  }, [ctx.currentProfileId]);
 
   async function loadResultsAndOverview(
     pid = selectedProfileId,
@@ -167,14 +445,14 @@ export default function PipelinePage() {
     ]);
     setOverview(ov);
     setLatestResults(latest);
-    if (latest.run_id && !activeRunId) {
-      // 若最近一次运行有进度记录且包含人工介入告警，同步读取进度摘要
-      if (latest.needs_human_intervention) {
-        api
-          .runProgress(latest.run_id)
-          .then((prog) => setRunProgress(prog))
-          .catch(() => undefined);
-      }
+    if (latest.run_id && !activeRunId && latest.needs_human_intervention) {
+      api
+        .runProgress(latest.run_id)
+        .then((prog) => {
+          setRunProgress(prog);
+          setProgressCollapsed(false);
+        })
+        .catch(() => undefined);
     }
   }
 
@@ -185,7 +463,6 @@ export default function PipelinePage() {
     );
   }, [activeTab, selectedProfileId, dedupFilter, onlyMultiVerified, ctx.profileEpoch]);
 
-  // 当正在运行或需要实时追踪 run_id 时轮询进度
   useEffect(() => {
     if (!activeRunId || !busy) return;
     const timer = window.setInterval(() => {
@@ -198,10 +475,10 @@ export default function PipelinePage() {
   }, [activeRunId, busy]);
 
   useEffect(() => {
-    if (runProgress?.events?.length) {
+    if (!progressCollapsed && runProgress?.events?.length) {
       progressLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [runProgress?.events?.length]);
+  }, [runProgress?.events?.length, progressCollapsed]);
 
   const countryOptions: MultiSelectOption[] = useMemo(() => {
     const known = new Set(COUNTRY_OPTIONS.map((c) => c.value));
@@ -228,7 +505,7 @@ export default function PipelinePage() {
               ? "需配 Key"
               : ch.status === "needs_install"
                 ? "需装组件"
-                : "待接入",
+                : "占位未开放",
         badgeTone: ch.status === "ready" ? "ok" : "warn",
         disabled: ch.status !== "ready",
       })),
@@ -245,12 +522,25 @@ export default function PipelinePage() {
     [selectedProfile],
   );
 
-  const hasCustomsSource = selectedChannels.includes("customs_import");
-  const hasManualInput = Boolean(keywords.trim() || urls.trim() || csvText.trim());
-  const useProfileKeywords = Boolean(
-    selectedProfileId !== null && profileKeywords.length > 0 && !keywords.trim(),
+  const cleanedKeywords = useMemo(() => {
+    const out: string[] = [];
+    for (const raw of keywordInputs) {
+      const val = raw.trim();
+      if (val && !out.includes(val)) out.push(val);
+    }
+    return out;
+  }, [keywordInputs]);
+
+  const hasMajorCitySelected = useMemo(
+    () => selectedCities.some((c) => MAJOR_GRID_CITIES.has(c.trim().toLowerCase())),
+    [selectedCities],
   );
-  const canStart = hasManualInput || useProfileKeywords || hasCustomsSource;
+
+  const hasCustomsSource = selectedChannels.includes("customs_import");
+  const useProfileKeywords = Boolean(
+    selectedProfileId !== null && profileKeywords.length > 0 && cleanedKeywords.length === 0,
+  );
+  const canStart = cleanedKeywords.length > 0 || useProfileKeywords || hasCustomsSource;
 
   function switchTopTab(nextTab: "discover" | "profiles") {
     const next = new URLSearchParams(searchParams);
@@ -262,36 +552,32 @@ export default function PipelinePage() {
     setSearchParams(next);
   }
 
-  function handleProfileSelectChange(raw: string) {
-    if (!raw) {
-      setSelectedProfileId(null);
-      const next = new URLSearchParams(searchParams);
-      next.delete("profile_id");
-      setSearchParams(next, { replace: true });
-      return;
-    }
-    const pid = Number(raw);
-    const found = profiles.find((p) => p.id === pid) || null;
-    applyProfileToForm(found);
-    const next = new URLSearchParams(searchParams);
-    next.set("profile_id", String(pid));
-    setSearchParams(next, { replace: true });
+  function updateKeywordAt(index: number, value: string) {
+    setKeywordInputs((prev) => prev.map((item, idx) => (idx === index ? value : item)));
+  }
+
+  function addKeywordInput() {
+    setKeywordInputs((prev) => [...prev, ""]);
+  }
+
+  function removeKeywordInput(index: number) {
+    setKeywordInputs((prev) => {
+      if (prev.length <= 1) return [""];
+      return prev.filter((_, idx) => idx !== index);
+    });
   }
 
   function buildSearchPayload() {
-    const cleanUrls = urls
-      .split(/\s+/)
-      .map((u) => u.trim())
-      .filter(Boolean);
     return {
       profile_id: selectedProfileId ?? undefined,
-      keywords: keywords.trim() || undefined,
+      keywords: cleanedKeywords.length > 0 ? cleanedKeywords : undefined,
+      keyword_mode: "separate",
       countries: selectedCountries.length > 0 ? selectedCountries : undefined,
+      cities: selectedCities.length > 0 ? selectedCities : [],
       target_market: selectedCountries[0] || undefined,
       channels: selectedChannels.length > 0 ? selectedChannels : undefined,
-      urls: cleanUrls.length > 0 ? cleanUrls : undefined,
-      csv_text: csvText.trim() || undefined,
-      use_keyword_search: useProfileKeywords || hasCustomsSource || Boolean(keywords.trim()),
+      template_id: activeTemplateId ?? undefined,
+      use_keyword_search: useProfileKeywords || hasCustomsSource || cleanedKeywords.length > 0,
     };
   }
 
@@ -299,10 +585,14 @@ export default function PipelinePage() {
     setError("");
     setMessage("");
     if (!canStart) {
-      setError("请先选择含关键词的客户画像，或输入英文搜索关键词 / 补充网址 / 勾选海关数据源后再开始找客户。");
+      setError("请至少输入一个英文搜索词，或在底部一键填入客户画像后再开始找客户。");
       return;
     }
+    const startTs = Date.now();
     setBusy(true);
+    setElapsedSeconds(0);
+    setLastElapsedSeconds(null);
+    setProgressCollapsed(false);
     setHasStartedCurrentRun(true);
     setRunProgress({
       run_id: "pending",
@@ -310,8 +600,10 @@ export default function PipelinePage() {
       progress_pct: 12,
       current_channel: selectedChannels[0] || "web_search",
       current_country: selectedCountries[0] || "",
+      current_city: selectedCities[0] || "",
       channels: selectedChannels,
       countries: selectedCountries,
+      cities: selectedCities,
       found_count: 0,
       needs_human_intervention: false,
       stats: {
@@ -337,9 +629,9 @@ export default function PipelinePage() {
           country: selectedCountries.join(", "),
           progress_pct: 12,
           found_count: 0,
-          message: `正在启动多源找客户${
-            selectedProfile ? `（已绑定客户画像：${profileTitle(selectedProfile)}）` : ""
-          }，执行公开检索、三级去重合并、官网清洗与草稿准备…`,
+          message: `正在按平权独立模式（keyword_mode=separate）执行多源检索${
+            selectedCities.length > 0 ? `（指定城市：${selectedCities.join("、")}）` : "（覆盖全部城市）"
+          }${selectedProfile ? ` · 关联画像：${profileTitle(selectedProfile)}` : ""}…`,
           needs_human_intervention: false,
           created_at: new Date().toISOString(),
         },
@@ -351,16 +643,22 @@ export default function PipelinePage() {
     try {
       const payload = buildSearchPayload();
       const result = await api.runPipeline(payload);
+      const totalElapsed = Math.max(1, Math.round((Date.now() - startTs) / 1000));
+      setLastElapsedSeconds(totalElapsed);
       const rid = result.run?.run_id;
+      let needsAlert = false;
       if (rid) {
         setActiveRunId(rid);
         const fullProgress = await api.runProgress(rid);
         setRunProgress(fullProgress);
+        needsAlert = Boolean(fullProgress.needs_human_intervention);
       }
+      // 查找完成后，无告警时自动收起滚动进度日志（支持点击重新展开）
+      setProgressCollapsed(!needsAlert);
       await ctx.refreshDash?.();
       await loadResultsAndOverview(selectedProfileId, dedupFilter, onlyMultiVerified);
       setMessage(
-        `本次找客户已完成：关联入库/更新 ${result.stats.lead_count} 家买家，生成待审核开发信 ${result.stats.needs_review} 封（严格零自动发信）。`,
+        `本次找客户已完成（用时 ${formatTimer(totalElapsed)}）：入库/更新 ${result.stats.lead_count} 家买家，生成待审核开发信 ${result.stats.needs_review} 封（严格零自动发信）。`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "找客户运行失败");
@@ -376,7 +674,7 @@ export default function PipelinePage() {
     if (stepKey === "collect" && !canStart) {
       setSteps((s) => ({
         ...s,
-        collect: { busy: false, err: "请先输入关键词、网址、CSV 或选择含关键词的客户画像" },
+        collect: { busy: false, err: "请先输入搜索词或在底部填入客户画像" },
       }));
       return;
     }
@@ -396,7 +694,10 @@ export default function PipelinePage() {
           setActiveRunId(res.run_id);
           api
             .runProgress(res.run_id)
-            .then(setRunProgress)
+            .then((prog) => {
+              setRunProgress(prog);
+              setProgressCollapsed(!prog.needs_human_intervention);
+            })
             .catch(() => undefined);
         }
       }
@@ -419,6 +720,7 @@ export default function PipelinePage() {
       setHasStartedCurrentRun(true);
       const prog = await api.runProgress(runId);
       setRunProgress(prog);
+      setProgressCollapsed(!prog.needs_human_intervention);
       await ctx.refreshDash?.();
       await loadResultsAndOverview(selectedProfileId, dedupFilter, onlyMultiVerified);
       setMessage("已从断点续跑完成。");
@@ -426,6 +728,83 @@ export default function PipelinePage() {
       setError(err instanceof Error ? err.message : "断点续跑失败");
     } finally {
       setBusy(false);
+    }
+  }
+
+  // ---------- 常用搜索模板抽屉操作 ----------
+  function openCreateTemplateDrawer() {
+    setEditingTplId(null);
+    setTplName("");
+    setTplKeywords(cleanedKeywords.length > 0 ? [...cleanedKeywords] : [""]);
+    setTplCountries([...selectedCountries]);
+    setTplCities([...selectedCities]);
+    setTplChannels(selectedChannels.length > 0 ? [...selectedChannels] : ["duckduckgo"]);
+    setTplProfileId(selectedProfileId);
+    setTplIsDefault(false);
+    setTplNotice("");
+    setTplDrawerOpen(true);
+  }
+
+  function startEditTemplate(tpl: SearchTemplate) {
+    setEditingTplId(tpl.id);
+    setTplName(tpl.name);
+    setTplKeywords(tpl.keywords && tpl.keywords.length > 0 ? [...tpl.keywords] : [""]);
+    setTplCountries([...(tpl.countries || [])]);
+    setTplCities([...(tpl.cities || [])]);
+    setTplChannels(tpl.channels && tpl.channels.length > 0 ? [...tpl.channels] : ["duckduckgo"]);
+    setTplProfileId(tpl.profile_id);
+    setTplIsDefault(Boolean(tpl.is_default));
+    setTplNotice("");
+    setTplDrawerOpen(true);
+  }
+
+  async function saveTemplateForm() {
+    const cleanName = tplName.trim();
+    if (!cleanName) {
+      setError("请填写常用搜索模板名称");
+      return;
+    }
+    setTplBusy(true);
+    setError("");
+    setTplNotice("");
+    try {
+      const kws = tplKeywords.map((k) => k.trim()).filter(Boolean);
+      const payload = {
+        name: cleanName,
+        keywords: kws,
+        keyword_mode: "separate",
+        countries: tplCountries,
+        cities: tplCities,
+        channels: tplChannels,
+        profile_id: tplProfileId || null,
+        is_default: tplIsDefault,
+      };
+      const saved = editingTplId
+        ? await api.updateSearchTemplate(editingTplId, payload)
+        : await api.createSearchTemplate(payload);
+      await loadSearchTemplates();
+      setEditingTplId(saved.id);
+      setTplNotice(editingTplId ? `模板「${saved.name}」已更新。` : `已新增常用搜索模板「${saved.name}」。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存搜索模板失败");
+    } finally {
+      setTplBusy(false);
+    }
+  }
+
+  async function removeTemplate(id: number) {
+    setTplBusy(true);
+    setError("");
+    try {
+      await api.deleteSearchTemplate(id);
+      if (activeTemplateId === id) setActiveTemplateId(null);
+      if (editingTplId === id) openCreateTemplateDrawer();
+      await loadSearchTemplates();
+      setTplNotice("已删除该搜索模板。");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "删除搜索模板失败");
+    } finally {
+      setTplBusy(false);
     }
   }
 
@@ -487,135 +866,306 @@ export default function PipelinePage() {
           {error ? <div className="error">{error}</div> : null}
           {message ? <div className="success">{message}</div> : null}
 
-          {/* 紧凑多源找客户搜索栏 */}
           <div className="card">
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 8,
-                marginBottom: 12,
-              }}
-            >
-              <div>
-                <h3 style={{ margin: 0 }}>多渠道批量找客户</h3>
-                <span className="muted" style={{ fontSize: 12 }}>
-                  选择客户画像可一键带入搜索词与目标国家，本次发现的线索将自动关联至该客户画像。
-                </span>
-              </div>
-              {profilesEnabled ? (
+            {/* 常用搜索模板栏（标题旁 + 号打开右侧抽屉） */}
+            <div className="template-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <strong style={{ fontSize: 13 }}>常用搜索模板</strong>
                 <button
                   type="button"
-                  className="ecs-op-link"
-                  onClick={() => switchTopTab("profiles")}
+                  className="template-plus-btn"
+                  title="添加或管理常用搜索模板"
+                  aria-label="添加或管理常用搜索模板"
+                  onClick={openCreateTemplateDrawer}
                 >
-                  管理客户画像（{profiles.length}）→
+                  +
                 </button>
-              ) : null}
+              </div>
+              {templates.length === 0 ? (
+                <span className="muted" style={{ fontSize: 12 }}>
+                  暂无模板，点击左侧「+」可将常用关键词、国家、城市与数据源保存为快捷模板
+                </span>
+              ) : (
+                templates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={`template-chip ${activeTemplateId === tpl.id ? "active" : ""}`}
+                    title={`搜索词：${(tpl.keywords || []).join(" / ") || "画像默认"} · 国家：${
+                      (tpl.countries || []).join("、") || "全部"
+                    } · 城市：${tpl.cities?.length ? tpl.cities.join("、") : "全部城市"}`}
+                    onClick={() => applyTemplateToForm(tpl)}
+                  >
+                    {tpl.is_default ? "★ " : ""}
+                    {tpl.name}
+                  </button>
+                ))
+              )}
             </div>
 
-            <div className="discovery-filter-grid">
-              <label className="field">
-                <span>客户画像（一键填入条件）</span>
-                <select
-                  value={selectedProfileId ?? ""}
-                  onChange={(e) => handleProfileSelectChange(e.target.value)}
-                >
-                  <option value="">不限定画像（自由搜索）</option>
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {profileTitle(p)}（{profileLinkedCount(p)}）
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="field">
-                <span>搜索关键词（英文逗号分隔）</span>
-                <input
-                  value={keywords}
-                  onChange={(e) => setKeywords(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      startDiscovery();
+            {/* 谷歌风极简主搜索框 + 动态增删并列搜索框（keyword_mode: separate） */}
+            <div className="gsearch-box-stack">
+              <div className="gsearch-primary-row">
+                <div className="gsearch-input-shell">
+                  <Icon name="pipeline" />
+                  <input
+                    value={keywordInputs[0] ?? ""}
+                    onChange={(e) => updateKeywordAt(0, e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        startDiscovery();
+                      }
+                    }}
+                    placeholder={
+                      useProfileKeywords
+                        ? `已关联画像「${profileTitle(selectedProfile)}」共 ${profileKeywords.length} 个词，可直接搜索或输入覆盖`
+                        : "输入海外买家或目标产品英文搜索词（如 solar inverter importer）"
                     }
-                  }}
-                  placeholder={
-                    useProfileKeywords
-                      ? `已绑定画像 ${profileKeywords.length} 个搜索词，可留空直接搜或输入覆盖`
-                      : "例如：solar light importer, outdoor lighting distributor"
-                  }
-                />
-              </label>
+                  />
+                  {keywordInputs.length > 1 ? (
+                    <button
+                      type="button"
+                      className="ecs-op-link"
+                      onClick={() => removeKeywordInput(0)}
+                      title="移除此搜索词"
+                    >
+                      删除
+                    </button>
+                  ) : null}
+                </div>
 
-              <label className="field">
-                <span>目标国家（多选）</span>
-                <MultiSelectDropdown
-                  options={countryOptions}
-                  selected={selectedCountries}
-                  onChange={setSelectedCountries}
-                  placeholder="全部国家 / 多选国家"
-                  searchPlaceholder="搜索国家…"
-                  selectAllLabel="全选"
-                />
-              </label>
-
-              <label className="field">
-                <span>数据源（多选）</span>
-                <MultiSelectDropdown
-                  options={channelOptions}
-                  selected={selectedChannels}
-                  onChange={setSelectedChannels}
-                  placeholder="选择搜索数据源"
-                  searchPlaceholder="搜索数据源…"
-                  selectAllLabel="全选可用"
-                />
-              </label>
-
-              <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
                   className="primary"
                   disabled={anyBusy}
                   onClick={startDiscovery}
-                  style={{ minWidth: 116 }}
+                  style={{ minHeight: 40, padding: "0 20px", borderRadius: 20, fontWeight: 600 }}
                 >
-                  {busy ? "搜索运行中…" : "开始找客户"}
+                  {busy ? `查找中 ${formatTimer(elapsedSeconds)}` : "开始找客户"}
                 </button>
+              </div>
+
+              {keywordInputs.slice(1).map((val, idx) => {
+                const realIdx = idx + 1;
+                return (
+                  <div className="gsearch-primary-row" key={realIdx}>
+                    <div className="gsearch-input-shell">
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        并列词 #{realIdx + 1}
+                      </span>
+                      <input
+                        value={val}
+                        onChange={(e) => updateKeywordAt(realIdx, e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            startDiscovery();
+                          }
+                        }}
+                        placeholder="输入并列英文搜索词（平权独立检索，结果自动去重合并）"
+                      />
+                      <button
+                        type="button"
+                        className="ecs-op-link danger-link"
+                        onClick={() => removeKeywordInput(realIdx)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="ecs-op-link"
+                  style={{ fontWeight: 600 }}
+                  onClick={addKeywordInput}
+                >
+                  + 增加搜索词
+                </button>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  多个搜索词采用平权分别检索（separate 模式），自动跨渠道三级去重合并
+                </span>
               </div>
             </div>
 
-            <details style={{ marginTop: 10 }}>
-              <summary className="ecs-op-link" style={{ display: "inline-block" }}>
-                + 补充手动网址或粘贴 CSV 名单（可选）
-              </summary>
-              <div className="grid-2" style={{ marginTop: 10 }}>
-                <label className="field">
-                  <span>手动输入买家官网网址（每行一个）</span>
-                  <textarea
-                    value={urls}
-                    onChange={(e) => setUrls(e.target.value)}
-                    placeholder="https://example-importer.com"
-                    style={{ minHeight: 68 }}
-                  />
-                </label>
-                <label className="field">
-                  <span>粘贴 CSV 行（company_name,website,country）</span>
-                  <textarea
-                    value={csvText}
-                    onChange={(e) => setCsvText(e.target.value)}
-                    placeholder="company_name,website,country"
-                    style={{ minHeight: 68 }}
-                  />
-                </label>
+            {/* 行 1：已选数据源（独立成行） */}
+            <div className="criteria-line">
+              <div className="criteria-line-label">搜索数据源</div>
+              <div>
+                <MultiSelectDropdown
+                  options={channelOptions}
+                  selected={selectedChannels}
+                  onChange={setSelectedChannels}
+                  placeholder="选择搜索数据源（支持多选联合检索）"
+                  searchPlaceholder="搜索数据源…"
+                  maxVisibleChips={4}
+                  selectAllLabel="全选可用"
+                />
               </div>
-            </details>
+            </div>
+
+            {/* 行 2：目标国家（内置小搜索框） + 城市（默认全部）（独立成行，不与数据源挤在同一行） */}
+            <div className="criteria-line">
+              <div className="criteria-line-label">目标国家与城市</div>
+              <div>
+                <div className="grid-2">
+                  <div>
+                    <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                      目标国家（下拉内置搜索，可多选）
+                    </div>
+                    <MultiSelectDropdown
+                      options={countryOptions}
+                      selected={selectedCountries}
+                      onChange={setSelectedCountries}
+                      placeholder="全部国家 / 选择目标国家"
+                      searchPlaceholder="输入中英文搜索国家…"
+                      maxVisibleChips={3}
+                      searchable
+                      selectAllLabel="全选"
+                    />
+                  </div>
+                  <div>
+                    <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                      目标城市（可选，默认全部城市）
+                    </div>
+                    <CitySelectDropdown
+                      countries={selectedCountries}
+                      selectedCities={selectedCities}
+                      onChange={setSelectedCities}
+                    />
+                  </div>
+                </div>
+
+                {/* 大城市场景可选「深度网格覆盖」提示说明 */}
+                <div
+                  className="soft-hint"
+                  style={{
+                    marginTop: 8,
+                    marginBottom: 0,
+                    padding: "8px 12px",
+                    borderColor: hasMajorCitySelected ? "#91caff" : undefined,
+                    background: hasMajorCitySelected ? "#f0f7ff" : undefined,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={gridCoverageHintEnabled || hasMajorCitySelected}
+                        onChange={(e) => setGridCoverageHintEnabled(e.target.checked)}
+                      />
+                      <span>大城市「深度网格覆盖」策略提示（可选）</span>
+                    </label>
+                    {selectedCities.length > 0 ? (
+                      <span className="tag" style={{ margin: 0 }}>
+                        当前已选 {selectedCities.length} 个城市
+                      </span>
+                    ) : (
+                      <span className="muted" style={{ fontSize: 11 }}>
+                        当前默认覆盖所选国家全部城市
+                      </span>
+                    )}
+                  </div>
+                  {gridCoverageHintEnabled || hasMajorCitySelected ? (
+                    <div className="muted" style={{ fontSize: 12, marginTop: 6, lineHeight: 1.55 }}>
+                      在纽约、洛杉矶、伦敦、汉堡、迪拜等商业密集大城市，单一渠道单页返回数量有限。建议勾选核心商业城市或输入细分城区（如{" "}
+                      <code>Los Angeles Downtown</code>、<code>Greater London</code>）分批检索；当关联客户画像的
+                      <strong>目标产品一致</strong>时，多次分城/跨国搜索结果将自动去重合并。
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            {/* 底部：一键填入画像 & 计时/辅助入口 */}
+            <div className="search-card-footer">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  关联客户画像：
+                </span>
+                <select
+                  value={bottomProfilePickerId}
+                  onChange={(e) => {
+                    setBottomProfilePickerId(e.target.value);
+                    if (!e.target.value) {
+                      setSelectedProfileId(null);
+                    }
+                  }}
+                  style={{ minWidth: 210 }}
+                >
+                  <option value="">不限定画像（自由搜索）</option>
+                  {profiles.map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {profileTitle(p)}
+                      {p.target_product ? ` · ${p.target_product}` : ""}（{profileLinkedCount(p)}）
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="navy"
+                  disabled={!bottomProfilePickerId}
+                  onClick={() => {
+                    const target = profiles.find((p) => String(p.id) === bottomProfilePickerId);
+                    if (target) {
+                      applyProfileToForm(target);
+                      setMessage(`已一键填入客户画像「${profileTitle(target)}」的搜索词与目标国家。`);
+                    }
+                  }}
+                >
+                  一键填入画像
+                </button>
+                {selectedProfile ? (
+                  <span className="tag ok" style={{ margin: 0 }}>
+                    已绑定：{profileTitle(selectedProfile)}
+                  </span>
+                ) : null}
+                {profilesEnabled ? (
+                  <button
+                    type="button"
+                    className="ecs-op-link"
+                    onClick={() => switchTopTab("profiles")}
+                  >
+                    管理画像（{profiles.length}）→
+                  </button>
+                ) : null}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                {busy || lastElapsedSeconds !== null ? (
+                  <span className="timer-pill" title="本次找客户实时计时">
+                    ⏱ {busy ? formatTimer(elapsedSeconds) : `完成耗时 ${formatTimer(lastElapsedSeconds || 0)}`}
+                  </span>
+                ) : null}
+                <Link className="ecs-op-link" to="/leads">
+                  前往线索池导入 / 清洗 →
+                </Link>
+              </div>
+            </div>
           </div>
 
-          {/* 动态滚动搜索进度面板 */}
+          {/* 动态滚动搜索进度面板（完成后自动收起，支持点击重新展开） */}
           {runProgress ? (
             <div className={`run-progress-card ${hasHumanAlert ? "is-alert" : ""}`}>
               <div
@@ -627,14 +1177,17 @@ export default function PipelinePage() {
                   gap: 8,
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <strong>
                     {hasHumanAlert
                       ? "搜索遇到验证码 / 风控，需要人工介入"
                       : busy
                         ? "正在多源检索与清洗买家线索…"
-                        : `最近运行进度（批次 #${runProgress.run_id} · ${runProgress.progress_pct}%）`}
+                        : `本次查找已完成（批次 #${runProgress.run_id} · 100%）`}
                   </strong>
+                  <span className="timer-pill">
+                    ⏱ {busy ? formatTimer(elapsedSeconds) : formatTimer(lastElapsedSeconds || elapsedSeconds)}
+                  </span>
                   {runProgress.current_channel ? (
                     <span className="tag" style={{ margin: 0 }}>
                       渠道：{channelShortLabel(runProgress.current_channel)}
@@ -642,7 +1195,7 @@ export default function PipelinePage() {
                   ) : null}
                   {runProgress.current_country ? (
                     <span className="tag" style={{ margin: 0 }}>
-                      市场：{runProgress.current_country}
+                      国家：{runProgress.current_country}
                     </span>
                   ) : null}
                 </div>
@@ -652,57 +1205,64 @@ export default function PipelinePage() {
                       type="button"
                       className="danger"
                       onClick={() => {
-                        if (ctx.openRobotPanel) ctx.openRobotPanel();
-                        else window.dispatchEvent(new CustomEvent("haiyu:open-robot"));
+                        if (ctx.openRobotPanel) ctx.openRobotPanel(true);
+                        else
+                          window.dispatchEvent(
+                            new CustomEvent("haiyu:open-robot", { detail: { fullscreen: true } }),
+                          );
                       }}
                     >
-                      一键处理人工介入
+                      进入 AI 自动模式处理介入
                     </button>
                   ) : null}
-                  {!busy ? (
-                    <button
-                      type="button"
-                      className="ecs-op-link"
-                      onClick={() => setRunProgress(null)}
-                    >
-                      收起进度
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    className="ecs-op-link"
+                    onClick={() => setProgressCollapsed((prev) => !prev)}
+                  >
+                    {progressCollapsed
+                      ? `展开滚动进度日志（${runProgress.events?.length || 0} 条）▾`
+                      : "收起进度日志 ▴"}
+                  </button>
                 </div>
               </div>
 
-              <div className="progress-track">
-                <div
-                  className="progress-fill"
-                  style={{ width: `${Math.max(5, runProgress.progress_pct)}%` }}
-                />
-              </div>
-
-              <div className="rolling-log-box" style={{ maxHeight: 150 }}>
-                {(runProgress.events || []).map((ev) => (
-                  <div className="rolling-log-line" key={`${ev.run_id}-${ev.seq}`}>
-                    <span className="rolling-log-time">
-                      {(ev.created_at || "").replace("T", " ").slice(11, 19) || "--:--:--"}
-                    </span>
-                    <span
-                      className={`rolling-log-lvl ${
-                        ev.needs_human_intervention ? "alert" : ev.level || "info"
-                      }`}
-                    >
-                      [{ev.stage || "run"}]
-                    </span>
-                    <span style={{ flex: 1 }}>
-                      {ev.message}
-                      {ev.found_count > 0 ? `（累计发现 ${ev.found_count} 条）` : ""}
-                    </span>
+              {!progressCollapsed ? (
+                <>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${Math.max(5, runProgress.progress_pct)}%` }}
+                    />
                   </div>
-                ))}
-                <div ref={progressLogEndRef} />
-              </div>
+
+                  <div className="rolling-log-box" style={{ maxHeight: 160 }}>
+                    {(runProgress.events || []).map((ev) => (
+                      <div className="rolling-log-line" key={`${ev.run_id}-${ev.seq}`}>
+                        <span className="rolling-log-time">
+                          {(ev.created_at || "").replace("T", " ").slice(11, 19) || "--:--:--"}
+                        </span>
+                        <span
+                          className={`rolling-log-lvl ${
+                            ev.needs_human_intervention ? "alert" : ev.level || "info"
+                          }`}
+                        >
+                          [{ev.stage || "run"}]
+                        </span>
+                        <span style={{ flex: 1 }}>
+                          {ev.message}
+                          {ev.found_count > 0 ? `（累计发现 ${ev.found_count} 条）` : ""}
+                        </span>
+                      </div>
+                    ))}
+                    <div ref={progressLogEndRef} />
+                  </div>
+                </>
+              ) : null}
             </div>
           ) : null}
 
-          {/* 搜索结果区：默认「上次搜索结果」，启动后切换为「本次搜索结果」，标题可点击跳客户管理 */}
+          {/* 搜索结果区 */}
           <div className="card" style={{ padding: 0, overflow: "hidden" }}>
             <div
               style={{
@@ -741,7 +1301,6 @@ export default function PipelinePage() {
                 ) : null}
               </div>
 
-              {/* 中文去重合并统计与快捷筛选 */}
               <div className="btn-row" style={{ alignItems: "center" }}>
                 <button
                   type="button"
@@ -789,7 +1348,10 @@ export default function PipelinePage() {
                   {DEDUP_LABEL_MAP.multi_source_verified.label} (
                   {dedupCounts?.multi_source_verified ?? 0})
                 </button>
-                <span className="dedup-tag dedup-suppressed" title={DEDUP_LABEL_MAP.suppressed_skipped.desc}>
+                <span
+                  className="dedup-tag dedup-suppressed"
+                  title={DEDUP_LABEL_MAP.suppressed_skipped.desc}
+                >
                   {DEDUP_LABEL_MAP.suppressed_skipped.label}：{dedupCounts?.suppressed_skipped ?? 0}
                 </span>
               </div>
@@ -803,7 +1365,7 @@ export default function PipelinePage() {
                     <th>去重与验证状态</th>
                     <th>关联客户画像</th>
                     <th>来源数据源</th>
-                    <th>国家 / 地区</th>
+                    <th>国家 / 城市</th>
                     <th>邮箱 / 联系方式</th>
                     <th>分级</th>
                     <th>快捷操作</th>
@@ -816,7 +1378,7 @@ export default function PipelinePage() {
                         <span className="muted">
                           {latestResults?.run_id
                             ? "当前筛选条件下没有匹配的搜索结果。"
-                            : "暂无搜索记录。在上方选择客户画像或输入关键词，点击「开始找客户」即可启动。"}
+                            : "暂无搜索记录。在上方输入英文搜索词或底部一键填入客户画像，点击「开始找客户」即可启动。"}
                         </span>
                       </td>
                     </tr>
@@ -902,7 +1464,14 @@ export default function PipelinePage() {
                             )}
                           </td>
 
-                          <td>{lead.country || "—"}</td>
+                          <td>
+                            <div>{lead.country || "—"}</div>
+                            {lead.city ? (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {lead.city}
+                              </div>
+                            ) : null}
+                          </td>
 
                           <td style={{ minWidth: 160 }}>
                             <div>{primaryEmail || "—"}</div>
@@ -950,7 +1519,13 @@ export default function PipelinePage() {
             </div>
 
             {(latestResults?.skipped_records || []).length > 0 ? (
-              <div style={{ padding: "10px 16px", borderTop: "1px solid var(--line)", background: "#fff9f9" }}>
+              <div
+                style={{
+                  padding: "10px 16px",
+                  borderTop: "1px solid var(--line)",
+                  background: "#fff9f9",
+                }}
+              >
                 <details>
                   <summary className="ecs-op-link danger-link">
                     查看本轮黑名单自动跳过记录（{latestResults!.skipped_records!.length} 条）
@@ -968,7 +1543,6 @@ export default function PipelinePage() {
             ) : null}
           </div>
 
-          {/* 进阶分步控制与批次统计（可折叠，保持界面清爽） */}
           <CollapsibleSection
             title="分步执行与历史运行批次"
             summary={`线索池共 ${overview?.stats?.lead_count ?? 0} 条 · 有效邮箱 ${overview?.stats?.mx_ok ?? 0} 条 · 待审开发信 ${overview?.stats?.needs_review ?? 0} 封`}
@@ -1016,6 +1590,266 @@ export default function PipelinePage() {
           </CollapsibleSection>
         </div>
       )}
+
+      {/* 右侧抽屉：添加 / 管理常用搜索模板（含 cities） */}
+      {tplDrawerOpen ? (
+        <div className="console-drawer-mask" onClick={() => setTplDrawerOpen(false)}>
+          <aside
+            className="console-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="常用搜索模板管理"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="console-drawer-header">
+              <h3>{editingTplId ? "编辑常用搜索模板" : "新增 / 管理常用搜索模板"}</h3>
+              <div className="btn-row">
+                {editingTplId ? (
+                  <button type="button" onClick={openCreateTemplateDrawer}>
+                    + 切换为新建
+                  </button>
+                ) : null}
+                <button type="button" onClick={() => setTplDrawerOpen(false)}>
+                  关闭
+                </button>
+              </div>
+            </div>
+
+            <div className="console-drawer-body">
+              {tplNotice ? <div className="success">{tplNotice}</div> : null}
+              {error ? <div className="error">{error}</div> : null}
+
+              <div className="card">
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    marginBottom: 10,
+                  }}
+                >
+                  <h3 style={{ margin: 0 }}>
+                    {editingTplId ? `修改模板 #${editingTplId}` : "保存新搜索模板"}
+                  </h3>
+                  <button
+                    type="button"
+                    className="ecs-op-link"
+                    onClick={() => {
+                      setTplKeywords(cleanedKeywords.length > 0 ? [...cleanedKeywords] : [""]);
+                      setTplCountries([...selectedCountries]);
+                      setTplCities([...selectedCities]);
+                      setTplChannels([...selectedChannels]);
+                      setTplProfileId(selectedProfileId);
+                    }}
+                  >
+                    带入当前页面搜索条件
+                  </button>
+                </div>
+
+                <div className="grid-2" style={{ marginBottom: 10 }}>
+                  <label className="field">
+                    <span>模板名称（必填）</span>
+                    <input
+                      value={tplName}
+                      onChange={(e) => setTplName(e.target.value)}
+                      placeholder="例如：北美太阳能逆变器进口商"
+                    />
+                  </label>
+                  <label className="field">
+                    <span>关联客户画像（可选）</span>
+                    <select
+                      value={tplProfileId ?? ""}
+                      onChange={(e) =>
+                        setTplProfileId(e.target.value ? Number(e.target.value) : null)
+                      }
+                    >
+                      <option value="">全局通用模板</option>
+                      {profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {profileTitle(p)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div style={{ marginBottom: 10 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: 6,
+                    }}
+                  >
+                    <strong style={{ fontSize: 12, color: "#4e5969" }}>
+                      并列搜索词（平权分别搜索 separate）
+                    </strong>
+                    <button
+                      type="button"
+                      className="ecs-op-link"
+                      onClick={() => setTplKeywords((prev) => [...prev, ""])}
+                    >
+                      + 增加搜索词
+                    </button>
+                  </div>
+                  {tplKeywords.map((kw, idx) => (
+                    <div key={idx} style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                      <input
+                        style={{ flex: 1 }}
+                        value={kw}
+                        onChange={(e) =>
+                          setTplKeywords((prev) =>
+                            prev.map((item, i) => (i === idx ? e.target.value : item)),
+                          )
+                        }
+                        placeholder={`英文搜索词 #${idx + 1}`}
+                      />
+                      {tplKeywords.length > 1 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTplKeywords((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                        >
+                          删除
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field">
+                    <span>搜索数据源</span>
+                    <MultiSelectDropdown
+                      options={channelOptions}
+                      selected={tplChannels}
+                      onChange={setTplChannels}
+                      placeholder="选择数据源"
+                      selectAllLabel="全选可用"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid-2">
+                  <label className="field">
+                    <span>目标国家（内置搜索）</span>
+                    <MultiSelectDropdown
+                      options={countryOptions}
+                      selected={tplCountries}
+                      onChange={setTplCountries}
+                      placeholder="全部国家 / 选择国家"
+                      searchPlaceholder="搜索国家…"
+                      selectAllLabel="全选"
+                    />
+                  </label>
+                  <label className="field">
+                    <span>目标城市（默认全部城市）</span>
+                    <CitySelectDropdown
+                      countries={tplCountries}
+                      selectedCities={tplCities}
+                      onChange={setTplCities}
+                    />
+                  </label>
+                </div>
+
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    checked={tplIsDefault}
+                    onChange={(e) => setTplIsDefault(e.target.checked)}
+                  />
+                  设为默认常用搜索模板
+                </label>
+
+                <div className="btn-row" style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={tplBusy}
+                    onClick={saveTemplateForm}
+                  >
+                    {tplBusy ? "保存中…" : editingTplId ? "保存模板修改" : "保存为新模板"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="card">
+                <h3>已保存的常用搜索模板（{templates.length}）</h3>
+                {templates.length === 0 ? (
+                  <p className="muted">暂未保存任何模板。</p>
+                ) : (
+                  <table className="ecs-table">
+                    <thead>
+                      <tr>
+                        <th>模板名称</th>
+                        <th>搜索词 / 国家与城市</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {templates.map((tpl) => (
+                        <tr key={tpl.id}>
+                          <td>
+                            <strong>{tpl.name}</strong>
+                            {tpl.is_default ? (
+                              <span className="tag ok" style={{ marginLeft: 6 }}>
+                                默认
+                              </span>
+                            ) : null}
+                          </td>
+                          <td style={{ fontSize: 12 }}>
+                            <div>
+                              词：{(tpl.keywords || []).join(" / ") || "按关联画像"}
+                            </div>
+                            <div className="muted">
+                              国家：{(tpl.countries || []).join("、") || "全部"} · 城市：
+                              {tpl.cities && tpl.cities.length > 0
+                                ? tpl.cities.join("、")
+                                : "全部城市"}
+                            </div>
+                          </td>
+                          <td style={{ whiteSpace: "nowrap" }}>
+                            <div className="ecs-ops">
+                              <button
+                                type="button"
+                                className="ecs-op-link"
+                                style={{ fontWeight: 600 }}
+                                onClick={() => {
+                                  applyTemplateToForm(tpl);
+                                  setTplDrawerOpen(false);
+                                }}
+                              >
+                                应用
+                              </button>
+                              <button
+                                type="button"
+                                className="ecs-op-link"
+                                onClick={() => startEditTemplate(tpl)}
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="ecs-op-link danger-link"
+                                disabled={tplBusy}
+                                onClick={() => removeTemplate(tpl.id)}
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </aside>
+        </div>
+      ) : null}
     </div>
   );
 }

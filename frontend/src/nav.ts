@@ -1,9 +1,12 @@
+export const AI_AUTO_MODE_LABEL = "AI 自动模式";
+
 export type NavItem = {
   to: string;
   label: string;
   icon: string;
   moduleId: string;
   stage?: string;
+  action?: "ai_auto_mode";
 };
 
 export type NavGroup = {
@@ -16,7 +19,16 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     id: "overview",
     label: "概览",
-    items: [{ to: "/overview", label: "工作台概览", icon: "overview", moduleId: "overview" }],
+    items: [
+      { to: "/overview", label: "工作台概览", icon: "overview", moduleId: "overview" },
+      {
+        to: "#ai-auto-mode",
+        label: AI_AUTO_MODE_LABEL,
+        icon: "robot",
+        moduleId: "ai_auto_mode",
+        action: "ai_auto_mode",
+      },
+    ],
   },
   {
     id: "acquire",
@@ -61,7 +73,7 @@ export function filterNavGroups(enabledMap?: Record<string, boolean> | null): Na
   if (!enabledMap) return NAV_GROUPS;
   return NAV_GROUPS.map((group) => {
     const visibleItems = group.items.filter((item) => {
-      if (item.moduleId === "settings") return true;
+      if (item.moduleId === "settings" || item.action === "ai_auto_mode") return true;
       if (item.moduleId === "quick_acquire") {
         // 找客户页面内嵌客户画像 Tab，任一开启均展示入口
         const qaEnabled = enabledMap.quick_acquire !== false;
@@ -80,7 +92,8 @@ export function findNav(
 ): { group: NavGroup; item: NavItem } | null {
   for (const group of groups) {
     const item = group.items.find(
-      (entry) => pathname === entry.to || pathname.startsWith(`${entry.to}/`),
+      (entry) =>
+        !entry.action && (pathname === entry.to || pathname.startsWith(`${entry.to}/`)),
     );
     if (item) return { group, item };
   }

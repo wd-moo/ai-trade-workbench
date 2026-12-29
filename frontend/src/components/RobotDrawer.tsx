@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "../api";
 import {
   COUNTRY_OPTIONS,
@@ -7,8 +8,10 @@ import {
   extractProfileKeywords,
   filterSearchableChannels,
 } from "../constants";
+import { AI_AUTO_MODE_LABEL } from "../nav";
 import { profileTitle } from "../profileLabel";
 import type {
+  PeerReviewItem,
   PluggableChannel,
   Profile,
   RobotDailyReport,
@@ -21,6 +24,8 @@ import MultiSelectDropdown, { type MultiSelectOption } from "./MultiSelectDropdo
 
 type Props = {
   open: boolean;
+  fullscreen?: boolean;
+  onFullscreenChange?: (fullscreen: boolean) => void;
   onClose: () => void;
   profiles: Profile[];
   initialStatus: RobotStatus | null;
@@ -30,19 +35,23 @@ type Props = {
 const STATUS_LABEL: Record<string, string> = {
   idle: "待机中",
   running: "自动运行中",
-  needs_human: "需人工介入（红灯暂停）",
+  needs_human: "需人工介入（红色警示）",
   paused: "已暂停",
 };
 
 export default function RobotDrawer({
   open,
+  fullscreen = false,
+  onFullscreenChange,
   onClose,
   profiles,
   initialStatus,
   onStatusChange,
 }: Props) {
+  const navigate = useNavigate();
   const [tab, setTab] = useState<"control" | "report">("control");
   const [status, setStatus] = useState<RobotStatus | null>(initialStatus);
+  const [peerItems, setPeerItems] = useState<PeerReviewItem[]>([]);
   const [logs, setLogs] = useState<RobotLog[]>([]);
   const [channels, setChannels] = useState<PluggableChannel[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null);
@@ -77,15 +86,28 @@ export default function RobotDrawer({
     if (initialStatus) setStatus(initialStatus);
   }, [initialStatus]);
 
+  useEffect(() => {
+    if (!open || !fullscreen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, fullscreen, onClose]);
+
   async function refreshStatusAndLogs(resetLogs = false) {
-    const [st, logRes] = await Promise.all([
+    const [st, logRes, peersRes] = await Promise.all([
       api.robotStatus(),
       api.robotLogs({
         limit: 80,
         after_id: resetLogs ? 0 : latestLogIdRef.current,
       }),
+      api.peerReviewQueue().catch(() => ({ items: [] as PeerReviewItem[], auto_send: false })),
     ]);
     setStatus(st);
+    setPeerItems(peersRes.items || []);
     onStatusChange(st);
     if (resetLogs) {
       setLogs(logRes.items);
@@ -125,10 +147,10 @@ export default function RobotDrawer({
   }, [open]);
 
   useEffect(() => {
-    if (open && tab === "control") {
+    if (open && (fullscreen || tab === "control")) {
       logEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [logs.length, open, tab]);
+  }, [logs.length, open, tab, fullscreen]);
 
   const channelOptions: MultiSelectOption[] = useMemo(
     () =>
@@ -144,7 +166,7 @@ export default function RobotDrawer({
               ? "需配 Key"
               : ch.status === "needs_install"
                 ? "需装组件"
-                : "待接入",
+                : "占位未开放",
         badgeTone: ch.status === "ready" ? "ok" : "warn",
         disabled: ch.status !== "ready",
       })),
@@ -196,8 +218,8 @@ export default function RobotDrawer({
       await refreshStatusAndLogs(false);
       setMessage(
         executeNow
-          ? "AI 机器人已启动并完成首轮自动找客与草稿准备（严格停在人工审核门禁，未自动发信）。"
-          : "AI 机器人已进入自动运行模式（严格保持零自动发信）。",
+          ? `${AI_AUTO_MODE_LABEL}已启动并完成首轮自动找客与草稿准备（严格停在人工审核门禁，零自动发信，所有外发需人工拍板）。`
+          : `${AI_AUTO_MODE_LABEL}已进入后台自动运行（严格保持零自动发信，外发动作需人工拍板）。`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "启动失败");
@@ -218,7 +240,11 @@ export default function RobotDrawer({
       setStatus(next);
       onStatusChange(next);
       await refreshStatusAndLogs(false);
-      setMessage(mode === "paused" ? "已暂停 AI 机器人自动运行。" : "AI 机器人已停止并回到待机。");
+      setMessage(
+        mode === "paused"
+          ? `已暂停 ${AI_AUTO_MODE_LABEL}。`
+          : `${AI_AUTO_MODE_LABEL}已停止并回到待机。`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作失败");
     } finally {
@@ -248,9 +274,27 @@ export default function RobotDrawer({
       setStatus(res.robot);
       onStatusChange(res.robot);
       await refreshStatusAndLogs(false);
-      setMessage("人工介入告警已一键处理。");
+      setMessage("人工介入警示已处理。");
     } catch (err) {
       setError(err instanceof Error ? err.message : "处理失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePeerDecision(leadId: number, decision: "buyer" | "peer") {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await api.decidePeerReview(leadId, {
+        decision,
+        reason: decision === "buyer" ? "人工拍板确认为目标买家" : "人工拍板确认为同行并排除",
+      });
+      await refreshStatusAndLogs(false);
+      setMessage(decision === "buyer" ? "已人工拍板放行该买家线索。" : "已确认为同行并排除。");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "同行复核处理失败");
     } finally {
       setBusy(false);
     }
@@ -304,31 +348,360 @@ export default function RobotDrawer({
 
   if (!open) return null;
 
-  const isAlert = Boolean(
+  const pendingInterventions = status?.pending_interventions || [];
+  const hasCaptchaOrChannelAlert = Boolean(
     status?.is_alert || status?.needs_human || (status?.pending_interventions_count ?? 0) > 0,
   );
+  const hasPeerAlert = peerItems.length > 0;
+  const isAlert = hasCaptchaOrChannelAlert || hasPeerAlert;
+  const totalAlertCount =
+    (status?.pending_interventions_count || pendingInterventions.length) + peerItems.length;
   const isRunning = status?.status === "running" && !isAlert;
 
+  // ========== 纯黑全屏科技感视图 ==========
+  if (fullscreen) {
+    return (
+      <div
+        className={`auto-mode-fullscreen ${isAlert ? "is-alert" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${AI_AUTO_MODE_LABEL}纯黑全屏视图`}
+      >
+        <header className="auto-mode-fs-topbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span className="brand-mark">AI</span>
+            <strong style={{ fontSize: 16, color: "#ffffff" }}>{AI_AUTO_MODE_LABEL}</strong>
+            <span
+              className={`overview-dark-badge ${
+                isAlert ? "alert" : isRunning ? "brand" : ""
+              }`}
+            >
+              <span
+                className={`robot-dot ${
+                  isAlert ? "alert" : isRunning ? "running" : ""
+                }`}
+              />
+              <span>
+                {isAlert
+                  ? `红色警示 · ${totalAlertCount} 项需人工介入`
+                  : STATUS_LABEL[status?.status || "idle"] || status?.status}
+              </span>
+            </span>
+            <span className="overview-dark-badge">
+              零自动发信（auto_send = false）· 所有外发动作需人工拍板
+            </span>
+          </div>
+
+          <div className="btn-row">
+            <button
+              type="button"
+              className="auto-mode-fs-btn primary"
+              disabled={busy}
+              onClick={handleStart}
+            >
+              {busy ? "执行中…" : isRunning ? "再执行一轮自动获客" : `启动 ${AI_AUTO_MODE_LABEL}`}
+            </button>
+            {status?.status === "running" || status?.status === "needs_human" ? (
+              <button
+                type="button"
+                className="auto-mode-fs-btn"
+                disabled={busy}
+                onClick={() => handleStop("paused")}
+              >
+                暂停
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="auto-mode-fs-btn"
+              onClick={() => onFullscreenChange?.(false)}
+            >
+              任务参数与日报
+            </button>
+            <button
+              type="button"
+              className="auto-mode-fs-btn"
+              onClick={onClose}
+              title="退出纯黑全屏视图（Esc）"
+            >
+              <Icon name="exitFullscreen" />
+              <span>退出全屏</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="auto-mode-fs-stage">
+          <div className="auto-mode-fs-avatar">
+            <span className="auto-mode-fs-ring" />
+            <span className="auto-mode-fs-ring delay" />
+            <Icon name="robot" />
+          </div>
+
+          <h2 style={{ margin: "0 0 8px", fontSize: 22, fontWeight: 600, color: "#ffffff" }}>
+            {isAlert
+              ? "检测到验证码风控或疑似同行，等待您人工介入拍板"
+              : isRunning
+                ? status?.current_task || "正在多源搜集买家线索、清洗官网并准备待审开发信草稿…"
+                : "海鱼数字员工待机中 · 一键启动全自动搜客、去重清洗与草稿准备"}
+          </h2>
+          <p style={{ margin: 0, maxWidth: 640, color: "#9aa5b5", fontSize: 13, lineHeight: 1.6 }}>
+            安全红线保护中：系统仅自动执行公开检索、三级去重合并、官网清洗背调与开发信草稿撰写；
+            <strong style={{ color: "#e6edf3" }}>绝不自动发信</strong>，所有对外邮件与消息必须经您本人审核拍板后发出。
+          </p>
+
+          {error ? (
+            <div className="error" style={{ marginTop: 14, maxWidth: 680, width: "100%" }}>
+              {error}
+            </div>
+          ) : null}
+          {message ? (
+            <div className="success" style={{ marginTop: 14, maxWidth: 680, width: "100%" }}>
+              {message}
+            </div>
+          ) : null}
+
+          {isAlert ? (
+            <div className="auto-mode-fs-alerts">
+              {pendingInterventions.map((item) => (
+                <div className="auto-mode-fs-alert-card" key={`int-${item.id}`}>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      marginBottom: 6,
+                    }}
+                  >
+                    <strong style={{ color: "#ffccc7" }}>
+                      [验证码 / 渠道介入 #{item.id}] {item.title}
+                    </strong>
+                    {item.channel ? (
+                      <span className="overview-dark-badge alert">
+                        {channelShortLabel(item.channel)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {item.detail ? (
+                    <div style={{ fontSize: 12, color: "#ffd8bf", marginBottom: 8 }}>
+                      {item.detail}
+                    </div>
+                  ) : null}
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      style={{
+                        flex: 1,
+                        minWidth: 200,
+                        background: "#120709",
+                        borderColor: "#820014",
+                        color: "#fff",
+                      }}
+                      placeholder="处理备注（选填，例如：已完成验证 / 切换渠道）"
+                      value={resolutionNotes[item.id] || ""}
+                      onChange={(e) =>
+                        setResolutionNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="auto-mode-fs-btn primary"
+                      disabled={busy}
+                      onClick={() => handleResolve(item.id, "resume")}
+                    >
+                      一键恢复运行
+                    </button>
+                    <button
+                      type="button"
+                      className="auto-mode-fs-btn"
+                      disabled={busy}
+                      onClick={() => handleResolve(item.id, "skip_channel")}
+                    >
+                      跳过该渠道继续
+                    </button>
+                    <button
+                      type="button"
+                      className="auto-mode-fs-btn danger"
+                      disabled={busy}
+                      onClick={() => handleResolve(item.id, "pause")}
+                    >
+                      转入暂停
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {peerItems.length > 0 ? (
+                <div className="auto-mode-fs-alert-card">
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <strong style={{ color: "#ffccc7" }}>
+                      [AI 拿不准的疑似同行] 共 {peerItems.length} 家企业需人工拍板确认身份
+                    </strong>
+                    <button
+                      type="button"
+                      className="auto-mode-fs-btn"
+                      onClick={() => {
+                        onClose();
+                        navigate("/leads?tab=peer");
+                      }}
+                    >
+                      前往疑似同行复核台查看证据 →
+                    </button>
+                  </div>
+                  {peerItems.slice(0, 3).map((peer) => (
+                    <div
+                      key={peer.lead_id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: 4,
+                        background: "rgba(0, 0, 0, 0.36)",
+                        border: "1px solid rgba(255, 77, 79, 0.35)",
+                        marginBottom: 6,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <strong style={{ color: "#ffffff" }}>{peer.company_name}</strong>
+                        <span style={{ color: "#ffb8b8", fontSize: 12, marginLeft: 8 }}>
+                          {peer.website}
+                        </span>
+                        {peer.role_reason ? (
+                          <div style={{ fontSize: 12, color: "#ffd8bf", marginTop: 2 }}>
+                            原因：{peer.role_reason}
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="auto-mode-fs-btn primary"
+                          disabled={busy}
+                          onClick={() => handlePeerDecision(peer.lead_id, "buyer")}
+                        >
+                          拍板为买家（保留）
+                        </button>
+                        <button
+                          type="button"
+                          className="auto-mode-fs-btn danger"
+                          disabled={busy}
+                          onClick={() => handlePeerDecision(peer.lead_id, "peer")}
+                        >
+                          确认为同行（排除）
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <footer className="auto-mode-fs-logdock">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 6,
+              fontSize: 12,
+              color: "#8b96a8",
+            }}
+          >
+            <span>实时滚动工作日志（共 {logs.length} 条 · 每 3.5 秒自动同步）</span>
+            <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+              <button
+                type="button"
+                className="ecs-op-link"
+                style={{ color: "#69b1ff" }}
+                onClick={() => refreshStatusAndLogs(true)}
+              >
+                立即刷新日志
+              </button>
+              <button
+                type="button"
+                className="ecs-op-link"
+                style={{ color: "#69b1ff" }}
+                onClick={() => {
+                  onClose();
+                  navigate("/review");
+                }}
+              >
+                前往开发信审核拍板 →
+              </button>
+            </div>
+          </div>
+          <div className="rolling-log-box">
+            {logs.length === 0 ? (
+              <div style={{ color: "#7f8c9f" }}>
+                暂无运行日志。点击右上角「启动 {AI_AUTO_MODE_LABEL}」后，数字员工的工作轨迹将在此实时滚动输出。
+              </div>
+            ) : (
+              logs.map((log) => (
+                <div className="rolling-log-line" key={log.id}>
+                  <span className="rolling-log-time">
+                    {(log.created_at || "").replace("T", " ").slice(11, 19) || "--:--:--"}
+                  </span>
+                  <span className={`rolling-log-lvl ${log.level}`}>
+                    [{String(log.level || "info").toUpperCase()}]
+                  </span>
+                  <span style={{ flex: 1, wordBreak: "break-word" }}>{log.message}</span>
+                </div>
+              ))
+            )}
+            <div ref={logEndRef} />
+          </div>
+        </footer>
+      </div>
+    );
+  }
+
+  // ========== 右侧控制台抽屉视图（参数配置与日报推送） ==========
   return (
     <div className="console-drawer-mask" onClick={onClose}>
       <aside
         className="console-drawer"
         role="dialog"
         aria-modal="true"
-        aria-label="AI 机器人自动运行面板"
+        aria-label={`${AI_AUTO_MODE_LABEL}控制面板`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="console-drawer-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <Icon name="robot" />
-            <h3>AI 机器人自动运行</h3>
+            <h3>{AI_AUTO_MODE_LABEL}</h3>
             <span className={`tag ${isAlert ? "conflict" : isRunning ? "ok" : ""}`} style={{ margin: 0 }}>
-              {STATUS_LABEL[status?.status || "idle"] || status?.status}
+              {isAlert
+                ? `需人工介入 (${totalAlertCount})`
+                : STATUS_LABEL[status?.status || "idle"] || status?.status}
             </span>
           </div>
-          <button type="button" onClick={onClose}>
-            关闭
-          </button>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="navy"
+              onClick={() => onFullscreenChange?.(true)}
+              style={{ gap: 6 }}
+            >
+              <Icon name="fullscreen" />
+              <span>纯黑全屏视图</span>
+            </button>
+            <button type="button" onClick={onClose}>
+              关闭
+            </button>
+          </div>
         </div>
 
         <div className="console-drawer-body">
@@ -347,21 +720,21 @@ export default function RobotDrawer({
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 4 }}>
                 {isAlert
-                  ? `红灯告警：当前有 ${status?.pending_interventions_count || 1} 项需要人工介入`
+                  ? `红色警示：当前有 ${totalAlertCount} 项（验证码或疑似同行）需人工介入`
                   : status?.current_task || "待机中：可一键自动跑通多源找客、官网清洗、去重背调与开发信草稿"}
               </div>
               <div className="muted" style={{ fontSize: 12 }}>
-                安全门禁：<strong>auto_send = false · requires_human_gate = true</strong>（所有开发信草稿必须由业务员人工确认，绝不自动发信）
+                安全门禁：<strong>auto_send = false · requires_human_gate = true</strong>（严守零自动发信，所有外发动作必须由人工拍板确认）
               </div>
             </div>
           </div>
 
-          {isAlert && (status?.pending_interventions || []).length > 0 ? (
+          {isAlert ? (
             <div className="conflict-box danger-box" style={{ marginBottom: 14 }}>
               <strong style={{ color: "var(--danger)", display: "block", marginBottom: 8 }}>
-                需要人工介入（点击下方按钮一键解除告警）
+                需要人工介入（点击下方按钮处理验证码或疑似同行）
               </strong>
-              {(status?.pending_interventions || []).map((item) => (
+              {pendingInterventions.map((item) => (
                 <div
                   key={item.id}
                   style={{
@@ -422,6 +795,74 @@ export default function RobotDrawer({
                   </div>
                 </div>
               ))}
+
+              {peerItems.length > 0 ? (
+                <div
+                  style={{
+                    background: "#fff",
+                    border: "1px solid #ffa39e",
+                    borderRadius: 4,
+                    padding: "10px 12px",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: 6,
+                    }}
+                  >
+                    <strong>AI 拿不准的疑似同行（{peerItems.length} 家待人工拍板）</strong>
+                    <button
+                      type="button"
+                      className="ecs-op-link"
+                      onClick={() => {
+                        onClose();
+                        navigate("/leads?tab=peer");
+                      }}
+                    >
+                      查看全部证据 →
+                    </button>
+                  </div>
+                  {peerItems.slice(0, 3).map((peer) => (
+                    <div
+                      key={peer.lead_id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        padding: "6px 0",
+                        borderTop: "1px dashed var(--line)",
+                      }}
+                    >
+                      <div style={{ fontSize: 12 }}>
+                        <strong>{peer.company_name}</strong>{" "}
+                        <span className="muted">{peer.website}</span>
+                      </div>
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy}
+                          onClick={() => handlePeerDecision(peer.lead_id, "buyer")}
+                        >
+                          保留为买家
+                        </button>
+                        <button
+                          type="button"
+                          className="danger"
+                          disabled={busy}
+                          onClick={() => handlePeerDecision(peer.lead_id, "peer")}
+                        >
+                          排除同行
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -499,7 +940,7 @@ export default function RobotDrawer({
                     checked={executeNow}
                     onChange={(e) => setExecuteNow(e.target.checked)}
                   />
-                  启动时立即执行一轮自动找客、清洗、背调与开发信草稿生成
+                  启动时立即执行一轮自动找客、清洗、背调与开发信草稿生成（外发需人工拍板）
                 </label>
                 <div className="btn-row" style={{ marginTop: 12 }}>
                   <button
@@ -512,7 +953,14 @@ export default function RobotDrawer({
                       ? "执行中…"
                       : isRunning
                         ? "更新配置并再跑一轮"
-                        : "启动 AI 机器人"}
+                        : `启动 ${AI_AUTO_MODE_LABEL}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="navy"
+                    onClick={() => onFullscreenChange?.(true)}
+                  >
+                    进入纯黑全屏视图
                   </button>
                   {status?.status === "running" || status?.status === "needs_human" ? (
                     <button
@@ -557,7 +1005,7 @@ export default function RobotDrawer({
                 <div className="rolling-log-box">
                   {logs.length === 0 ? (
                     <div style={{ color: "#7f8c9f" }}>
-                      暂无运行日志。点击上方「启动 AI 机器人」后将在此实时滚动展示进度。
+                      暂无运行日志。点击上方「启动 {AI_AUTO_MODE_LABEL}」后将在此实时滚动展示进度。
                     </div>
                   ) : (
                     logs.map((log) => (
@@ -633,7 +1081,7 @@ export default function RobotDrawer({
                         <strong>{report.suppressed_skipped_count}</strong>
                       </div>
                       <div className="stat-card">
-                        <span>待人工审核开发信</span>
+                        <span>待人工拍板开发信</span>
                         <strong>{report.pending_review_drafts_count}</strong>
                       </div>
                     </div>
@@ -704,7 +1152,7 @@ export default function RobotDrawer({
                     />
                   </label>
                   <label className="field">
-                    <span>群机器人 Webhook 类型</span>
+                    <span>群消息 Webhook 类型</span>
                     <select
                       value={reportCfg.webhook_type}
                       onChange={(e) =>
@@ -712,9 +1160,9 @@ export default function RobotDrawer({
                       }
                     >
                       <option value="">不启用 Webhook</option>
-                      <option value="feishu">飞书群机器人</option>
-                      <option value="wecom">企业微信群机器人</option>
-                      <option value="dingtalk">钉钉群机器人</option>
+                      <option value="feishu">飞书群 Webhook</option>
+                      <option value="wecom">企业微信群 Webhook</option>
+                      <option value="dingtalk">钉钉群 Webhook</option>
                       <option value="slack">Slack Webhook</option>
                       <option value="generic">通用 HTTPS JSON Webhook</option>
                     </select>

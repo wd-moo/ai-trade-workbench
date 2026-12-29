@@ -48,6 +48,7 @@ export default function CreateCategoryModal({ open, onClose, onCreated }: Props)
       const bucket = prod || name || "Core Product";
       const created = await api.createProfile({
         name: name || undefined,
+        target_product: prod || undefined,
         product_lines: prod ? [{ name: prod, zh: prod }] : [],
         company_name: form.company_name.trim(),
         website: form.website.trim(),

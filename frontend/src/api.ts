@@ -89,6 +89,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  getGoogleMapsSettings: () =>
+    request<import("./types").GoogleMapsConfig>("/api/v1/settings/google-maps"),
+  saveGoogleMapsSettings: (payload: Record<string, unknown>) =>
+    request<import("./types").GoogleMapsConfig>("/api/v1/settings/google-maps", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
   listLocalClis: (refresh = false) =>
     request<import("./types").LocalCliScan>(
       refresh ? "/api/v1/settings/local-clis?refresh=true" : "/api/v1/settings/local-clis",
@@ -124,6 +131,32 @@ export const api = {
       `/api/v1/ai-nodes/${node}/execute`,
       { method: "POST", body: JSON.stringify(payload) },
     ),
+
+  // ---------- 常用搜索模板 ----------
+  listSearchTemplates: (params?: { profile_id?: number | string | null; include_global?: boolean }) =>
+    request<{ items: import("./types").SearchTemplate[] }>(
+      `/api/v1/search-templates${queryString({
+        profile_id:
+          params?.profile_id != null && params.profile_id !== ""
+            ? String(params.profile_id)
+            : undefined,
+        include_global: params?.include_global ? "true" : undefined,
+      })}`,
+    ),
+  createSearchTemplate: (payload: Record<string, unknown>) =>
+    request<import("./types").SearchTemplate>("/api/v1/search-templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateSearchTemplate: (id: number, payload: Record<string, unknown>) =>
+    request<import("./types").SearchTemplate>(`/api/v1/search-templates/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteSearchTemplate: (id: number) =>
+    request<{ ok: boolean; deleted_id: number }>(`/api/v1/search-templates/${id}`, {
+      method: "DELETE",
+    }),
 
   // ---------- 找客户与获客流水线 ----------
   pluggableChannels: () =>
@@ -430,7 +463,7 @@ export const api = {
       { method: "DELETE" },
     ),
 
-  // ---------- AI 机器人自动运行 ----------
+  // ---------- AI 自动模式运行 ----------
   robotStatus: () => request<import("./types").RobotStatus>("/api/v1/robot/status"),
   robotStart: (payload: Record<string, unknown> = {}) =>
     request<import("./types").RobotStatus>("/api/v1/robot/start", {

@@ -38,6 +38,7 @@ type Props = {
 
 const emptyProfileDraft = (): Partial<Profile> => ({
   name: "",
+  target_product: "",
   company_name: "",
   website: "",
   marketplace_url: "",
@@ -64,7 +65,11 @@ const emptyProfileDraft = (): Partial<Profile> => ({
   extra: {},
 });
 
-function summarizeProductsAndPoints(p: Profile): { products: string; points: string } {
+function summarizeProductsAndPoints(p: Profile): {
+  targetProduct: string;
+  products: string;
+  points: string;
+} {
   const prods = (p.product_lines || [])
     .map((line) => (typeof line === "string" ? line : line.zh || line.name || ""))
     .map((s) => s.trim())
@@ -73,8 +78,12 @@ function summarizeProductsAndPoints(p: Profile): { products: string; points: str
     .map((pt) => (typeof pt === "string" ? pt : pt.text || ""))
     .map((s) => s.trim())
     .filter(Boolean);
+  const tp = (p.target_product || "").trim() || prods[0] || "";
   return {
-    products: prods.length ? prods.slice(0, 3).join("、") + (prods.length > 3 ? ` 等${prods.length}项` : "") : "未填写产品线",
+    targetProduct: tp,
+    products: prods.length
+      ? prods.slice(0, 3).join("、") + (prods.length > 3 ? ` 等${prods.length}项` : "")
+      : tp || "未填写产品线",
     points: pts.length ? pts.slice(0, 2).join("；") : p.moq ? `MOQ ${p.moq}` : "暂无卖点摘要",
   };
 }
@@ -141,7 +150,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
   const [draft, setDraft] = useState<Partial<Profile>>(emptyProfileDraft());
   const [keywordsText, setKeywordsText] = useState("");
 
-  // 抽屉内 AI 对话式 Skill 状态
+  // 抽屉内 AI 对话引导状态
   const [aiSessionId, setAiSessionId] = useState<string | null>(null);
   const [aiMessages, setAiMessages] = useState<ProfileChatMessage[]>([]);
   const [aiInput, setAiInput] = useState("");
@@ -167,7 +176,6 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
     reload().catch((err: Error) => setError(err.message));
   }, [ctx.profileEpoch]);
 
-  // 支持 URL ?create=1 自动打开新增客户画像抽屉
   useEffect(() => {
     if (searchParams.get("create") === "1") {
       openCreateDrawer();
@@ -181,6 +189,16 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [aiMessages.length]);
 
+  // 统计同一归一化目标产品关联的画像数，用于标识跨国自动合并分组
+  const productGroupCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of profiles) {
+      const key = (item.normalized_target_product || "").trim();
+      if (key) counts[key] = (counts[key] || 0) + 1;
+    }
+    return counts;
+  }, [profiles]);
+
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return profiles;
@@ -188,7 +206,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
       const kw = extractProfileKeywords(item).join(" ");
       const mk = summarizeCountries(item).join(" ");
       const prod = summarizeProductsAndPoints(item);
-      const blob = `${item.name} ${item.company_name || ""} ${item.positioning || ""} ${prod.products} ${prod.points} ${mk} ${kw}`.toLowerCase();
+      const blob = `${item.name} ${item.target_product || ""} ${item.company_name || ""} ${item.positioning || ""} ${prod.products} ${prod.points} ${mk} ${kw}`.toLowerCase();
       return blob.includes(q);
     });
   }, [profiles, searchQuery]);
@@ -219,7 +237,6 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
     setAiExtracted([]);
     setAiPct(0);
     setAiCollapsed(false);
-    // 初始化首条引导语
     setAiBusy(true);
     api
       .profileAiChat({
@@ -237,7 +254,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
           {
             role: "assistant",
             content:
-              "您好！请直接用中文描述您的主打出口产品、目标国家、优势卖点或买家类型（例如：我们主营不锈钢保温杯，有 FDA/LFGB 认证，主要开发美国和德国批发商），我会帮您自动整理并一键回填表单。",
+              "您好！请直接用中文描述您的目标产品、目标国家、优势卖点或买家类型（例如：我们主营太阳能逆变器 Solar Inverter，有 CE/UL 认证，主要开发美国和德国进口商），我会帮您自动整理并一键回填表单。",
           },
         ]);
       })
@@ -324,14 +341,22 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
 
   function applyAiResultToForm() {
     if (!aiDraftResult) return;
+    const nextProductLines =
+      aiDraftResult.product_lines && aiDraftResult.product_lines.length > 0
+        ? aiDraftResult.product_lines
+        : draft.product_lines || [];
+    const inferredTargetProduct =
+      (aiDraftResult.target_product || "").trim() ||
+      (nextProductLines[0]?.name || "").trim() ||
+      (nextProductLines[0]?.zh || "").trim() ||
+      (draft.target_product || "").trim();
+
     const merged: Partial<Profile> = {
       ...draft,
       name: draft.name?.trim() ? draft.name : aiDraftResult.name || "",
+      target_product: inferredTargetProduct,
       positioning: aiDraftResult.positioning || draft.positioning || "",
-      product_lines:
-        aiDraftResult.product_lines && aiDraftResult.product_lines.length > 0
-          ? aiDraftResult.product_lines
-          : draft.product_lines || [],
+      product_lines: nextProductLines,
       selling_points:
         aiDraftResult.selling_points && aiDraftResult.selling_points.length > 0
           ? aiDraftResult.selling_points
@@ -358,7 +383,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
     };
     setDraft(merged);
     setKeywordsText(formatKeywordsTextarea(merged.keywords));
-    setOk("已将 AI 生成的画像要素一键填入下方表单，请核对后点击「保存客户画像」。");
+    setOk("已将 AI 生成的目标产品与画像要素一键回填至下方表单，请核对后点击「保存客户画像」。");
   }
 
   async function saveDrawerProfile() {
@@ -366,22 +391,28 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
     setError("");
     setOk("");
     try {
+      const cleanProductLines = (draft.product_lines || []).filter(
+        (l) => (l.name || "").trim() || (l.zh || "").trim(),
+      );
+      const resolvedTargetProduct =
+        (draft.target_product || "").trim() ||
+        (cleanProductLines[0]?.name || "").trim() ||
+        (cleanProductLines[0]?.zh || "").trim();
+
       const fallbackBucket =
-        draft.product_lines?.[0]?.name ||
-        draft.product_lines?.[0]?.zh ||
+        resolvedTargetProduct ||
         draft.name?.trim() ||
         "Core Keywords";
       const parsedKw = parseKeywordsTextarea(keywordsText, fallbackBucket);
       const payload: Partial<Profile> = {
         name: (draft.name || "").trim(),
+        target_product: resolvedTargetProduct,
         company_name: (draft.company_name || "").trim(),
         website: (draft.website || "").trim(),
         marketplace_url: (draft.marketplace_url || "").trim(),
         location: (draft.location || "").trim(),
         positioning: (draft.positioning || "").trim(),
-        product_lines: (draft.product_lines || []).filter(
-          (l) => (l.name || "").trim() || (l.zh || "").trim(),
-        ),
+        product_lines: cleanProductLines,
         selling_points: (draft.selling_points || []).filter((pt) => (pt.text || "").trim()),
         certifications: (draft.certifications || []).filter((c) => (c.name || "").trim()),
         moq: (draft.moq || "").trim(),
@@ -454,7 +485,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
           <div>
             <h2>客户画像</h2>
             <p>
-              统一管理目标产品卖点、目标国家与搜索关键词。每个客户画像自动汇总关联客户线索数，支持一键找客户或跳转客户管理筛选。
+              统一管理目标产品、卖点、目标国家与搜索关键词。目标产品一致时，不同国家的多次搜索结果将自动合并。
             </p>
           </div>
           <div className="btn-row">
@@ -464,6 +495,26 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
           </div>
         </div>
       ) : null}
+
+      {/* 跨国家同目标产品自动合并规则清晰提示 */}
+      <div
+        className="soft-hint"
+        style={{
+          borderColor: "#91caff",
+          background: "#f0f7ff",
+          color: "#1f2329",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <div>
+          <strong style={{ color: "var(--brand)" }}>跨国合并规则：</strong>
+          目标产品一致时，不同国家的多次搜索结果将自动合并（自动忽略大小写、连字符与英文单复数差异，在线索池与客户管理中按域名/邮箱非破坏性去重聚合）。
+        </div>
+      </div>
 
       {error ? <div className="error">{error}</div> : null}
       {ok ? <div className="success">{ok}</div> : null}
@@ -475,15 +526,15 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
               + 新增客户画像
             </button>
             <input
-              style={{ minWidth: 240 }}
+              style={{ minWidth: 260 }}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="按画像名称、产品、国家或关键词过滤…"
+              placeholder="按画像名称、目标产品、国家或关键词过滤…"
             />
           </div>
           <div className="ecs-toolbar-right">
             <span className="muted" style={{ fontSize: 12 }}>
-              共 {filteredProfiles.length} 个客户画像（按最近更新排序）
+              共 {filteredProfiles.length} 个客户画像
             </span>
             <button type="button" onClick={() => reload().catch((e: Error) => setError(e.message))}>
               刷新
@@ -510,7 +561,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                   <td colSpan={7} style={{ textAlign: "center", padding: "36px 16px" }}>
                     <div className="muted" style={{ marginBottom: 10 }}>
                       {profiles.length === 0
-                        ? "暂未创建客户画像。点击「新增客户画像」，可由 AI 对话 1 分钟引导生成。"
+                        ? "暂未创建客户画像。点击「新增客户画像」，可由右侧抽屉 AI 对话 1 分钟引导生成。"
                         : "没有符合过滤条件的客户画像。"}
                     </div>
                     {profiles.length === 0 ? (
@@ -528,6 +579,8 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                   const linkedCount = profileLinkedCount(item);
                   const isExpanded = expandedRowId === item.id;
                   const isDefault = currentId === item.id;
+                  const normKey = (item.normalized_target_product || "").trim();
+                  const sharedProductCount = normKey ? productGroupCounts[normKey] || 0 : 0;
                   return (
                     <tr key={item.id}>
                       <td style={{ minWidth: 180 }}>
@@ -551,8 +604,21 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                         </div>
                       </td>
 
-                      <td style={{ minWidth: 200, maxWidth: 260 }}>
-                        <div style={{ fontWeight: 500 }}>{summary.products}</div>
+                      <td style={{ minWidth: 210, maxWidth: 280 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong style={{ fontWeight: 600 }}>
+                            {summary.targetProduct || summary.products}
+                          </strong>
+                          {sharedProductCount > 1 ? (
+                            <span
+                              className="dedup-tag dedup-enriched"
+                              style={{ margin: 0 }}
+                              title="多个客户画像共享同一目标产品，跨国家搜索结果将自动合并"
+                            >
+                              同产品跨国合并({sharedProductCount})
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
                           {summary.points}
                         </div>
@@ -637,9 +703,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                           <button
                             type="button"
                             className="ecs-op-link"
-                            onClick={() =>
-                              setExpandedRowId(isExpanded ? null : item.id)
-                            }
+                            onClick={() => setExpandedRowId(isExpanded ? null : item.id)}
                           >
                             {isExpanded ? "收起详情" : "详情"}
                           </button>
@@ -678,16 +742,15 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                             }}
                           >
                             <div>
-                              <strong>定位：</strong>
-                              {item.positioning || "—"}　<strong>MOQ：</strong>
-                              {item.moq || "—"}　<strong>交期：</strong>
-                              {item.lead_time || "—"}
+                              <strong>目标产品：</strong>
+                              {item.target_product || "—"}　<strong>定位：</strong>
+                              {item.positioning || "—"}
                             </div>
                             <div style={{ marginTop: 4 }}>
-                              <strong>认证：</strong>
-                              {(item.certifications || []).map((c) => c.name).join("、") || "—"}　
-                              <strong>排除词：</strong>
-                              {(item.exclusion_rules?.keywords || []).join(", ") || "—"}
+                              <strong>MOQ：</strong>
+                              {item.moq || "—"}　<strong>交期：</strong>
+                              {item.lead_time || "—"}　<strong>认证：</strong>
+                              {(item.certifications || []).map((c) => c.name).join("、") || "—"}
                             </div>
                             <div style={{ marginTop: 4 }}>
                               <strong>关联统计：</strong>
@@ -724,14 +787,11 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
               即将删除客户画像 <strong>「{profileTitle(confirmDeleteProfile)}」</strong>。
             </p>
             <p className="muted" style={{ lineHeight: 1.6 }}>
-              当前该画像关联了 <strong>{profileLinkedCount(confirmDeleteProfile)}</strong> 家客户/线索。删除后不会删除已入库的客户数据，仅解除与该画像的绑定关系。
+              当前该画像关联了 <strong>{profileLinkedCount(confirmDeleteProfile)}</strong>{" "}
+              家客户/线索。删除后不会删除已入库的客户数据，仅解除与该画像的绑定关系。
             </p>
             <div className="btn-row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setConfirmDeleteProfile(null)}
-              >
+              <button type="button" disabled={busy} onClick={() => setConfirmDeleteProfile(null)}>
                 取消
               </button>
               <button
@@ -815,6 +875,12 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                         <p style={{ fontWeight: 600 }}>{profileTitle(draft as Profile)}</p>
                       </div>
                       <div>
+                        <span className="muted">目标产品（跨国合并标识）</span>
+                        <p style={{ fontWeight: 600 }}>
+                          {draft.target_product || "未单独指定（默认取首条产品线）"}
+                        </p>
+                      </div>
+                      <div>
                         <span className="muted">关联客户与线索</span>
                         <p>
                           <button
@@ -832,12 +898,6 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                         </p>
                       </div>
                       <div>
-                        <span className="muted">对外署名公司 / 官网</span>
-                        <p>
-                          {draft.company_name || "未填公司名"} · {draft.website || "未填官网"}
-                        </p>
-                      </div>
-                      <div>
                         <span className="muted">MOQ / 交期 / 贸易术语</span>
                         <p>
                           MOQ {draft.moq || "—"} · 交期 {draft.lead_time || "—"} ·{" "}
@@ -846,8 +906,11 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                       </div>
                     </div>
                     <div style={{ marginTop: 8 }}>
-                      <span className="muted">定位说明</span>
-                      <p>{draft.positioning || "—"}</p>
+                      <span className="muted">对外署名公司 / 定位</span>
+                      <p>
+                        {draft.company_name || "未填公司名"} · {draft.website || "未填官网"} ·{" "}
+                        {draft.positioning || "—"}
+                      </p>
                     </div>
                   </div>
 
@@ -899,13 +962,13 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                 </div>
               ) : (
                 <>
-                  {/* 抽屉内嵌：AI 帮我生成/优化客户画像 对话式 Skill */}
+                  {/* 抽屉内嵌：AI 对话引导并支持一键回填表单字段（含 target_product） */}
                   <div className="ai-skill-panel">
                     <div className="ai-skill-head">
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <Icon name="sparkles" />
                         <strong style={{ color: "var(--brand)" }}>
-                          AI 帮我生成 / 优化客户画像
+                          AI 对话引导生成 / 优化客户画像
                         </strong>
                         <span className="tag" style={{ margin: 0 }}>
                           完成度 {aiPct}%
@@ -918,7 +981,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                             className="primary"
                             onClick={applyAiResultToForm}
                           >
-                            一键把 AI 结果填入表单
+                            一键回填表单字段
                           </button>
                         ) : null}
                         <button
@@ -942,10 +1005,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                       <>
                         <div className="ai-chat-messages">
                           {aiMessages.map((m, idx) => (
-                            <div
-                              key={idx}
-                              className={`ai-chat-bubble ${m.role}`}
-                            >
+                            <div key={idx} className={`ai-chat-bubble ${m.role}`}>
                               {m.content}
                             </div>
                           ))}
@@ -976,7 +1036,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                                 sendAiChat();
                               }
                             }}
-                            placeholder="直接用外贸大白话回复，如：主营户外太阳能灯，有CE/ROHS认证，开发美国德国进口商与连锁零售…"
+                            placeholder="直接用大白话输入主营产品、认证与开发市场，AI 自动提取目标产品与搜索词…"
                           />
                           <button
                             type="button"
@@ -992,7 +1052,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                               className="primary"
                               onClick={applyAiResultToForm}
                             >
-                              一键填入表单
+                              一键回填
                             </button>
                           ) : null}
                         </div>
@@ -1002,18 +1062,26 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
 
                   {/* 结构化客户画像表单 */}
                   <div className="card">
-                    <h3>基本信息与目标市场</h3>
+                    <h3>核心目标产品与目标市场</h3>
                     <div className="grid-2">
+                      <label className="field">
+                        <span>目标产品（target_product · 跨国搜索合并主键）</span>
+                        <input
+                          value={draft.target_product || ""}
+                          onChange={(e) => patch("target_product", e.target.value)}
+                          placeholder="例如：Solar Inverter 或 户外太阳能灯"
+                        />
+                      </label>
                       <label className="field">
                         <span>客户画像名称（留空则按产品+国家自动命名）</span>
                         <input
                           value={draft.name || ""}
                           onChange={(e) => patch("name", e.target.value)}
-                          placeholder="留空自动生成，如：户外太阳能灯-美国-1228"
+                          placeholder="留空自动生成，如：Solar Inverter-美国"
                         />
                       </label>
                       <label className="field">
-                        <span>目标国家 / 地区（支持多选）</span>
+                        <span>目标国家 / 地区（内置搜索，支持多选）</span>
                         <MultiSelectDropdown
                           options={countryOptions}
                           selected={selectedDraftCountries}
@@ -1027,6 +1095,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                             )
                           }
                           placeholder="选择重点开发的目标国家"
+                          searchPlaceholder="输入中英文搜索国家…"
                           selectAllLabel="全选"
                         />
                       </label>
@@ -1046,19 +1115,34 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                           placeholder="Importer, Wholesale Distributor, Retail Chain"
                         />
                       </label>
-                      <label className="field">
-                        <span>一句话定位说明（选填）</span>
-                        <input
-                          value={draft.positioning || ""}
-                          onChange={(e) => patch("positioning", e.target.value)}
-                          placeholder="例如：面向欧美中高端连锁商超的 OEM/ODM 供应商"
-                        />
-                      </label>
                     </div>
+
+                    <div
+                      className="soft-hint"
+                      style={{
+                        marginTop: 10,
+                        marginBottom: 10,
+                        borderColor: "#91caff",
+                        background: "#f5f9ff",
+                        fontSize: 12,
+                      }}
+                    >
+                      提示：<strong>目标产品一致时，不同国家的多次搜索结果将自动合并</strong>
+                      （例如分别创建美国、德国两套画像且目标产品均填 <code>Solar Inverter</code>，系统将自动合并跨国买家线索）。
+                    </div>
+
+                    <label className="field">
+                      <span>一句话定位说明（选填）</span>
+                      <input
+                        value={draft.positioning || ""}
+                        onChange={(e) => patch("positioning", e.target.value)}
+                        placeholder="例如：面向欧美中高端连锁商超的 OEM/ODM 供应商"
+                      />
+                    </label>
                   </div>
 
                   <div className="card">
-                    <h3>主打产品、卖点与搜索关键词</h3>
+                    <h3>产品线明细、卖点与英文搜索词</h3>
                     <div style={{ marginBottom: 12 }}>
                       <div
                         style={{
@@ -1068,7 +1152,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                           marginBottom: 6,
                         }}
                       >
-                        <strong style={{ fontSize: 12, color: "#4e5969" }}>核心产品线</strong>
+                        <strong style={{ fontSize: 12, color: "#4e5969" }}>细分产品线</strong>
                         <button
                           type="button"
                           onClick={() =>
@@ -1083,7 +1167,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                       </div>
                       {(draft.product_lines || []).length === 0 ? (
                         <p className="muted" style={{ margin: "4px 0 8px" }}>
-                          可点击右上角「+ 添加产品」，或在上方 AI 对话中输入主营产品一键填入。
+                          可点击右上角「+ 添加产品」，或在上方 AI 对话中输入主营产品一键回填。
                         </p>
                       ) : (
                         (draft.product_lines || []).map((line, idx) => (
@@ -1336,7 +1420,7 @@ export default function ProfilesPage({ embedded = false, onUseProfile }: Props) 
                 <span className="muted" style={{ fontSize: 12 }}>
                   {drawerMode === "copy"
                     ? "保存后将创建一条全新客户画像，不影响原画像及其关联线索。"
-                    : "名称留空时系统将根据核心产品与目标国家自动命名。"}
+                    : "目标产品一致时，不同国家的多次搜索结果将自动合并。"}
                 </span>
                 <div className="btn-row">
                   <button type="button" disabled={busy} onClick={closeDrawer}>
