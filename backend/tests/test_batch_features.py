@@ -6,7 +6,9 @@ import csv
 import io
 import os
 import stat
+import tempfile
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -136,13 +138,36 @@ def test_step_without_leads_is_explicit_error(client, offline):
     assert res.status_code == 400 and "线索" in res.json()["detail"]
 
 
-def test_google_maps_pending_never_creates_leads(client, offline):
-    for path in ("/api/v1/pipeline/run", "/api/v1/pipeline/step/collect"):
-        res = client.post(path, json={"channel": "google_maps", "keywords": "pool"})
-        assert res.status_code == 400 and "serper_api_key" in res.json()["detail"]
-    assert _leads(client) == [] and offline == []
+def test_google_maps_pending_never_creates_leads(client, offline, monkeypatch):
+    from app.services.pipeline import search
+
+    osm_calls: list[str] = []
+
+    def fake_osm(query: str, country: str = "", limit: int = 10, timeout: float = 15.0, **kwargs):
+        osm_calls.append(query)
+        return [
+            {
+                "company_name": "OSM Fallback Pool Co",
+                "website": "https://osm-fallback.example.test/",
+                "domain": "osm-fallback.example.test",
+                "acquisition_channel": "osm_overpass",
+                "source_type": "osm_overpass",
+                "source_name": "OpenStreetMap Overpass",
+            }
+        ]
+
+    monkeypatch.setattr(search, "search_osm_overpass", fake_osm)
+    monkeypatch.setattr(runner, "search_google_maps_routed", search.search_google_maps_routed)
     channels = {c["key"]: c for c in client.get("/api/v1/pipeline/channels").json()["items"]}
-    assert channels["google_maps"]["status"] == "pending"
+    assert channels["google_maps"]["status"] == "live"
+    assert "OpenStreetMap" in channels["google_maps"]["note"]
+    res = client.post("/api/v1/pipeline/step/collect", json={"channel": "google_maps", "keywords": "pool"})
+    assert res.status_code == 200, res.text
+    assert osm_calls
+    leads = _leads(client)
+    assert leads
+    assert leads[0]["acquisition_channel"] == "google_maps"
+    assert "OpenStreetMap" in str(leads[0].get("source_note") or leads[0].get("source_name") or "")
     assert channels["web_search"]["status"] == "live" and "DuckDuckGo" in channels["web_search"]["note"]
 
 
@@ -255,6 +280,7 @@ def home(tmp_path, monkeypatch):
     lc.reset_shell_cache()
     orig = lc._fallback_dirs
     monkeypatch.setattr(lc, "_fallback_dirs", lambda: [d for d in orig() if d.startswith(str(h))])
+    monkeypatch.setattr(lc, "_app_roots", lambda: [str(h / "Applications")])
     return h
 
 
@@ -452,14 +478,16 @@ def test_mf2_discovery_blocks_generic_interpreters_and_tmp_symlinks(home, tmp_pa
         assert discovered["grok"]["found"] is False and discovered["grok"]["status"] == "untrusted"
 
     # 2. /tmp 下符号链接指向可信目录真实 CLI：绝不返回 /tmp 原路径，也不把 /tmp 目录拼进 PATH
+    # pytest tmp_path 在 macOS 上位于 /var/folders，不一定落在 /tmp；这里显式放到 /tmp 以覆盖禁止根。
     trusted_only = tmp_path / "trusted_isolated"
     real_grok = make_exec(trusted_only / "grok", 'if [ "$1" = "--version" ]; then echo "grok 2.0"; exit 0; fi\necho OK\n')
     monkeypatch.setenv("HAIYU_TEST_CLI_TRUSTED_DIRS", str(trusted_only))
 
-    evil_tmp_dir = tmp_path / "evil_tmp_links"
+    evil_root = Path(tempfile.mkdtemp(prefix="haiyu-mf2-", dir="/tmp"))
+    evil_tmp_dir = evil_root / "evil_tmp_links"
     evil_tmp_dir.mkdir()
     (evil_tmp_dir / "grok").symlink_to(real_grok)
-    evil_dir_link = tmp_path / "evil_dir_symlink"
+    evil_dir_link = evil_root / "evil_dir_symlink"
     evil_dir_link.symlink_to(trusted_only)
 
     monkeypatch.setenv("PATH", f"{evil_tmp_dir}:{evil_dir_link}:/usr/bin:/bin")

@@ -129,16 +129,7 @@ export default function OverviewPage() {
   );
 
   const cleanedReadyLeadsCount = useMemo(
-    () =>
-      leads.filter(
-        (l) =>
-          l.tier === "A" ||
-          l.tier === "B" ||
-          l.tier === "C" ||
-          l.status === "approved" ||
-          l.pipeline_status === "researched" ||
-          l.pipeline_status === "cleaned",
-      ).length,
+    () => leads.filter((l) => String(l.lifecycle_status || "raw") === "ready").length,
     [leads],
   );
 
@@ -167,7 +158,7 @@ export default function OverviewPage() {
         moduleLabel: "客户线索池",
         count: leads.length,
         pct: Math.min(100, Math.round((leads.length / base) * 100)),
-        to: "/leads?tab=all&lifecycle_status=raw",
+        to: "/leads?tab=all",
         hint: "全部多源搜集与去重线索",
       },
       {
@@ -320,7 +311,7 @@ export default function OverviewPage() {
                   submitQuickSearch();
                 }
               }}
-              placeholder="输入海外目标产品或买家英文搜索词（如 solar inverter importer），回车直达找客户…"
+              placeholder="输入海外目标产品或买家英文搜索词（如 solar inverter importer），回车前往找客户页搜集线索…"
             />
           </div>
           <button
@@ -331,6 +322,9 @@ export default function OverviewPage() {
           >
             开始找客户
           </button>
+        </div>
+        <div className="overview-search-helper">
+          仅搜集线索并写入线索池，不会自动清洗，也不会生成开发信。
         </div>
 
         {/* 快捷搜索模板标签 */}

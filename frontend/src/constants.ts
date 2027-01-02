@@ -57,6 +57,18 @@ export const COUNTRY_CITIES_MAP: Record<string, string[]> = {
   "South Africa": ["Johannesburg", "Cape Town", "Durban"],
 };
 
+export const DEFAULT_LIMIT_PER_KEYWORD = 20;
+export const MIN_LIMIT_PER_KEYWORD = 1;
+export const MAX_LIMIT_PER_KEYWORD = 50;
+export const GRID_SUBQUERY_CAP_PER_CITY = 4;
+export const GOSOM_TRUSTED_DIRECTORY_HINT =
+  "~/.local/bin/google-maps-scraper 或 ~/go/bin/google-maps-scraper";
+
+export function clampLimitPerKeyword(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_LIMIT_PER_KEYWORD;
+  return Math.min(MAX_LIMIT_PER_KEYWORD, Math.max(MIN_LIMIT_PER_KEYWORD, Math.round(value)));
+}
+
 export const MAJOR_GRID_CITIES = new Set([
   "los angeles",
   "new york",
@@ -199,6 +211,12 @@ export function profileLinkedCount(profile?: Partial<Profile> | null): number {
 /** 过滤可在找客户批量搜索下拉中勾选的数据源（排除纯独立客户名录导入通道 customer_import） */
 export function filterSearchableChannels(items: PluggableChannel[]): PluggableChannel[] {
   return items.filter((ch) => ch.id !== "customer_import");
+}
+
+export function isChannelSelectable(ch: PluggableChannel): boolean {
+  if (ch.enabled === false) return false;
+  if (ch.placeholder || ch.ui_status === "placeholder") return false;
+  return ch.status === "ready";
 }
 
 export function formatDateTimeShort(iso?: string | null): string {

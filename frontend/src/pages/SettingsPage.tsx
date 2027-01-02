@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import CollapsibleSection from "../components/CollapsibleSection";
+import { GOSOM_TRUSTED_DIRECTORY_HINT } from "../constants";
 import type {
   GoogleMapsConfig,
   LocalCliScan,
@@ -660,18 +661,27 @@ export default function SettingsPage() {
               </div>
 
               {/* 本机 gosom */}
-              <div className="card" style={{ marginBottom: 0, padding: 12 }}>
+              <div className="card gosom-status-block" style={{ marginBottom: 0, padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
                   <strong style={{ fontSize: 13 }}>本机 gosom 采集器</strong>
                   <span
-                    className={`tag ${gosomQuota?.configured ? "ok" : "warn"}`}
+                    className={`tag ${
+                      gmaps?.gosom?.ready || gosomQuota?.configured ? "ok" : "warn"
+                    }`}
                     style={{ margin: 0 }}
                   >
-                    {gosomQuota?.configured ? "已就绪" : "未检测到"}
+                    {gmaps?.gosom?.ready || gosomQuota?.configured ? "已就绪" : "未就绪"}
                   </span>
                 </div>
                 <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
-                  本机免 Key 离线 Maps CLI（已累计调用 {gosomQuota?.total_used ?? 0} 次）
+                  免费 Google Maps 首选本机 gosom（已累计调用 {gosomQuota?.total_used ?? 0} 次）
+                </div>
+                <div className="muted" style={{ fontSize: 12, marginBottom: 6, lineHeight: 1.5 }}>
+                  受信目录：{gmaps?.gosom?.path_label || GOSOM_TRUSTED_DIRECTORY_HINT}
+                </div>
+                <div className="muted" style={{ fontSize: 12, marginBottom: 6, lineHeight: 1.5 }}>
+                  {gmaps?.gosom?.install_hint ||
+                    "未检测到时，可将开源 google-maps-scraper 放到受信目录，或在下方填写本机路径。"}
                 </div>
                 <input
                   value={gosomCliPath}

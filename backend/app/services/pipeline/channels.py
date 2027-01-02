@@ -182,7 +182,7 @@ CHANNEL_LABELS: dict[str, str] = {
     "unknown": "未知来源",
 }
 
-GOOGLE_MAPS_PENDING = "Google Maps 渠道需先在设置中配置 serper_api_key"
+GOOGLE_MAPS_PENDING = "Google Maps 渠道暂无可用数据源（gosom / 付费 Key / OSM 兜底均不可用）"
 GOOGLE_SEARCH_NEEDS_KEY = "Google 搜索渠道需先在设置中配置 serper_api_key"
 
 _ALIASES: dict[str, str] = {
@@ -241,9 +241,8 @@ def _serper_configured() -> bool:
 
 
 def _gmaps_configured() -> bool:
-    from .search import resolve_google_maps_candidate_order
-
-    return bool(resolve_google_maps_candidate_order(include_osm_free=False))
+    # gosom / paid Maps providers, or OSM Overpass as the always-available free fallback.
+    return True
 
 
 def _rpa_channels_enabled() -> bool:
@@ -282,10 +281,15 @@ def serialize_pluggable_channel(
     elif spec.key_provider == "serper":
         if spec.id == "google_maps":
             configured = bool(serper_ready or _gmaps_configured())
+            hint = (
+                spec.config_hint_ready
+                if serper_ready
+                else "未配置付费 Key 时，将按优先级使用 gosom；若均不可用则回退 OpenStreetMap 免费检索。"
+            )
         else:
             configured = bool(serper_ready)
+            hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
         status = "ready" if configured else "needs_config"
-        hint = spec.config_hint_ready if configured else spec.config_hint_unconfigured
     elif spec.key_provider == "rpa_maps":
         configured = bool((rpa_runtime or {}).get("google_maps_rpa_ready"))
         status = "ready" if configured else "needs_install"
@@ -303,6 +307,10 @@ def serialize_pluggable_channel(
 
     is_rpa_channel = spec.key_provider in {"rpa_maps", "rpa_search"}
     rpa_enabled = _rpa_channels_enabled() if is_rpa_channel else True
+    if is_rpa_channel and not rpa_enabled:
+        # Runtime may be installed, but a disabled RPA channel must not report ready.
+        status = "pending" if status == "ready" else status
+        hint = "RPA 渠道默认禁用。请先在设置中启用 rpa_channels_enabled 后再使用。"
 
     payload: dict[str, Any] = {
         "id": spec.id,
@@ -325,6 +333,10 @@ def serialize_pluggable_channel(
         payload["ui_status"] = "placeholder" if not rpa_enabled else status
     if install_guide is not None:
         payload["install_guide"] = install_guide
+    if spec.id == "google_maps":
+        from .rpa import get_gosom_status
+
+        payload["gosom"] = get_gosom_status()
     return payload
 
 
@@ -385,9 +397,22 @@ def list_channels() -> list[dict[str, Any]]:
             "key": "google_maps",
             "label": "Google Maps",
             "status": "live" if gmaps_ready else "pending",
-            "note": "已配置 Google Maps 数据源，可按优先级路由检索" if gmaps_ready else GOOGLE_MAPS_PENDING,
+            "note": (
+                "已配置 Google Maps 数据源，可按优先级路由检索"
+                if serper_ready
+                else "无 Key / 无 gosom 时回退 OpenStreetMap 免费检索"
+            )
+            if gmaps_ready
+            else GOOGLE_MAPS_PENDING,
+            "gosom": gosom_status_block(),
         },
     ]
+
+
+def gosom_status_block() -> dict[str, Any]:
+    from .rpa import get_gosom_status
+
+    return get_gosom_status()
 
 
 def validate_pipeline_channel(channel: str | None) -> str | None:
@@ -411,11 +436,15 @@ def validate_pipeline_channel(channel: str | None) -> str | None:
             raise ChannelConfigError(GOOGLE_MAPS_PENDING)
         return "google_maps"
     if canonical == "google_maps_rpa":
+        if not _rpa_channels_enabled():
+            raise ChannelConfigError("Google Maps RPA 渠道默认禁用，请先在设置中启用 RPA 渠道")
         runtime = detect_rpa_runtime()
         if not runtime["google_maps_rpa_ready"]:
             raise RpaNotInstalledError("google_maps_rpa", build_rpa_install_guide("google_maps_rpa"))
         return "google_maps_rpa"
     if canonical == "google_search_rpa":
+        if not _rpa_channels_enabled():
+            raise ChannelConfigError("Google 搜索 RPA 渠道默认禁用，请先在设置中启用 RPA 渠道")
         runtime = detect_rpa_runtime()
         if not runtime["google_search_rpa_ready"]:
             raise RpaNotInstalledError("google_search_rpa", build_rpa_install_guide("google_search_rpa"))

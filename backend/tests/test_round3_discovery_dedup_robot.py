@@ -38,6 +38,7 @@ def _make_exec(path: Path, body: str) -> Path:
 def test_rpa_not_installed_returns_structured_install_guide_without_500_or_fake_data(client, monkeypatch):
     monkeypatch.setattr(rpa, "_playwright_available", lambda: False)
     monkeypatch.setattr(rpa, "_discover_gmaps_scraper_cli", lambda configured_path="": "")
+    assert client.put("/api/v1/settings", json={"rpa_channels_enabled": True}).status_code == 200
 
     channels = {c["id"]: c for c in client.get("/api/v1/channels").json()["items"]}
     assert channels["google_maps_rpa"]["requires_api_key"] is False
@@ -53,6 +54,24 @@ def test_rpa_not_installed_returns_structured_install_guide_without_500_or_fake_
         assert detail["code"] == "rpa_not_installed"
         assert "pip install playwright && playwright install chromium" in detail["pip_command"]
 
+    assert client.get("/api/v1/leads", params={"run_id": "all"}).json()["items"] == []
+
+
+def test_rpa_disabled_blocks_collect_even_when_runtime_ready(client, monkeypatch):
+    monkeypatch.setattr(rpa, "_playwright_available", lambda: True)
+    monkeypatch.setattr(
+        runner,
+        "search_google_maps_rpa",
+        lambda q, limit=8: (_ for _ in ()).throw(AssertionError("RPA 禁用时不得真正抓取")),
+    )
+    channels = {c["id"]: c for c in client.get("/api/v1/channels").json()["items"]}
+    assert channels["google_maps_rpa"]["enabled"] is False
+    assert channels["google_maps_rpa"]["status"] != "ready"
+    assert channels["google_maps_rpa"]["ui_status"] == "placeholder"
+    for ch in ("google_maps_rpa", "google_search_rpa"):
+        res = client.post("/api/v1/pipeline/step/collect", json={"channel": ch, "keywords": "pool distributor"})
+        assert res.status_code == 400, res.text
+        assert "启用" in str(res.json()["detail"])
     assert client.get("/api/v1/leads", params={"run_id": "all"}).json()["items"] == []
 
 
@@ -96,7 +115,7 @@ cat <<'EOF' > "$OUT"
 EOF
 ''',
     )
-    save_ok = client.put("/api/v1/settings", json={"gmaps_scraper_cli_path": str(cli_bin)})
+    save_ok = client.put("/api/v1/settings", json={"gmaps_scraper_cli_path": str(cli_bin), "rpa_channels_enabled": True})
     assert save_ok.status_code == 200
 
     res = client.post(
@@ -119,6 +138,7 @@ EOF
 
 
 def test_rpa_captcha_triggers_needs_human_intervention_and_robot_red_light(client, monkeypatch):
+    assert client.put("/api/v1/settings", json={"rpa_channels_enabled": True}).status_code == 200
     monkeypatch.setattr(rpa, "_playwright_available", lambda: True)
     monkeypatch.setattr(
         runner,
@@ -181,6 +201,7 @@ def test_multi_channel_multi_country_with_osm_overpass_customs_progress_and_late
     client.post(
         "/api/v1/crm/import/customs",
         json={
+            "target": "crm",
             "rows": [
                 {
                     "buyer_name": "EuroPool Handel GmbH",
@@ -723,7 +744,7 @@ def test_mf1_robot_start_channel_whitelist_type_safety_and_dirty_state_rollback(
     assert ddg_calls == []
 
     # 2) 待接入/未配 Key/解耦导入/未知渠道调用 robot/start 必须返回 400，绝不冒充发起 DuckDuckGo，且状态保持 idle
-    for bad_ch in ("linkedin_search", "b2b_directory", "customer_import", "google_search", "google_maps", "unknown_xyz"):
+    for bad_ch in ("linkedin_search", "b2b_directory", "customer_import", "google_search", "unknown_xyz"):
         r = client.post(
             "/api/v1/robot/start",
             json={"channels": [bad_ch], "keywords": ["pool"], "execute_now": True},
@@ -733,6 +754,7 @@ def test_mf1_robot_start_channel_whitelist_type_safety_and_dirty_state_rollback(
         assert client.get("/api/v1/robot/status").json()["status"] == "idle"
 
     # 3) 未安装 RPA 渠道返回 400 且保留结构化 install_guide 字典，状态保持 idle
+    assert client.put("/api/v1/settings", json={"rpa_channels_enabled": True}).status_code == 200
     r_rpa = client.post(
         "/api/v1/robot/start",
         json={"channels": ["google_maps_rpa"], "keywords": ["pool"], "execute_now": True},
@@ -868,6 +890,7 @@ def test_mf4_daily_report_does_not_double_count_enriched_or_multi_source_custome
         "/api/v1/crm/import/customs",
         json={
             "profile_id": pid,
+            "target": "crm",
             "rows": [
                 {
                     "buyer_name": "Nordic Leisure Supply GmbH",
@@ -909,6 +932,7 @@ def test_mf4_daily_report_does_not_double_count_enriched_or_multi_source_custome
         "/api/v1/crm/import/customs",
         json={
             "profile_id": pid,
+            "target": "crm",
             "rows": [
                 {
                     "buyer_name": "Pacific Decking Pty Ltd",
@@ -923,6 +947,7 @@ def test_mf4_daily_report_does_not_double_count_enriched_or_multi_source_custome
         "/api/v1/crm/import/customers",
         json={
             "profile_id": pid,
+            "target": "crm",
             "source_channel": "yellowpages",
             "rows": [
                 {

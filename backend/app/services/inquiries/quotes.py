@@ -8,11 +8,10 @@ import io
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ..export import safe_cell
 from ..pipeline.outreach import conflict_hits
 from ..pipeline.profile_terms import signature_lines
 from .settings import product_name_from_profile
-
-CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def build_quote_and_reply(
@@ -142,10 +141,7 @@ def render_quote_html(quote: dict[str, Any], *, banner: str | None = None) -> st
 
 
 def csv_safe_cell(value: Any) -> str:
-    text = "" if value is None else str(value)
-    if text.startswith(CSV_FORMULA_PREFIXES):
-        return "'" + text
-    return text
+    return safe_cell(value)
 
 
 def quote_csv(quote: dict[str, Any], *, banner: str | None = None) -> str:

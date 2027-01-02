@@ -7,6 +7,7 @@ import {
   extractProfileCountries,
   extractProfileKeywords,
   filterSearchableChannels,
+  isChannelSelectable,
 } from "../constants";
 import { AI_AUTO_MODE_LABEL } from "../nav";
 import { profileTitle } from "../profileLabel";
@@ -160,15 +161,17 @@ export default function RobotDrawer({
         shortLabel: channelShortLabel(ch.id),
         description: ch.config_hint,
         badgeText:
-          ch.status === "ready"
+          isChannelSelectable(ch)
             ? "可用"
-            : ch.status === "needs_config"
-              ? "需配 Key"
-              : ch.status === "needs_install"
-                ? "需装组件"
-                : "占位未开放",
-        badgeTone: ch.status === "ready" ? "ok" : "warn",
-        disabled: ch.status !== "ready",
+            : ch.enabled === false || ch.ui_status === "placeholder" || ch.placeholder
+              ? "占位未开放"
+              : ch.status === "needs_config"
+                ? "需配 Key"
+                : ch.status === "needs_install"
+                  ? "需装组件"
+                  : "占位未开放",
+        badgeTone: isChannelSelectable(ch) ? "ok" : "warn",
+        disabled: !isChannelSelectable(ch),
       })),
     [channels],
   );

@@ -23,6 +23,7 @@ from ..crm.dedup import (
 from ..crm.importers import search_imported_customs_db
 from ..crm.store import list_customers, update_customer
 from ..jobs import create_contract_job, transition_job
+from ..export import safe_cell
 from ..profile_links import merge_profile_ids, safe_optional_profile_id
 from ..profiles import get_profile
 from ..settings_store import get_public_settings, get_serper_api_key
@@ -41,7 +42,10 @@ from .review import review_draft
 from .rpa import HumanInterventionRequired, RpaNotInstalledError, search_google_maps_rpa, search_google_search_rpa
 from .scoring import research_and_score
 from .search import (
+    GRID_SUBQUERY_CAP,
     SearchProviderError,
+    city_grid_subqueries,
+    is_major_grid_city,
     search_bing_public_web,
     search_google_maps_routed,
     search_google_maps_serper,
@@ -524,6 +528,9 @@ def import_rows(
                     l_patch["multi_source_verified"] = 1
                     l_patch["cross_verified"] = 1
             l_patch["source_count"] = max(int(matched_lead.get("source_count") or 1), len(l_patch.get("sources") or []))
+            cand_kw = str(cand.get("product_keywords") or "").strip()
+            if cand_kw and not str(matched_lead.get("product_keywords") or "").strip():
+                l_patch["product_keywords"] = cand_kw
             updated_l = update_lead(lid_existing, **l_patch)
             if new_primary_email:
                 stamp = now_iso()
@@ -821,66 +828,30 @@ def build_search_query_with_location(query: str, *, city: str = "", country: str
     return " ".join(parts)
 
 
-def _search_single_channel_query(
-    active_channel: str,
-    *,
-    query: str,
-    country: str,
-    city: str = "",
-    profile_id: int | None,
-    serper_key: str,
-    limit: int,
-) -> list[dict[str, Any]]:
-    full = build_search_query_with_location(query, city=city, country=country)
-    if active_channel == "google_search":
-        return search_google_serper(full, api_key=serper_key, limit=limit)
-    if active_channel == "google_maps":
-        return search_google_maps_routed(full, country=country, serper_key=serper_key, limit=limit)
-    if active_channel == "google_maps_rpa":
-        return search_google_maps_rpa(full, limit=limit)
-    if active_channel == "google_search_rpa":
-        return search_google_search_rpa(full, limit=limit)
-    if active_channel == "osm_overpass":
-        osm_kw = build_search_query_with_location(query, city=city, country="")
-        return search_osm_overpass(osm_kw, country=country, limit=limit)
-    if active_channel == "customs_import":
-        return search_imported_customs_db(
-            profile_id,
-            keywords=[query],
-            countries=[country] if country else None,
-            limit=limit * 3,
-        )
-    if active_channel == "bing":
-        try:
-            return search_bing_public_web(full, limit=limit)
-        except Exception as exc:
-            logger.warning("Bing 公开搜索失败 query=%s err=%s", full, exc.__class__.__name__)
-            return []
-    if active_channel in {"", "web_search", "duckduckgo"}:
-        try:
-            return search_public_web(full, limit=limit)
-        except SearchProviderError:
-            raise
-        except Exception as exc:
-            logger.warning("公开搜索失败 query=%s err=%s", full, exc)
-            return []
-    raise ChannelConfigError(f"获客渠道未就绪或暂不支持在线检索：{active_channel}")
+DEFAULT_LIMIT_PER_KEYWORD = 20
+MAX_LIMIT_PER_KEYWORD = 50
+COMBINED_KEYWORD_LIMIT_CAP = 20
 
 
-def intake_from_keywords(
+def clamp_limit_per_keyword(value: Any, default: int = DEFAULT_LIMIT_PER_KEYWORD) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(MAX_LIMIT_PER_KEYWORD, parsed))
+
+
+def resolve_intake_queries(
     profile: dict[str, Any],
-    limit_per_keyword: int = 4,
-    keywords_override: list[str] | None = None,
-    target_market: str | None = None,
-    channel: str | None = None,
     *,
-    channels: list[str] | None = None,
-    countries: list[str] | None = None,
-    cities: list[str] | None = None,
+    keywords_override: list[str] | None = None,
     keyword_mode: str = "separate",
-    run_id: str | None = None,
-) -> list[dict[str, Any]]:
+    limit_per_keyword: Any = None,
+) -> tuple[str, list[str], int, int]:
     mode = normalize_keyword_mode(keyword_mode)
+    clamped = clamp_limit_per_keyword(limit_per_keyword)
     keywords = profile.get("keywords") or {}
     raw_queries: list[str] = list(keywords_override or [])
     for values in ({} if raw_queries else keywords).values():
@@ -910,11 +881,37 @@ def intake_from_keywords(
 
     if mode == "combined" and len(dedup_raw) > 1:
         queries = [" ".join(dedup_raw)]
-        effective_limit = min(20, max(limit_per_keyword, limit_per_keyword * min(len(dedup_raw), 3)))
+        effective_limit = min(
+            COMBINED_KEYWORD_LIMIT_CAP,
+            max(clamped, clamped * min(len(dedup_raw), 3)),
+        )
     else:
         queries = dedup_raw
-        effective_limit = limit_per_keyword
+        effective_limit = clamped
+    return mode, queries, effective_limit, clamped
 
+
+def plan_intake_calls(
+    profile: dict[str, Any] | None = None,
+    *,
+    keywords_override: list[str] | None = None,
+    target_market: str | None = None,
+    channel: str | None = None,
+    channels: list[str] | None = None,
+    countries: list[str] | None = None,
+    cities: list[str] | None = None,
+    keyword_mode: str = "separate",
+    limit_per_keyword: Any = None,
+    grid_coverage: bool = False,
+) -> dict[str, Any]:
+    """Estimate and execution share this planner so request counts stay identical."""
+    profile = profile or {}
+    mode, queries, effective_limit, clamped = resolve_intake_queries(
+        profile,
+        keywords_override=keywords_override,
+        keyword_mode=keyword_mode,
+        limit_per_keyword=limit_per_keyword,
+    )
     market_names = normalize_countries(countries, target_market)
     if not market_names:
         for item in (profile.get("target_markets") or [])[:3]:
@@ -927,93 +924,262 @@ def intake_from_keywords(
     if not channel_list:
         channel_list = [(channel or "").strip().lower()]
 
-    # 若用户显式勾选了多个国家，按每个勾选国家遍历；若未显式勾选多国家则沿用首个目标市场保持单轮兼容
     country_slots = list(countries) if (countries and len(countries) > 0) else ([market_names[0]] if market_names else [""])
     norm_cities = normalize_cities(cities)
     city_slots = list(norm_cities) if norm_cities else [""]
+
+    grid_cities: list[dict[str, Any]] = []
+    city_subquery_total = 0
+    for city_slot in city_slots:
+        slots = city_grid_subqueries(city_slot, grid_coverage=bool(grid_coverage and city_slot))
+        city_subquery_total += len(slots)
+        grid_cities.append(
+            {
+                "city": city_slot,
+                "subqueries": len(slots),
+                "major": bool(city_slot and is_major_grid_city(city_slot)),
+                "capped": bool(grid_coverage and city_slot and is_major_grid_city(city_slot)),
+            }
+        )
+
+    calls: list[dict[str, Any]] = []
+    for active_channel in channel_list:
+        for country_slot in country_slots:
+            for city_slot in city_slots:
+                for geo in city_grid_subqueries(city_slot, grid_coverage=bool(grid_coverage and city_slot)):
+                    for query in queries:
+                        calls.append(
+                            {
+                                "channel": active_channel,
+                                "country": country_slot,
+                                "city": city_slot,
+                                "query": query,
+                                "lat": geo.get("lat"),
+                                "lon": geo.get("lon"),
+                                "quadrant": geo.get("quadrant") or "",
+                                "grid": bool(geo.get("grid")),
+                            }
+                        )
+
+    requests = len(calls)
+    max_results = min(MAX_IMPORT_ROWS, requests * max(1, int(effective_limit or 1))) if requests else 0
+    return {
+        "keyword_mode": mode,
+        "keywords": queries,
+        "limit_per_keyword": clamped,
+        "effective_limit": effective_limit,
+        "channels": channel_list,
+        "countries": [c for c in country_slots if c],
+        "country_slots": country_slots,
+        "cities": [c for c in city_slots if c],
+        "city_slots": city_slots,
+        "calls": calls,
+        "requests": requests,
+        "max_results": max_results,
+        "grid": {
+            "enabled": bool(grid_coverage),
+            "cap": GRID_SUBQUERY_CAP,
+            "cities": grid_cities,
+            "total_subqueries": city_subquery_total,
+        },
+    }
+
+
+def _search_single_channel_query(
+    active_channel: str,
+    *,
+    query: str,
+    country: str,
+    city: str = "",
+    profile_id: int | None,
+    serper_key: str,
+    limit: int,
+    lat: float | None = None,
+    lon: float | None = None,
+    quadrant: str = "",
+) -> list[dict[str, Any]]:
+    search_city = f"{city} {quadrant}".strip() if quadrant else city
+    full = build_search_query_with_location(query, city=search_city, country=country)
+    if active_channel == "google_search":
+        return search_google_serper(full, api_key=serper_key, limit=limit)
+    if active_channel == "google_maps":
+        return search_google_maps_routed(
+            full,
+            country=country,
+            serper_key=serper_key,
+            limit=limit,
+            city=city,
+            lat=lat,
+            lon=lon,
+        )
+    if active_channel == "google_maps_rpa":
+        return search_google_maps_rpa(full, limit=limit)
+    if active_channel == "google_search_rpa":
+        return search_google_search_rpa(full, limit=limit)
+    if active_channel == "osm_overpass":
+        osm_kw = build_search_query_with_location(query, city=city, country="")
+        return search_osm_overpass(osm_kw, country=country, limit=limit, city=city, lat=lat, lon=lon)
+    if active_channel == "customs_import":
+        return search_imported_customs_db(
+            profile_id,
+            keywords=[query],
+            countries=[country] if country else None,
+            limit=limit * 3,
+        )
+    if active_channel == "bing":
+        try:
+            return search_bing_public_web(full, limit=limit)
+        except Exception as exc:
+            logger.warning("Bing 公开搜索失败 query=%s err=%s", full, exc.__class__.__name__)
+            return []
+    if active_channel in {"", "web_search", "duckduckgo"}:
+        try:
+            return search_public_web(full, limit=limit)
+        except SearchProviderError:
+            raise
+        except Exception as exc:
+            logger.warning("公开搜索失败 query=%s err=%s", full, exc)
+            return []
+    raise ChannelConfigError(f"获客渠道未就绪或暂不支持在线检索：{active_channel}")
+
+
+def intake_from_keywords(
+    profile: dict[str, Any],
+    limit_per_keyword: int = DEFAULT_LIMIT_PER_KEYWORD,
+    keywords_override: list[str] | None = None,
+    target_market: str | None = None,
+    channel: str | None = None,
+    *,
+    channels: list[str] | None = None,
+    countries: list[str] | None = None,
+    cities: list[str] | None = None,
+    keyword_mode: str = "separate",
+    run_id: str | None = None,
+    grid_coverage: bool = False,
+) -> list[dict[str, Any]]:
+    plan = plan_intake_calls(
+        profile,
+        keywords_override=keywords_override,
+        target_market=target_market,
+        channel=channel,
+        channels=channels,
+        countries=countries,
+        cities=cities,
+        keyword_mode=keyword_mode,
+        limit_per_keyword=limit_per_keyword,
+        grid_coverage=grid_coverage,
+    )
+    channel_list = list(plan["channels"])
     profile_id = int(profile["id"]) if profile.get("id") else None
     serper_key = (
         get_serper_api_key().strip()
         if any(ch in {"google_search", "google_maps"} for ch in channel_list)
         else ""
     )
+    effective_limit = int(plan["effective_limit"])
+    calls = list(plan["calls"])
 
     found: list[dict[str, Any]] = []
-    # 注意：跨不同数据源的同一买家在这里【不去重丢弃】，保留进入 import_rows 以便触发 sources 累加与 multi_source_verified=True！
     seen_per_channel: set[tuple[str, str]] = set()
-    total_steps = max(1, len(channel_list) * len(country_slots) * len(city_slots) * max(1, len(queries)))
+    total_steps = max(1, len(calls))
     done_steps = 0
+    last_progress_key = ""
 
-    for active_channel in channel_list:
+    if run_id:
+        grid = plan["grid"]
+        append_run_progress(
+            run_id,
+            (
+                f"检索计划：预计 {plan['requests']} 次数据源请求"
+                + (f"，大城市网格每城最多 {grid['cap']} 个子查询" if grid.get("enabled") else "")
+            ),
+            stage="intake",
+            progress_pct=6,
+            detail={"requests": plan["requests"], "grid": grid, "limit_per_keyword": plan["limit_per_keyword"]},
+        )
+
+    for call in calls:
+        active_channel = str(call.get("channel") or "")
+        country_slot = str(call.get("country") or "")
+        city_slot = str(call.get("city") or "")
+        query = str(call.get("query") or "")
         ch_display = active_channel or "web_search"
-        for country_slot in country_slots:
-            for city_slot in city_slots:
-                loc_label = " / ".join(p for p in (country_slot, city_slot) if p)
-                if run_id:
-                    append_run_progress(
-                        run_id,
-                        f"正在检索数据源 [{ch_display}]" + (f" · 地区 [{loc_label}]" if loc_label else ""),
-                        stage="intake",
-                        channel=ch_display,
-                        country=country_slot,
-                        progress_pct=min(85, int(done_steps / total_steps * 80) + 5),
-                        found_count=len(found),
-                    )
-                for query in queries:
-                    results = _search_single_channel_query(
-                        active_channel,
-                        query=query,
-                        country=country_slot,
-                        city=city_slot,
-                        profile_id=profile_id,
-                        serper_key=serper_key,
-                        limit=effective_limit,
-                    )
-                    done_steps += 1
-                    for item in results:
-                        row = dict(item)
-                        row["_from_discovery"] = True
-                        if active_channel in {
-                            "duckduckgo",
-                            "bing",
-                            "google_search",
-                            "google_maps",
-                            "google_maps_rpa",
-                            "google_search_rpa",
-                            "osm_overpass",
-                            "customs_import",
-                        }:
-                            row["acquisition_channel"] = active_channel
-                        if country_slot and not row.get("country"):
-                            row["country"] = country_slot
-                        if city_slot and not row.get("city"):
-                            row["city"] = city_slot
-                        domain = row.get("domain") or normalize_domain(row.get("website"))
-                        base_key = domain or f"name:{normalize_name(row.get('company_name') or '')}:{city_slot.lower()}:{country_slot.lower()}"
-                        ch_dedup_key = (ch_display, base_key)
-                        if not base_key or base_key.startswith("name::") or ch_dedup_key in seen_per_channel:
-                            continue
-                        seen_per_channel.add(ch_dedup_key)
-                        row["product_keywords"] = query
-                        found.append(row)
-                        if len(found) >= MAX_IMPORT_ROWS:
-                            break
-                    if len(found) >= MAX_IMPORT_ROWS:
-                        break
-                if run_id:
-                    append_run_progress(
-                        run_id,
-                        f"完成 [{ch_display}]" + (f"（{loc_label}）" if loc_label else "") + f"，累计发现候选 {len(found)} 条",
-                        stage="intake",
-                        channel=ch_display,
-                        country=country_slot,
-                        progress_pct=min(88, int(done_steps / total_steps * 85) + 5),
-                        found_count=len(found),
-                    )
-                if len(found) >= MAX_IMPORT_ROWS:
-                    break
+        loc_label = " / ".join(p for p in (country_slot, city_slot, str(call.get("quadrant") or "")) if p)
+        progress_key = f"{ch_display}|{country_slot}|{city_slot}|{call.get('quadrant') or ''}"
+        if run_id and progress_key != last_progress_key:
+            append_run_progress(
+                run_id,
+                f"正在检索数据源 [{ch_display}]" + (f" · 地区 [{loc_label}]" if loc_label else ""),
+                stage="intake",
+                channel=ch_display,
+                country=country_slot,
+                progress_pct=min(85, int(done_steps / total_steps * 80) + 5),
+                found_count=len(found),
+                detail={"grid": plan["grid"]},
+            )
+            last_progress_key = progress_key
+        results = _search_single_channel_query(
+            active_channel,
+            query=query,
+            country=country_slot,
+            city=city_slot,
+            profile_id=profile_id,
+            serper_key=serper_key,
+            limit=effective_limit,
+            lat=call.get("lat"),
+            lon=call.get("lon"),
+            quadrant=str(call.get("quadrant") or ""),
+        )
+        done_steps += 1
+        if (
+            run_id
+            and active_channel == "google_maps"
+            and any(
+                item.get("maps_fallback") == "osm_overpass"
+                or "OpenStreetMap" in str(item.get("source_name") or "")
+                for item in results
+            )
+        ):
+            append_run_progress(
+                run_id,
+                "Google Maps 未使用 gosom/付费源，已改用 OpenStreetMap 免费兜底",
+                stage="intake",
+                channel="google_maps",
+                country=country_slot,
+                progress_pct=min(85, int(done_steps / total_steps * 80) + 5),
+                found_count=len(found),
+            )
+        for item in results:
+            row = dict(item)
+            row["_from_discovery"] = True
+            if active_channel in {
+                "duckduckgo",
+                "bing",
+                "google_search",
+                "google_maps",
+                "google_maps_rpa",
+                "google_search_rpa",
+                "osm_overpass",
+                "customs_import",
+            }:
+                row["acquisition_channel"] = active_channel
+            if country_slot and not row.get("country"):
+                row["country"] = country_slot
+            if city_slot and not row.get("city"):
+                row["city"] = city_slot
+            domain = row.get("domain") or normalize_domain(row.get("website"))
+            base_key = domain or f"name:{normalize_name(row.get('company_name') or '')}:{city_slot.lower()}:{country_slot.lower()}"
+            ch_dedup_key = (ch_display, base_key)
+            if not base_key or base_key.startswith("name::") or ch_dedup_key in seen_per_channel:
+                continue
+            seen_per_channel.add(ch_dedup_key)
+            row["product_keywords"] = query
+            found.append(row)
             if len(found) >= MAX_IMPORT_ROWS:
                 break
+        if run_id and progress_key == last_progress_key:
+            # Keep the previous per-location completion note after the last query of that slot.
+            pass
         if len(found) >= MAX_IMPORT_ROWS:
             break
     return found
@@ -1091,6 +1257,9 @@ def run_pipeline(
     countries: list[str] | None = None,
     cities: list[str] | None = None,
     template_id: int | None = None,
+    collect_only: bool = False,
+    limit_per_keyword: int | None = None,
+    grid_coverage: bool = False,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
@@ -1101,10 +1270,23 @@ def run_pipeline(
         if get_outreach_template(int(template_id)) is None:
             raise LookupError("开发信模板不存在")
     mode = normalize_keyword_mode(keyword_mode)
+    clamped_limit = clamp_limit_per_keyword(limit_per_keyword)
     fetch = fetch_fn or fetch_url
     norm_countries = normalize_countries(countries, target_market)
     norm_cities = normalize_cities(cities)
     eff_channels = list(channels or ([channel] if channel else []))
+    search_plan = plan_intake_calls(
+        profile,
+        keywords_override=keywords,
+        target_market=target_market,
+        channel=channel,
+        channels=channels,
+        countries=norm_countries or None,
+        cities=norm_cities or None,
+        keyword_mode=mode,
+        limit_per_keyword=clamped_limit,
+        grid_coverage=grid_coverage,
+    )
     if resume_run_id:
         run = get_run(resume_run_id)
         if run is None:
@@ -1142,6 +1324,11 @@ def run_pipeline(
             "channels": eff_channels,
             "countries": norm_countries,
             "cities": norm_cities,
+            "limit_per_keyword": clamped_limit,
+            "grid_coverage": bool(grid_coverage),
+            "grid": search_plan.get("grid"),
+            "requests": search_plan.get("requests"),
+            "collect_only": bool(collect_only),
         },
     )
     transition_job(intake_job["id"], "running")
@@ -1152,6 +1339,7 @@ def run_pipeline(
             incoming.extend(
                 intake_from_keywords(
                     profile,
+                    limit_per_keyword=clamped_limit,
                     keywords_override=keywords,
                     target_market=target_market,
                     channel=channel,
@@ -1160,6 +1348,7 @@ def run_pipeline(
                     cities=norm_cities or None,
                     keyword_mode=mode,
                     run_id=run_id,
+                    grid_coverage=grid_coverage,
                 )
             )
         if incoming:
@@ -1187,6 +1376,29 @@ def run_pipeline(
         update_run(run_id, status="failed", error_message=str(exc))
         append_run_progress(run_id, f"任务异常终止：{exc}", stage="intake", level="error", progress_pct=100)
         raise
+
+    if collect_only:
+        stats = collect_stats(profile_id, imported, 0, workflow_run_id=run_id)
+        stats["grid"] = search_plan.get("grid")
+        stats["requests"] = search_plan.get("requests")
+        stats["limit_per_keyword"] = clamped_limit
+        stats["auto_send"] = False
+        update_run(run_id, status="collected", progress_pct=100, stats=stats)
+        append_run_progress(
+            run_id,
+            f"搜集完成：新增 {imported.get('created', 0)} 条，补全 {imported.get('merged_enriched', 0)} 条（仅搜集，未清洗评分）",
+            stage="intake",
+            progress_pct=100,
+            found_count=int(imported.get("input_count") or 0),
+            detail={"grid": search_plan.get("grid"), "collect_only": True, "auto_send": False},
+        )
+        return {
+            "run": get_run(run_id),
+            "stats": stats,
+            "imported": imported,
+            "lead_ids": imported.get("lead_ids") or [],
+            "auto_send": False,
+        }
 
     leads = list_leads(profile_id)
     if resume_run_id:
@@ -1244,6 +1456,9 @@ def run_pipeline(
             )
 
     stats = collect_stats(profile_id, imported, isolated_failures, workflow_run_id=run_id)
+    stats["grid"] = search_plan.get("grid")
+    stats["requests"] = search_plan.get("requests")
+    stats["limit_per_keyword"] = clamped_limit
     update_run(run_id, status="needs_review", progress_pct=100, stats=stats)
     append_run_progress(
         run_id,
@@ -1251,8 +1466,50 @@ def run_pipeline(
         stage="deliver",
         progress_pct=100,
         found_count=int(stats.get("lead_count") or 0),
+        detail={"grid": search_plan.get("grid")},
     )
     return {"run": get_run(run_id), "stats": stats, "imported": imported}
+
+
+_PIPELINE_INTAKE_STAGES = {None, "", "intake"}
+_PIPELINE_SCORED_STAGES = {"research", "execute", "review", "deliver"}
+
+
+def lifecycle_after_pipeline(lead: dict[str, Any]) -> str:
+    """Map pipeline outcome onto lead lifecycle_status.
+
+    Draft human-gate pipeline_status=needs_review is not lead lifecycle needs_review.
+    Never overwrite promoted.
+    """
+    current = str(lead.get("lifecycle_status") or "raw")
+    if current == "promoted":
+        return "promoted"
+    status = str(lead.get("status") or "")
+    flag = str(lead.get("exclusion_flag") or "none")
+    if (
+        status in {"excluded", "suppressed"}
+        or str(lead.get("tier") or "") == "excluded"
+        or flag not in {"none", "", "b2c_only"}
+        or str(lead.get("pipeline_status") or "") == "suppressed"
+    ):
+        return "rejected"
+    if str(lead.get("peer_review_status") or "") == "pending" or str(lead.get("business_role") or "") == "peer_suspected":
+        return "needs_review"
+    stage = lead.get("last_completed_stage")
+    if stage in _PIPELINE_INTAKE_STAGES:
+        return current if current else "raw"
+    scored = lead.get("score") is not None or str(lead.get("tier") or "") in {"A", "B", "C"}
+    if stage in _PIPELINE_SCORED_STAGES or scored:
+        return "ready"
+    return current if current else "raw"
+
+
+def _sync_pipeline_lifecycle(lead_id: int) -> dict[str, Any]:
+    lead = get_lead(lead_id) or {}
+    next_lc = lifecycle_after_pipeline(lead)
+    if next_lc != str(lead.get("lifecycle_status") or "raw"):
+        return update_lead(lead_id, lifecycle_status=next_lc)
+    return lead
 
 
 def process_lead(
@@ -1293,7 +1550,8 @@ def process_lead(
             raise
         stage = "plan"
         if stop_after == "plan":
-            return update_lead(lead_id, pipeline_status="queued")
+            update_lead(lead_id, pipeline_status="queued")
+            return _sync_pipeline_lifecycle(lead_id)
 
     if stage == "plan":
         exec_job = _stage_job(
@@ -1317,7 +1575,8 @@ def process_lead(
 
     if stage == "research":
         if stop_after == "research":
-            return update_lead(lead_id, pipeline_status="queued")
+            update_lead(lead_id, pipeline_status="queued")
+            return _sync_pipeline_lifecycle(lead_id)
         draft_job = _stage_job(
             profile["id"],
             lead_id,
@@ -1339,10 +1598,10 @@ def process_lead(
 
     lead = get_lead(lead_id) or lead
     if lead.get("status") == "suppressed" or lead.get("pipeline_status") == "suppressed":
-        return get_lead(lead_id) or lead
+        return _sync_pipeline_lifecycle(lead_id)
 
     if stop_after == "research" and stage != "research":
-        return get_lead(lead_id) or lead
+        return _sync_pipeline_lifecycle(lead_id)
 
     if collect_veto(lead, profile):
         veto = collect_veto(lead, profile) or {}
@@ -1356,7 +1615,7 @@ def process_lead(
             exclusion_reason=veto.get("reason") or lead.get("exclusion_reason"),
             veto_reason=veto.get("reason") or "",
         )
-        return get_lead(lead_id) or lead
+        return _sync_pipeline_lifecycle(lead_id)
 
     if stage == "execute":
         review_job = _stage_job(
@@ -1401,7 +1660,7 @@ def process_lead(
             review_result=result,
             requires_human_gate=True,
         )
-    return get_lead(lead_id) or lead
+    return _sync_pipeline_lifecycle(lead_id)
 
 
 def resume_pipeline(run_id: str, fetch_fn: FetchFn | None = None, check_mx: bool = True) -> dict[str, Any]:
@@ -1814,6 +2073,7 @@ def _run_review(lead_id: int, profile: dict[str, Any] | None = None) -> dict[str
         pipeline_status="needs_review",
         status="needs_review",
     )
+    _sync_pipeline_lifecycle(lead_id)
     return result
 
 
@@ -1856,7 +2116,8 @@ def apply_research_backfill(lead_id: int, model: dict[str, Any]) -> dict[str, An
                 "veto_reason": merged.get("veto_reason") or "",
             }
         )
-    return update_lead(lead_id, **fields)
+    update_lead(lead_id, **fields)
+    return _sync_pipeline_lifecycle(lead_id)
 
 
 def _merge_research(base: dict[str, Any], model: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
@@ -1877,6 +2138,8 @@ def _merge_research(base: dict[str, Any], model: dict[str, Any], page: dict[str,
     if not (merged.get("hook") or {}).get("source_url"):
         merged["hook"] = base.get("hook")
     merged.setdefault("hook", {"text": page.get("title") or "", "source_url": page.get("url") or ""})
+    merged["purchase_signals"] = list(base.get("purchase_signals") or [])
+    merged["purchase_signal_score"] = int(base.get("purchase_signal_score") or 0)
     return merged
 
 
@@ -2248,46 +2511,45 @@ def _lead_stage_jobs(lead_id: int, stages: tuple[str, ...]) -> list[dict[str, An
 def export_review_csv(profile_id: int | None = None) -> str:
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(
-        [
-            "company_name",
-            "website",
-            "country",
-            "email",
-            "mx_status",
-            "verify_status",
-            "verify_reason",
-            "score",
-            "tier",
-            "review_decision",
-            "review_flags",
-            "subject",
-            "body_en",
-            "status",
-            "requires_human_gate",
-            "auto_send",
-        ]
-    )
+    headers = [
+        "company_name",
+        "website",
+        "country",
+        "email",
+        "mx_status",
+        "verify_status",
+        "verify_reason",
+        "score",
+        "tier",
+        "review_decision",
+        "review_flags",
+        "subject",
+        "body_en",
+        "status",
+        "requires_human_gate",
+        "auto_send",
+    ]
+    writer.writerow([safe_cell(h) for h in headers])
     for item in review_queue(profile_id):
         flags = ",".join(flag.get("code", "") for flag in (item.get("review_result") or {}).get("flags") or [])
         writer.writerow(
             [
-                item.get("company_name"),
-                item.get("website"),
-                item.get("country"),
-                item.get("email") or "",
-                item.get("mx_status"),
-                item.get("verify_status"),
-                item.get("verify_reason"),
-                item.get("score"),
-                item.get("tier"),
-                (item.get("review_result") or {}).get("decision"),
-                flags,
-                item.get("subject"),
-                item.get("body_en"),
-                item.get("status"),
-                "true",
-                "false",
+                safe_cell(item.get("company_name")),
+                safe_cell(item.get("website")),
+                safe_cell(item.get("country")),
+                safe_cell(item.get("email") or ""),
+                safe_cell(item.get("mx_status")),
+                safe_cell(item.get("verify_status")),
+                safe_cell(item.get("verify_reason")),
+                safe_cell(item.get("score")),
+                safe_cell(item.get("tier")),
+                safe_cell((item.get("review_result") or {}).get("decision")),
+                safe_cell(flags),
+                safe_cell(item.get("subject")),
+                safe_cell(item.get("body_en")),
+                safe_cell(item.get("status")),
+                safe_cell("true"),
+                safe_cell("false"),
             ]
         )
     return output.getvalue()
@@ -2405,6 +2667,8 @@ def collect_leads(
     countries: list[str] | None = None,
     cities: list[str] | None = None,
     template_id: int | None = None,
+    limit_per_keyword: int | None = None,
+    grid_coverage: bool = False,
 ) -> dict[str, Any]:
     profile = get_profile(profile_id)
     if profile is None:
@@ -2415,9 +2679,22 @@ def collect_leads(
         if get_outreach_template(int(template_id)) is None:
             raise LookupError("开发信模板不存在")
     mode = normalize_keyword_mode(keyword_mode)
+    clamped_limit = clamp_limit_per_keyword(limit_per_keyword)
     norm_countries = normalize_countries(countries, target_market)
     norm_cities = normalize_cities(cities)
     eff_channels = list(channels or ([channel] if channel else []))
+    search_plan = plan_intake_calls(
+        profile,
+        keywords_override=keywords,
+        target_market=target_market,
+        channel=channel,
+        channels=channels,
+        countries=norm_countries or None,
+        cities=norm_cities or None,
+        keyword_mode=mode,
+        limit_per_keyword=clamped_limit,
+        grid_coverage=grid_coverage,
+    )
     run_id = create_run(
         profile_id,
         channels=eff_channels or ["web_search"],
@@ -2448,6 +2725,10 @@ def collect_leads(
             "channels": eff_channels,
             "countries": norm_countries,
             "cities": norm_cities,
+            "limit_per_keyword": clamped_limit,
+            "grid_coverage": bool(grid_coverage),
+            "grid": search_plan.get("grid"),
+            "requests": search_plan.get("requests"),
         },
     )
     transition_job(job["id"], "running")
@@ -2459,6 +2740,7 @@ def collect_leads(
                 incoming.extend(
                     intake_from_keywords(
                         profile,
+                        limit_per_keyword=clamped_limit,
                         keywords_override=keywords,
                         target_market=target_market,
                         channel=channel,
@@ -2467,6 +2749,7 @@ def collect_leads(
                         cities=norm_cities or None,
                         keyword_mode=mode,
                         run_id=run_id,
+                        grid_coverage=grid_coverage,
                     )
                 )
         if incoming:
@@ -2480,6 +2763,10 @@ def collect_leads(
         append_run_progress(run_id, f"搜集异常终止：{exc}", stage="intake", level="error", progress_pct=100)
         raise
     stats = collect_stats(profile_id, imported, 0, workflow_run_id=run_id)
+    stats["grid"] = search_plan.get("grid")
+    stats["requests"] = search_plan.get("requests")
+    stats["limit_per_keyword"] = clamped_limit
+    stats["auto_send"] = False
     update_run(run_id, status="collected", progress_pct=100, stats=stats)
     append_run_progress(
         run_id,
@@ -2487,6 +2774,7 @@ def collect_leads(
         stage="intake",
         progress_pct=100,
         found_count=int(imported.get("input_count") or 0),
+        detail={"grid": search_plan.get("grid"), "auto_send": False},
     )
     return {
         "run": get_run(run_id),
@@ -2495,6 +2783,7 @@ def collect_leads(
         "imported": imported,
         "lead_ids": imported["lead_ids"],
         "needs_human_intervention": False,
+        "auto_send": False,
     }
 
 

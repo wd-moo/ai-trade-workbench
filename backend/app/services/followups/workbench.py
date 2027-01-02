@@ -17,13 +17,13 @@ from ..pipeline.review import review_draft
 from ..pipeline.store import get_draft, get_lead, list_contacts, list_drafts, list_leads, update_draft, update_lead
 from ..pipeline.textutil import normalize_domain
 from ..profiles import get_profile
+from ..export import safe_cell
 from ..settings_store import get_public_settings
 from .suppression import add_entry, apply_suppression_for_lead, assert_lead_allowed, scan_profile
 
 FOLLOWUP_OFFSETS = (3, 7, 14)
 OPEN_TASK_STATUSES = ("pending", "due")
 COMPLIANCE_NOTE = "系统不提供任何自动发邮件或发消息功能。标记已发出只记录人工操作，不会发送邮件。"
-CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t")
 
 
 class FollowupConflict(ValueError):
@@ -898,10 +898,7 @@ def parse_sent_date(value: str | None) -> date:
 
 
 def _csv_cell(value: Any) -> str:
-    text = "" if value is None else str(value)
-    if text.startswith(CSV_FORMULA_PREFIXES):
-        return "'" + text
-    return text
+    return safe_cell(value)
 
 
 def _review_suppressed(review: dict[str, Any] | None) -> bool:

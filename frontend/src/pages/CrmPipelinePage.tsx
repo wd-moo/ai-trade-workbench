@@ -17,6 +17,7 @@ import type {
   CrmCustomerDetail,
   CrmImportCustomersResult,
   CrmImportCustomsResult,
+  CrmImportTarget,
   CrmOverview,
   Profile,
 } from "../types";
@@ -297,6 +298,7 @@ export default function CrmPipelinePage() {
     () => rawTab === "import",
   );
   const [directImportOpen, setDirectImportOpen] = useState(false);
+  const [importTarget, setImportTarget] = useState<CrmImportTarget>("lead_pool");
   const [directImportKind, setDirectImportKind] = useState<"customers" | "customs">("customers");
   const [importProfileId, setImportProfileId] = useState<string>("");
   const [directFile, setDirectFile] = useState<File | null>(null);
@@ -637,7 +639,7 @@ export default function CrmPipelinePage() {
     }
   }
 
-  // 直接导入（不同意前往线索池，仍直接导入 CRM：direct_import=true）
+  // 导入去向：进入线索池（target=lead_pool）或直接写入客户库（direct_import=true）
   const activeImportProfile = useMemo(
     () => (importProfileId ? profiles.find((p) => String(p.id) === importProfileId) || null : null),
     [profiles, importProfileId],
@@ -675,41 +677,54 @@ export default function CrmPipelinePage() {
     setCustomersResult(null);
     try {
       const pid = importProfileId ? Number(importProfileId) : null;
+      const toLeadPool = importTarget === "lead_pool";
       if (directImportKind === "customs") {
         const res = directFile
           ? await api.importCustomsFile(directFile, {
               profileId: pid,
-              sourceLabel: directSourceLabel.trim() || "海关提单直接导入",
-              directImport: true,
+              sourceLabel: directSourceLabel.trim() || (toLeadPool ? "海关提单导入线索池" : "海关提单直接导入"),
+              directImport: !toLeadPool,
+              target: importTarget,
             })
           : await api.importCustomsText({
               csv_text: directCsvText,
               profile_id: pid,
-              source_label: directSourceLabel.trim() || "海关提单直接导入",
-              direct_import: true,
+              source_label: directSourceLabel.trim() || (toLeadPool ? "海关提单导入线索池" : "海关提单直接导入"),
+              direct_import: !toLeadPool,
+              target: importTarget,
+              into_lead_pool: toLeadPool,
             });
         setCustomsResult(res);
+        const leadCount = res.lead_ids?.length ?? (toLeadPool ? res.created : 0);
         setMessage(
-          `海关数据直接导入完成（direct_import=true）：读取 ${res.input_rows} 行 → 归并 ${res.merged_groups} 组，新增 ${res.created} 家，合并补全 ${res.updated} 家。未评级客户可点击分级列「去数据清洗」。`,
+          `海关数据导入完成（去向 ${(res.target || importTarget) === "lead_pool" ? "线索池" : "客户库"}）：读取 ${res.input_rows} 行 → 归并 ${res.merged_groups} 组，新增 ${res.created} 条，生成线索 ${leadCount} 条。${
+            toLeadPool ? "已进入线索池，请继续基础清洗。" : "已直接写入客户库。"
+          }`,
         );
       } else {
         const res = directFile
           ? await api.importCustomersFile(directFile, {
               profileId: pid,
-              sourceLabel: directSourceLabel.trim() || "客户名单直接导入",
+              sourceLabel: directSourceLabel.trim() || (toLeadPool ? "客户名单导入线索池" : "客户名单直接导入"),
               sourceChannel: directSourceChannel,
-              directImport: true,
+              directImport: !toLeadPool,
+              target: importTarget,
             })
           : await api.importCustomersText({
               csv_text: directCsvText,
               profile_id: pid,
-              source_label: directSourceLabel.trim() || "客户名单直接导入",
+              source_label: directSourceLabel.trim() || (toLeadPool ? "客户名单导入线索池" : "客户名单直接导入"),
               source_channel: directSourceChannel,
-              direct_import: true,
+              direct_import: !toLeadPool,
+              target: importTarget,
+              into_lead_pool: toLeadPool,
             });
         setCustomersResult(res);
+        const leadCount = res.lead_ids?.length ?? (toLeadPool ? res.created : 0);
         setMessage(
-          `客户名单直接导入完成（direct_import=true）：读取 ${res.input_rows} 行，新增 ${res.created} 家，合并补全 ${res.updated} 家，黑名单跳过 ${res.suppressed_skipped} 家。未评级记录已标注「去数据清洗」入口。`,
+          `客户名单导入完成（去向 ${(res.target || importTarget) === "lead_pool" ? "线索池" : "客户库"}）：读取 ${res.input_rows} 行，新增 ${res.created} 条，生成线索 ${leadCount} 条，黑名单跳过 ${res.suppressed_skipped} 家。${
+            toLeadPool ? "已进入线索池，请继续基础清洗。" : "未评级记录已标注「去数据清洗」入口。"
+          }`,
         );
       }
       setDirectFile(null);
@@ -1489,34 +1504,39 @@ export default function CrmPipelinePage() {
       {importGuideOpen ? (
         <div className="modal-backdrop" onClick={() => setImportGuideOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>建议先导入到客户线索池清洗去重</h3>
+            <h3>先进入线索池清洗，还是直接写入客户库？</h3>
             <p style={{ lineHeight: 1.65, margin: "8px 0 12px" }}>
-              展会名片、海外黄页或历史客户名单往往包含<strong>重复企业、失效邮箱、国内同行或缺失官网</strong>的记录。
-              建议先导入到<strong>「客户线索池」</strong>进行免费规则去重与邮箱 MX 校验（0 Token），确认合格后再勾选转入客户管理。
+              海关提单、展会名片、海外黄页或历史客户名单默认先进入<strong>客户线索池</strong>，便于免费规则去重与邮箱 MX 校验（0 Token）。只有名单已人工核实、确认无需再清洗时，才直接写入客户库。
             </p>
             <div className="soft-hint" style={{ fontSize: 12, lineHeight: 1.6 }}>
-              • <strong>推荐路径</strong>：前往客户线索池导入 → 0 Token 基础清洗 → 择优转入客户库。
-              <br />• <strong>直接导入路径</strong>：若该名单已人工核实，也可直接写入客户库（选填字段允许留白，未评级客户将自动标注「去数据清洗」快捷入口）。
+              • <strong>推荐路径</strong>：进入线索池 → 0 Token 基础清洗 → 择优转入客户库。
+              <br />• <strong>直接写入客户库</strong>：选填字段允许留白，未评级客户将自动标注「去数据清洗」快捷入口。
             </div>
             <div className="btn-row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
               <button
                 type="button"
                 onClick={() => {
                   setImportGuideOpen(false);
+                  setImportTarget("crm");
+                  setCustomersResult(null);
+                  setCustomsResult(null);
                   setDirectImportOpen(true);
                 }}
               >
-                不同意，仍直接导入
+                直接写入客户库
               </button>
               <button
                 type="button"
                 className="primary"
                 onClick={() => {
                   setImportGuideOpen(false);
-                  navigate("/leads?import=1");
+                  setImportTarget("lead_pool");
+                  setCustomersResult(null);
+                  setCustomsResult(null);
+                  setDirectImportOpen(true);
                 }}
               >
-                同意，前往线索池导入
+                进入线索池
               </button>
             </div>
           </div>
@@ -1539,13 +1559,19 @@ export default function CrmPipelinePage() {
                 marginBottom: 10,
               }}
             >
-              <h3 style={{ margin: 0 }}>直接导入到客户库（direct_import = true）</h3>
+              <h3 style={{ margin: 0 }}>
+                {importTarget === "lead_pool"
+                  ? "导入到客户线索池（默认）"
+                  : "直接写入客户库（direct_import = true）"}
+              </h3>
               <button type="button" onClick={() => setDirectImportOpen(false)}>
                 关闭
               </button>
             </div>
             <p className="muted" style={{ marginTop: 0, marginBottom: 12 }}>
-              选填字段允许留白；导入后自动做非破坏性三级主键去重，未评级或信息不完整的客户在列表分级列会显示「去数据清洗」入口。
+              {importTarget === "lead_pool"
+                ? "海关、展会与客户名单默认进入线索池。导入后可先做 0 Token 基础清洗，再择优转入客户库。"
+                : "仅在名单已人工核实时使用。选填字段允许留白；导入后自动做非破坏性三级主键去重，未评级或信息不完整的客户会显示「去数据清洗」入口。"}
             </p>
 
             <div className="pool-tabs" style={{ marginBottom: 12 }}>
@@ -1673,15 +1699,18 @@ export default function CrmPipelinePage() {
 
             {customersResult ? (
               <div className="soft-hint" style={{ marginTop: 10, marginBottom: 0 }}>
-                直接导入完成：新增 <strong>{customersResult.created}</strong> 家 · 合并补全{" "}
+                导入完成：去向 <strong>{(customersResult.target || importTarget) === "lead_pool" ? "线索池" : "客户库"}</strong> · 新增{" "}
+                <strong>{customersResult.created}</strong> 条 · 生成线索{" "}
+                <strong>{customersResult.lead_ids?.length ?? customersResult.created}</strong> 条 · 合并补全{" "}
                 <strong>{customersResult.updated}</strong> 家 · 黑名单跳过{" "}
                 {customersResult.suppressed_skipped} 家。
               </div>
             ) : null}
             {customsResult ? (
               <div className="soft-hint" style={{ marginTop: 10, marginBottom: 0 }}>
-                海关直接导入完成：归并 {customsResult.merged_groups} 组 · 新增{" "}
-                <strong>{customsResult.created}</strong> 家 · 合并补全{" "}
+                海关导入完成：去向 <strong>{(customsResult.target || importTarget) === "lead_pool" ? "线索池" : "客户库"}</strong> · 归并{" "}
+                {customsResult.merged_groups} 组 · 新增 <strong>{customsResult.created}</strong> 条 · 生成线索{" "}
+                <strong>{customsResult.lead_ids?.length ?? customsResult.created}</strong> 条 · 合并补全{" "}
                 <strong>{customsResult.updated}</strong> 家。
               </div>
             ) : null}
@@ -1691,10 +1720,10 @@ export default function CrmPipelinePage() {
                 type="button"
                 onClick={() => {
                   setDirectImportOpen(false);
-                  navigate("/leads?import=1");
+                  setImportGuideOpen(true);
                 }}
               >
-                改去线索池清洗导入
+                返回选择去向
               </button>
               <button
                 type="button"
@@ -1702,7 +1731,11 @@ export default function CrmPipelinePage() {
                 disabled={busy}
                 onClick={handleDirectImportSubmit}
               >
-                {busy ? "直接导入中…" : "确认直接导入客户库"}
+                {busy
+                  ? "导入中…"
+                  : importTarget === "lead_pool"
+                    ? "确认导入线索池"
+                    : "确认直接写入客户库"}
               </button>
             </div>
           </div>

@@ -8,12 +8,18 @@ import {
   COUNTRY_CITIES_MAP,
   COUNTRY_OPTIONS,
   DEDUP_LABEL_MAP,
+  DEFAULT_LIMIT_PER_KEYWORD,
+  GRID_SUBQUERY_CAP_PER_CITY,
   MAJOR_GRID_CITIES,
+  MAX_LIMIT_PER_KEYWORD,
+  MIN_LIMIT_PER_KEYWORD,
   channelShortLabel,
+  clampLimitPerKeyword,
   extractProfileCountries,
   extractProfileKeywords,
   filterSearchableChannels,
   formatDateTimeShort,
+  isChannelSelectable,
   profileLinkedCount,
 } from "../constants";
 import { profileTitle } from "../profileLabel";
@@ -24,6 +30,7 @@ import type {
   PluggableChannel,
   Profile,
   RunProgress,
+  SearchPlanResponse,
   SearchTemplate,
   StepResult,
 } from "../types";
@@ -46,6 +53,92 @@ const STEPS = [
 ] as const;
 
 type StepState = { busy: boolean; ok?: string; err?: string };
+
+function gridSubqueryCount(plan: SearchPlanResponse | null): number {
+  if (!plan) return 0;
+  if (typeof plan.grid === "number") return plan.grid;
+  if (plan.grid && typeof plan.grid === "object") {
+    if (plan.grid.enabled === false) return 0;
+    const cities = plan.grid.cities;
+    if (Array.isArray(cities) && cities.some((item) => item && typeof item === "object")) {
+      return cities.reduce((sum, item) => {
+        if (!item || typeof item !== "object") return sum;
+        const row = item as { subqueries?: number; major?: boolean };
+        if (row.major && Number(row.subqueries) > 1) return sum + Number(row.subqueries);
+        return sum;
+      }, 0);
+    }
+    if (typeof plan.grid.total_subqueries === "number" && plan.grid.enabled) {
+      return Number(plan.grid.total_subqueries) || 0;
+    }
+    return Number(plan.grid.subquery_count ?? 0) || 0;
+  }
+  return 0;
+}
+
+function quotaRemainingLines(plan: SearchPlanResponse | null): string[] {
+  const quota = plan?.quota;
+  if (!quota) return [];
+  const lines: string[] = [];
+  if (Array.isArray(quota)) {
+    for (const item of quota) {
+      const name = item.provider || "渠道";
+      const rem = item.remaining ?? item.free_quota_remaining ?? item.monthly_remaining;
+      if (rem != null) lines.push(`${name} 剩余 ${rem}`);
+    }
+    return lines;
+  }
+  for (const [key, value] of Object.entries(quota)) {
+    if (typeof value === "number") {
+      lines.push(`${key} 剩余 ${value}`);
+    } else if (value && typeof value === "object") {
+      const rem = value.remaining ?? value.free_quota_remaining ?? value.monthly_remaining;
+      if (rem != null) lines.push(`${value.provider || key} 剩余 ${rem}`);
+    }
+  }
+  return lines;
+}
+
+function buildLocalSearchPlan(input: {
+  keywords: string[];
+  channels: string[];
+  countries: string[];
+  cities: string[];
+  limitPerKeyword: number;
+  gridCoverage: boolean;
+}): SearchPlanResponse {
+  const keywordCount = Math.max(1, input.keywords.length);
+  const channelCount = Math.max(1, input.channels.length);
+  const countryCount = Math.max(1, input.countries.length);
+  const citySlots = input.cities.length > 0 ? input.cities.length : 1;
+  const majorCities = input.cities.filter((c) => MAJOR_GRID_CITIES.has(c.trim().toLowerCase()));
+  const gridCount =
+    input.gridCoverage && majorCities.length > 0
+      ? majorCities.length * GRID_SUBQUERY_CAP_PER_CITY
+      : 0;
+  const cityFactor = input.gridCoverage
+    ? Math.max(citySlots, citySlots - majorCities.length + gridCount)
+    : citySlots;
+  const requests = keywordCount * channelCount * countryCount * Math.max(1, cityFactor);
+  return {
+    keywords: input.keywords,
+    channels: input.channels,
+    countries: input.countries,
+    cities: input.cities,
+    keyword_mode: "separate",
+    limit_per_keyword: input.limitPerKeyword,
+    requests,
+    max_results: requests * input.limitPerKeyword,
+    grid: {
+      enabled: input.gridCoverage,
+      subquery_count: gridCount,
+      city_count: input.cities.length,
+      cap_per_city: GRID_SUBQUERY_CAP_PER_CITY,
+    },
+    warnings: ["当前未能读取服务端搜索计划，以下为页面估算。"],
+    auto_send: false,
+  };
+}
 
 function formatTimer(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
@@ -267,7 +360,13 @@ export default function PipelinePage() {
   const [selectedCountries, setSelectedCountries] = useState<string[]>([]);
   const [selectedCities, setSelectedCities] = useState<string[]>([]);
   const [selectedChannels, setSelectedChannels] = useState<string[]>(["duckduckgo"]);
-  const [gridCoverageHintEnabled, setGridCoverageHintEnabled] = useState(false);
+  const [limitPerKeyword, setLimitPerKeyword] = useState(DEFAULT_LIMIT_PER_KEYWORD);
+  const [gridCoverage, setGridCoverage] = useState(false);
+  const [searchPlan, setSearchPlan] = useState<SearchPlanResponse | null>(null);
+  const [searchPlanLoading, setSearchPlanLoading] = useState(false);
+  const [searchPlanError, setSearchPlanError] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [collectFinished, setCollectFinished] = useState(false);
 
   // 常用搜索模板与右侧管理抽屉
   const [templates, setTemplates] = useState<SearchTemplate[]>([]);
@@ -322,7 +421,7 @@ export default function PipelinePage() {
       .then((res) => {
         const list = filterSearchableChannels(res.items);
         setPluggableChannels(list);
-        const readyIds = list.filter((c) => c.status === "ready").map((c) => c.id);
+        const readyIds = list.filter((c) => isChannelSelectable(c)).map((c) => c.id);
         if (readyIds.length > 0) {
           const preferred = ["duckduckgo", "osm_overpass"].filter((id) => readyIds.includes(id));
           setSelectedChannels((prev) => {
@@ -499,15 +598,17 @@ export default function PipelinePage() {
         shortLabel: channelShortLabel(ch.id),
         description: ch.config_hint,
         badgeText:
-          ch.status === "ready"
+          isChannelSelectable(ch)
             ? "可用"
-            : ch.status === "needs_config"
-              ? "需配 Key"
-              : ch.status === "needs_install"
-                ? "需装组件"
-                : "占位未开放",
-        badgeTone: ch.status === "ready" ? "ok" : "warn",
-        disabled: ch.status !== "ready",
+            : ch.enabled === false || ch.ui_status === "placeholder" || ch.placeholder
+              ? "占位未开放"
+              : ch.status === "needs_config"
+                ? "需配 Key"
+                : ch.status === "needs_install"
+                  ? "需装组件"
+                  : "占位未开放",
+        badgeTone: isChannelSelectable(ch) ? "ok" : "warn",
+        disabled: !isChannelSelectable(ch),
       })),
     [pluggableChannels],
   );
@@ -578,18 +679,127 @@ export default function PipelinePage() {
       channels: selectedChannels.length > 0 ? selectedChannels : undefined,
       template_id: activeTemplateId ?? undefined,
       use_keyword_search: useProfileKeywords || hasCustomsSource || cleanedKeywords.length > 0,
+      limit_per_keyword: clampLimitPerKeyword(limitPerKeyword),
+      grid_coverage: gridCoverage,
     };
+  }
+
+  const planKeywords = useMemo(() => {
+    if (cleanedKeywords.length > 0) return cleanedKeywords;
+    if (useProfileKeywords) return profileKeywords;
+    return [];
+  }, [cleanedKeywords, useProfileKeywords, profileKeywords]);
+
+  const searchPlanKey = useMemo(
+    () =>
+      JSON.stringify({
+        keywords: planKeywords,
+        channels: selectedChannels,
+        countries: selectedCountries,
+        cities: selectedCities,
+        limit: clampLimitPerKeyword(limitPerKeyword),
+        grid: gridCoverage,
+        profile_id: selectedProfileId,
+        customs: hasCustomsSource,
+      }),
+    [
+      planKeywords,
+      selectedChannels,
+      selectedCountries,
+      selectedCities,
+      limitPerKeyword,
+      gridCoverage,
+      selectedProfileId,
+      hasCustomsSource,
+    ],
+  );
+
+  useEffect(() => {
+    if (!canStart) {
+      setSearchPlan(null);
+      setSearchPlanError("");
+      setSearchPlanLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchPlanLoading(true);
+    const timer = window.setTimeout(() => {
+      const payload = {
+        profile_id: selectedProfileId ?? undefined,
+        keywords: planKeywords.length > 0 ? planKeywords : undefined,
+        keyword_mode: "separate",
+        countries: selectedCountries.length > 0 ? selectedCountries : undefined,
+        cities: selectedCities.length > 0 ? selectedCities : [],
+        target_market: selectedCountries[0] || undefined,
+        channels: selectedChannels.length > 0 ? selectedChannels : undefined,
+        limit_per_keyword: clampLimitPerKeyword(limitPerKeyword),
+        grid_coverage: gridCoverage,
+      };
+      api
+        .searchPlan(payload)
+        .then((res) => {
+          if (cancelled) return;
+          setSearchPlan(res);
+          setSearchPlanError("");
+        })
+        .catch((err: Error) => {
+          if (cancelled) return;
+          setSearchPlan(
+            buildLocalSearchPlan({
+              keywords: planKeywords,
+              channels: selectedChannels,
+              countries: selectedCountries,
+              cities: selectedCities,
+              limitPerKeyword: clampLimitPerKeyword(limitPerKeyword),
+              gridCoverage,
+            }),
+          );
+          setSearchPlanError(err.message || "搜索计划预览暂不可用");
+        })
+        .finally(() => {
+          if (!cancelled) setSearchPlanLoading(false);
+        });
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canStart, searchPlanKey]);
+
+  async function requestCollectConfirm() {
+    setError("");
+    setMessage("");
+    if (!canStart) {
+      setError("请至少输入一个英文搜索词，或在底部一键填入客户画像后再开始搜集线索。");
+      return;
+    }
+    if (!searchPlan) {
+      setSearchPlan(
+        buildLocalSearchPlan({
+          keywords: planKeywords,
+          channels: selectedChannels,
+          countries: selectedCountries,
+          cities: selectedCities,
+          limitPerKeyword: clampLimitPerKeyword(limitPerKeyword),
+          gridCoverage,
+        }),
+      );
+    }
+    setConfirmOpen(true);
   }
 
   async function startDiscovery() {
     setError("");
     setMessage("");
+    setConfirmOpen(false);
     if (!canStart) {
-      setError("请至少输入一个英文搜索词，或在底部一键填入客户画像后再开始找客户。");
+      setError("请至少输入一个英文搜索词，或在底部一键填入客户画像后再开始搜集线索。");
       return;
     }
     const startTs = Date.now();
     setBusy(true);
+    setCollectFinished(false);
     setElapsedSeconds(0);
     setLastElapsedSeconds(null);
     setProgressCollapsed(false);
@@ -629,7 +839,7 @@ export default function PipelinePage() {
           country: selectedCountries.join(", "),
           progress_pct: 12,
           found_count: 0,
-          message: `正在按平权独立模式（keyword_mode=separate）执行多源检索${
+          message: `正在按平权独立模式（keyword_mode=separate）搜集线索并写入线索池${
             selectedCities.length > 0 ? `（指定城市：${selectedCities.join("、")}）` : "（覆盖全部城市）"
           }${selectedProfile ? ` · 关联画像：${profileTitle(selectedProfile)}` : ""}…`,
           needs_human_intervention: false,
@@ -641,7 +851,7 @@ export default function PipelinePage() {
     });
 
     try {
-      const payload = buildSearchPayload();
+      const payload = { ...buildSearchPayload(), collect_only: true };
       const result = await api.runPipeline(payload);
       const totalElapsed = Math.max(1, Math.round((Date.now() - startTs) / 1000));
       setLastElapsedSeconds(totalElapsed);
@@ -653,15 +863,16 @@ export default function PipelinePage() {
         setRunProgress(fullProgress);
         needsAlert = Boolean(fullProgress.needs_human_intervention);
       }
-      // 查找完成后，无告警时自动收起滚动进度日志（支持点击重新展开）
+      // 搜集完成后，无告警时自动收起滚动进度日志（支持点击重新展开）
       setProgressCollapsed(!needsAlert);
       await ctx.refreshDash?.();
       await loadResultsAndOverview(selectedProfileId, dedupFilter, onlyMultiVerified);
+      setCollectFinished(true);
       setMessage(
-        `本次找客户已完成（用时 ${formatTimer(totalElapsed)}）：入库/更新 ${result.stats.lead_count} 家买家，生成待审核开发信 ${result.stats.needs_review} 封（严格零自动发信）。`,
+        `本次线索搜集已完成（用时 ${formatTimer(totalElapsed)}）：入库/更新 ${result.stats.lead_count} 家买家。结果已进入线索池，未自动清洗、未生成开发信（严格零自动发信）。`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "找客户运行失败");
+      setError(err instanceof Error ? err.message : "线索搜集失败");
       setRunProgress(null);
     } finally {
       setBusy(false);
@@ -690,6 +901,7 @@ export default function PipelinePage() {
       const res = await api.pipelineStep(stepKey, payload);
       if (stepKey === "collect") {
         setHasStartedCurrentRun(true);
+        setCollectFinished(true);
         if (res.run_id) {
           setActiveRunId(res.run_id);
           api
@@ -914,7 +1126,7 @@ export default function PipelinePage() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         e.preventDefault();
-                        startDiscovery();
+                        requestCollectConfirm();
                       }
                     }}
                     placeholder={
@@ -939,11 +1151,14 @@ export default function PipelinePage() {
                   type="button"
                   className="primary"
                   disabled={anyBusy}
-                  onClick={startDiscovery}
+                  onClick={requestCollectConfirm}
                   style={{ minHeight: 40, padding: "0 20px", borderRadius: 20, fontWeight: 600 }}
                 >
-                  {busy ? `查找中 ${formatTimer(elapsedSeconds)}` : "开始找客户"}
+                  {busy ? `搜集中 ${formatTimer(elapsedSeconds)}` : "开始搜集线索"}
                 </button>
+              </div>
+              <div className="collect-helper-line muted">
+                只入池，不自动清洗 / 不生成开发信。全链路零自动发信（auto_send = false）。
               </div>
 
               {keywordInputs.slice(1).map((val, idx) => {
@@ -960,7 +1175,7 @@ export default function PipelinePage() {
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
                             e.preventDefault();
-                            startDiscovery();
+                            requestCollectConfirm();
                           }
                         }}
                         placeholder="输入并列英文搜索词（平权独立检索，结果自动去重合并）"
@@ -995,7 +1210,7 @@ export default function PipelinePage() {
             {/* 行 1：已选数据源（独立成行） */}
             <div className="criteria-line">
               <div className="criteria-line-label">搜索数据源</div>
-              <div>
+              <div className="channel-limit-row">
                 <MultiSelectDropdown
                   options={channelOptions}
                   selected={selectedChannels}
@@ -1005,6 +1220,17 @@ export default function PipelinePage() {
                   maxVisibleChips={4}
                   selectAllLabel="全选可用"
                 />
+                <label className="limit-per-keyword-field">
+                  <span>每词条数</span>
+                  <input
+                    type="number"
+                    min={MIN_LIMIT_PER_KEYWORD}
+                    max={MAX_LIMIT_PER_KEYWORD}
+                    value={limitPerKeyword}
+                    onChange={(e) => setLimitPerKeyword(clampLimitPerKeyword(Number(e.target.value)))}
+                    aria-label="每词条数"
+                  />
+                </label>
               </div>
             </div>
 
@@ -1030,7 +1256,7 @@ export default function PipelinePage() {
                   </div>
                   <div>
                     <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
-                      目标城市（可选，默认全部城市）
+                      目标城市（可选，默认全部城市；指定城市后按城市坐标检索）
                     </div>
                     <CitySelectDropdown
                       countries={selectedCountries}
@@ -1040,15 +1266,14 @@ export default function PipelinePage() {
                   </div>
                 </div>
 
-                {/* 大城市场景可选「深度网格覆盖」提示说明 */}
                 <div
                   className="soft-hint"
                   style={{
                     marginTop: 8,
                     marginBottom: 0,
                     padding: "8px 12px",
-                    borderColor: hasMajorCitySelected ? "#91caff" : undefined,
-                    background: hasMajorCitySelected ? "#f0f7ff" : undefined,
+                    borderColor: hasMajorCitySelected || gridCoverage ? "#91caff" : undefined,
+                    background: hasMajorCitySelected || gridCoverage ? "#f0f7ff" : undefined,
                   }}
                 >
                   <div
@@ -1072,10 +1297,10 @@ export default function PipelinePage() {
                     >
                       <input
                         type="checkbox"
-                        checked={gridCoverageHintEnabled || hasMajorCitySelected}
-                        onChange={(e) => setGridCoverageHintEnabled(e.target.checked)}
+                        checked={gridCoverage}
+                        onChange={(e) => setGridCoverage(e.target.checked)}
                       />
-                      <span>大城市「深度网格覆盖」策略提示（可选）</span>
+                      <span>大城市深度网格覆盖</span>
                     </label>
                     {selectedCities.length > 0 ? (
                       <span className="tag" style={{ margin: 0 }}>
@@ -1087,15 +1312,58 @@ export default function PipelinePage() {
                       </span>
                     )}
                   </div>
-                  {gridCoverageHintEnabled || hasMajorCitySelected ? (
-                    <div className="muted" style={{ fontSize: 12, marginTop: 6, lineHeight: 1.55 }}>
-                      在纽约、洛杉矶、伦敦、汉堡、迪拜等商业密集大城市，单一渠道单页返回数量有限。建议勾选核心商业城市或输入细分城区（如{" "}
-                      <code>Los Angeles Downtown</code>、<code>Greater London</code>）分批检索；当关联客户画像的
-                      <strong>目标产品一致</strong>时，多次分城/跨国搜索结果将自动去重合并。
-                    </div>
-                  ) : null}
+                  <div className="muted" style={{ fontSize: 12, marginTop: 6, lineHeight: 1.55 }}>
+                    开启后，纽约、洛杉矶、伦敦、汉堡、迪拜等大城市会按坐标拆分检索。每个大城市最多 4 个分区子查询。
+                    {hasMajorCitySelected ? " 当前已选城市包含大城市，可按需打开网格覆盖。" : ""}
+                  </div>
                 </div>
               </div>
+            </div>
+
+            <div className="search-plan-panel">
+              <div className="search-plan-head">
+                <strong>搜索计划预览</strong>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {searchPlanLoading ? "正在估算请求次数…" : "开始前可核对关键词、渠道与预计调用次数"}
+                </span>
+              </div>
+              {!canStart ? (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  输入搜索词、关联画像关键词或勾选海关数据后，将显示预计请求次数。
+                </div>
+              ) : (
+                <>
+                  <div className="search-plan-stats">
+                    <span>关键词 {(searchPlan?.keywords || planKeywords).length} 个</span>
+                    <span>渠道 {(searchPlan?.channels || selectedChannels).length} 个</span>
+                    <span>
+                      国家 {(searchPlan?.countries || selectedCountries).length || "默认"} · 城市{" "}
+                      {(searchPlan?.cities || selectedCities).length || "全部"}
+                    </span>
+                    <span>预计调用 {searchPlan?.requests ?? "—"} 次</span>
+                    <span>结果上限 {searchPlan?.max_results ?? "—"} 条</span>
+                    <span>网格子查询 {gridSubqueryCount(searchPlan)} 个</span>
+                    <span>每词条数 {searchPlan?.limit_per_keyword ?? clampLimitPerKeyword(limitPerKeyword)}</span>
+                  </div>
+                  {quotaRemainingLines(searchPlan).length > 0 ? (
+                    <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                      渠道剩余额度：{quotaRemainingLines(searchPlan).join(" · ")}
+                    </div>
+                  ) : null}
+                  {searchPlanError ? (
+                    <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                      {searchPlanError}
+                    </div>
+                  ) : null}
+                  {(searchPlan?.warnings || []).length > 0 ? (
+                    <ul className="search-plan-warnings">
+                      {(searchPlan?.warnings || []).map((warn, idx) => (
+                        <li key={`${warn}-${idx}`}>{warn}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </>
+              )}
             </div>
 
             {/* 底部：一键填入画像 & 计时/辅助入口 */}
@@ -1184,9 +1452,9 @@ export default function PipelinePage() {
                   <strong>
                     {hasHumanAlert
                       ? "搜索遇到验证码 / 风控，需要人工介入"
-                      : busy
-                        ? "正在多源检索与清洗买家线索…"
-                        : `本次查找已完成（批次 #${runProgress.run_id} · 100%）`}
+                      :                       busy
+                        ? "正在多源检索并写入线索池…"
+                        : `本次搜集已完成（批次 #${runProgress.run_id} · 100%）`}
                   </strong>
                   <span className="timer-pill">
                     ⏱ {busy ? formatTimer(elapsedSeconds) : formatTimer(lastElapsedSeconds || elapsedSeconds)}
@@ -1262,6 +1530,21 @@ export default function PipelinePage() {
                   </div>
                 </>
               ) : null}
+            </div>
+          ) : null}
+
+          {collectFinished ? (
+            <div className="collect-next-steps">
+              <strong>下一步</strong>
+              <span className="muted">线索已入池，清洗与草稿需另行手动执行。</span>
+              <div className="btn-row">
+                <Link className="btn primary" to="/leads?run_id=latest">
+                  去线索池基础清洗
+                </Link>
+                <Link className="btn" to="/leads?run_id=latest">
+                  查看本批次
+                </Link>
+              </div>
             </div>
           ) : null}
 
@@ -1391,7 +1674,7 @@ export default function PipelinePage() {
                         <span className="muted">
                           {latestResults?.run_id
                             ? "当前筛选条件下没有匹配的搜索结果。"
-                            : "暂无搜索记录。在上方输入英文搜索词或底部一键填入客户画像，点击「开始找客户」即可启动。"}
+                            : "暂无搜索记录。在上方输入英文搜索词或底部一键填入客户画像，点击「开始搜集线索」即可写入线索池。"}
                         </span>
                       </td>
                     </tr>
@@ -1606,6 +1889,58 @@ export default function PipelinePage() {
           </CollapsibleSection>
         </div>
       )}
+
+      {confirmOpen ? (
+        <div className="modal-backdrop" onClick={() => setConfirmOpen(false)}>
+          <div className="modal-card search-plan-confirm" onClick={(e) => e.stopPropagation()}>
+            <h3>确认开始搜集线索</h3>
+            <p className="muted" style={{ marginTop: 0 }}>
+              本次只把结果写入线索池，不会自动清洗，也不会生成开发信。请核对搜索计划后确认。
+            </p>
+            <div className="search-plan-stats">
+              <span>关键词 {(searchPlan?.keywords || planKeywords).length} 个</span>
+              <span>渠道 {(searchPlan?.channels || selectedChannels).length} 个</span>
+              <span>
+                国家 {(searchPlan?.countries || selectedCountries).length || "默认"} · 城市{" "}
+                {(searchPlan?.cities || selectedCities).length || "全部"}
+              </span>
+              <span>预计调用 {searchPlan?.requests ?? "—"} 次</span>
+              <span>结果上限 {searchPlan?.max_results ?? "—"} 条</span>
+              <span>网格子查询 {gridSubqueryCount(searchPlan)} 个</span>
+            </div>
+            {quotaRemainingLines(searchPlan).length > 0 ? (
+              <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+                渠道剩余额度：{quotaRemainingLines(searchPlan).join(" · ")}
+              </div>
+            ) : null}
+            {(searchPlan?.warnings || []).length > 0 ? (
+              <ul className="search-plan-warnings">
+                {(searchPlan?.warnings || []).map((warn, idx) => (
+                  <li key={`confirm-${warn}-${idx}`}>{warn}</li>
+                ))}
+              </ul>
+            ) : null}
+            {searchPlanLoading ? (
+              <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+                搜索计划仍在更新，请稍候再确认。
+              </div>
+            ) : null}
+            <div className="btn-row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
+              <button type="button" onClick={() => setConfirmOpen(false)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={anyBusy || searchPlanLoading}
+                onClick={startDiscovery}
+              >
+                确认开始搜集线索
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 右侧抽屉：添加 / 管理常用搜索模板（含 cities） */}
       {tplDrawerOpen ? (

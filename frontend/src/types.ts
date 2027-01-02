@@ -175,6 +175,12 @@ export interface ProviderQuotaInfo {
   password_masked?: string;
 }
 
+export interface GosomInstallStatus {
+  ready: boolean;
+  path_label?: string;
+  install_hint?: string;
+}
+
 export interface GoogleMapsConfig {
   priority: string[];
   gmaps_provider_priority: string[];
@@ -202,6 +208,7 @@ export interface GoogleMapsConfig {
     default_enabled: boolean;
     note: string;
   };
+  gosom?: GosomInstallStatus;
   auto_send: boolean;
 }
 
@@ -406,6 +413,9 @@ export interface Lead {
   address?: string;
   contact_name?: string;
   product_keywords?: string;
+  matched_keyword?: string;
+  purchase_signals?: string[];
+  purchase_signal_score?: number | null;
   notes?: string;
   social_links?: string[];
   exclusion_flag?: string;
@@ -693,6 +703,9 @@ export interface PluggableChannel {
   requires_api_key: boolean;
   configured: boolean;
   status: "ready" | "needs_config" | "needs_install" | "pending";
+  enabled?: boolean;
+  ui_status?: string;
+  placeholder?: boolean;
   quality_note: string;
   recommended: boolean;
   config_hint: string;
@@ -952,6 +965,8 @@ export interface CrmImportCustomsResult {
   skipped_rows: number;
   suppressed_skipped: number;
   customer_ids: number[];
+  lead_ids?: number[];
+  target?: "lead_pool" | "crm" | string;
   groups?: {
     buyer_name?: string;
     hs_code?: string;
@@ -974,7 +989,71 @@ export interface CrmImportCustomersResult {
   suppressed_skipped: number;
   noise_filtered: number;
   customer_ids: number[];
+  lead_ids?: number[];
+  target?: "lead_pool" | "crm" | string;
   auto_send: boolean;
+}
+
+export type CrmImportTarget = "lead_pool" | "crm";
+
+export interface SearchPlanGrid {
+  enabled?: boolean;
+  subquery_count?: number;
+  total_subqueries?: number;
+  city_count?: number;
+  cap?: number;
+  cap_per_city?: number;
+  cities?: string[] | { city?: string; subqueries?: number; major?: boolean }[];
+}
+
+export interface SearchPlanQuotaItem {
+  provider?: string;
+  remaining?: number | null;
+  free_quota_remaining?: number | null;
+  monthly_remaining?: number | null;
+}
+
+export interface SearchPlanResponse {
+  keywords: string[];
+  channels: string[] | { id?: string; label?: string }[];
+  countries: string[];
+  cities: string[];
+  keyword_mode?: string;
+  limit_per_keyword?: number;
+  requests?: number;
+  max_results?: number;
+  grid?: SearchPlanGrid | number | null;
+  quota?: Record<string, SearchPlanQuotaItem | number | null> | SearchPlanQuotaItem[];
+  gosom?: GosomInstallStatus | boolean | null;
+  warnings?: string[];
+  auto_send?: boolean;
+}
+
+export interface SimilarBuyerItem {
+  company_name?: string;
+  website?: string;
+  domain?: string;
+  country?: string;
+  city?: string;
+  reason?: string;
+  match_reason?: string;
+  similarity_reason?: string;
+  source_channel?: string;
+  acquisition_channel?: string;
+  channel?: string;
+  sources?: string[];
+}
+
+export interface SimilarBuyersResponse {
+  source_lead?: Partial<Lead> | null;
+  queries?: string[] | { query?: string; channel?: string }[];
+  items?: SimilarBuyerItem[];
+  imported?: number | number[] | { id?: number }[];
+  imported_count?: number;
+  skipped?: number | { domain?: string; reason?: string }[];
+  auto_send?: boolean;
+  requires_human_gate?: boolean;
+  lead_ids?: number[];
 }
 
 export interface CrmActivity {

@@ -20,6 +20,8 @@ from ..services.pipeline.llm import llm_available
 from ..services.pipeline.channels import (
     ChannelConfigError,
     GOOGLE_MAPS_PENDING,
+    channel_label,
+    gosom_status_block,
     list_channels,
     list_pluggable_channels,
     normalize_channel,
@@ -29,6 +31,7 @@ from ..services.pipeline.channels import (
 from ..services.pipeline.lead_lifecycle import (
     ai_deep_enrich_leads,
     clean_and_enrich_leads,
+    normalize_ai_deep_modules,
     promote_selected_leads,
 )
 from ..services.pipeline.rpa import RpaNotInstalledError, get_rpa_status
@@ -40,10 +43,12 @@ from ..services.pipeline.runner import (
     get_latest_run_results,
     get_or_create_quick_profile,
     get_run_progress,
+    clamp_limit_per_keyword,
     normalize_cities,
     normalize_countries,
     normalize_keyword_mode,
     normalize_keywords,
+    plan_intake_calls,
     run_step,
     current_profile_id,
     decide_draft,
@@ -58,6 +63,7 @@ from ..services.pipeline.runner import (
     decide_peer_review,
     peer_review_queue,
 )
+from ..services.pipeline.similar_buyers import find_similar_buyers
 from ..services.pipeline.store import get_lead, list_leads
 from ..services.profiles import (
     annotate_record_product,
@@ -67,7 +73,13 @@ from ..services.profiles import (
     group_records_by_product,
     list_profiles,
 )
-from ..services.settings_store import get_google_maps_config, get_public_settings, update_public_settings
+from ..services.settings_store import (
+    get_google_maps_config,
+    get_provider_quotas,
+    get_public_settings,
+    get_serper_api_key,
+    update_public_settings,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["pipeline"])
 
@@ -96,6 +108,24 @@ class RunRequest(BaseModel):
     channel: str | None = None
     channels: list[str] | str | None = None
     template_id: int | None = None
+    collect_only: bool = False
+    limit_per_keyword: int | None = None
+    grid_coverage: bool = False
+
+
+class SearchPlanRequest(BaseModel):
+    profile_id: int | None = None
+    keywords: str | list[str] | None = None
+    keyword_mode: str = "separate"
+    target_market: str | None = None
+    country: str | None = None
+    countries: list[str] | str | None = None
+    city: str | None = None
+    cities: list[str] | str | None = None
+    channel: str | None = None
+    channels: list[str] | str | None = None
+    limit_per_keyword: int | None = None
+    grid_coverage: bool = False
 
 
 class StepRequest(BaseModel):
@@ -116,6 +146,8 @@ class StepRequest(BaseModel):
     run_id: str | None = None
     lead_ids: list[int] = Field(default_factory=list)
     template_id: int | None = None
+    limit_per_keyword: int | None = None
+    grid_coverage: bool = False
 
 
 class GenerateDraftsRequest(BaseModel):
@@ -155,6 +187,17 @@ class JobTransition(BaseModel):
 class PeerReviewAction(BaseModel):
     decision: str
     reason: str | None = None
+
+
+class SimilarBuyersRequest(BaseModel):
+    profile_id: int | None = None
+    channels: list[str] | str | None = None
+    limit: int | None = 10
+    countries: list[str] | str | None = None
+    import_selected: bool = Field(default=False, alias="import")
+    selected_domains: list[str] | None = None
+
+    model_config = {"populate_by_name": True}
 
 
 def _profile_id(value: int | None) -> int:
@@ -215,6 +258,22 @@ def _optional_profile_id(value: int | None) -> int | None:
         if exc.status_code == 400:
             return None
         raise
+
+
+def _annotate_lead_api(lead: dict[str, Any]) -> dict[str, Any]:
+    item = dict(lead)
+    item["matched_keyword"] = str(item.get("matched_keyword") or item.get("product_keywords") or "")
+    research = item.get("research") if isinstance(item.get("research"), dict) else {}
+    signals = item.get("purchase_signals")
+    if not isinstance(signals, list):
+        signals = research.get("purchase_signals") if isinstance(research.get("purchase_signals"), list) else []
+    item["purchase_signals"] = [str(x) for x in signals if str(x).strip()]
+    try:
+        score = int(item.get("purchase_signal_score") if item.get("purchase_signal_score") is not None else research.get("purchase_signal_score") or 0)
+    except (TypeError, ValueError):
+        score = 0
+    item["purchase_signal_score"] = max(0, min(100, score))
+    return item
 
 
 EMPTY_STATS = {
@@ -405,6 +464,9 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
             countries=countries if payload.countries else None,
             cities=cities or None,
             template_id=payload.template_id,
+            collect_only=bool(payload.collect_only),
+            limit_per_keyword=payload.limit_per_keyword,
+            grid_coverage=bool(payload.grid_coverage),
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -412,6 +474,91 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=exc.install_guide) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _search_plan_quota() -> dict[str, Any]:
+    quotas = get_provider_quotas()
+    out: dict[str, Any] = {}
+    for name, info in quotas.items():
+        if not isinstance(info, dict):
+            continue
+        out[name] = {
+            "configured": bool(info.get("configured")),
+            "remaining": info.get("free_quota_remaining"),
+            "limit": info.get("free_quota_limit"),
+            "is_free_source": bool(info.get("is_free_source")),
+        }
+    return out
+
+
+@router.post("/pipeline/search-plan")
+def api_search_plan(payload: SearchPlanRequest) -> dict[str, Any]:
+    active_channels = _ensure_channels_ok(payload.channel, payload.channels)
+    eff_market = payload.target_market or payload.country
+    try:
+        countries = normalize_countries(payload.countries, eff_market)
+        cities = normalize_cities(payload.cities, payload.city)
+        keywords = normalize_keywords(payload.keywords)
+        kw_mode = normalize_keyword_mode(payload.keyword_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    profile: dict[str, Any] = {}
+    if payload.profile_id is not None:
+        loaded = get_profile(int(payload.profile_id))
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="档案不存在")
+        profile = loaded
+    elif keywords:
+        profile = {}
+    else:
+        optional_pid = _optional_profile_id(None)
+        if optional_pid:
+            profile = get_profile(optional_pid) or {}
+
+    clamped = clamp_limit_per_keyword(payload.limit_per_keyword)
+    plan = plan_intake_calls(
+        profile,
+        keywords_override=keywords or None,
+        target_market=eff_market,
+        channel=active_channels[0] if len(active_channels) == 1 else None,
+        channels=active_channels or None,
+        countries=countries if payload.countries else None,
+        cities=cities or None,
+        keyword_mode=kw_mode,
+        limit_per_keyword=clamped,
+        grid_coverage=bool(payload.grid_coverage),
+    )
+    display_channels = [ch or "web_search" for ch in (plan.get("channels") or ["web_search"])]
+    gosom = gosom_status_block()
+    warnings: list[str] = []
+    serper_ready = bool(get_serper_api_key().strip())
+    if any(ch in {"google_search", "google_maps"} for ch in display_channels) and not serper_ready:
+        warnings.append("付费 Google 数据源未配置 serper_api_key，Google 搜索不可用；Google Maps 将优先使用免费 gosom，若不可用则回退 OpenStreetMap。")
+    if "google_maps" in display_channels and not gosom.get("ready"):
+        warnings.append(str(gosom.get("install_hint") or "尚未检测到 gosom，请将 google-maps-scraper 放到 ~/.local/bin 或 ~/go/bin。"))
+    if payload.limit_per_keyword is not None and int(payload.limit_per_keyword) != clamped:
+        warnings.append("每关键词结果上限已限制在 1 到 50 之间。")
+    if payload.grid_coverage:
+        skipped = [row["city"] for row in (plan.get("grid") or {}).get("cities") or [] if row.get("city") and not row.get("major")]
+        if skipped:
+            warnings.append("网格覆盖仅对大城市名单生效，其余城市仍按单次检索。")
+
+    return {
+        "keywords": plan.get("keywords") or [],
+        "channels": [{"id": ch, "label": channel_label(ch)} for ch in display_channels],
+        "countries": plan.get("countries") or [],
+        "cities": plan.get("cities") or [],
+        "keyword_mode": plan.get("keyword_mode") or kw_mode,
+        "limit_per_keyword": clamped,
+        "requests": int(plan.get("requests") or 0),
+        "max_results": int(plan.get("max_results") or 0),
+        "grid": plan.get("grid") or {},
+        "quota": _search_plan_quota(),
+        "gosom": gosom,
+        "warnings": warnings,
+        "auto_send": False,
+    }
 
 
 @router.get("/channels/rpa/status")
@@ -430,6 +577,7 @@ def api_pluggable_channels() -> dict[str, Any]:
         "rpa_enabled": rpa_info["enabled"],
         "install_guide": rpa_info["install_guides"],
         "google_maps_config": get_google_maps_config(),
+        "gosom": gosom_status_block(),
     }
 
 
@@ -501,6 +649,8 @@ def api_step(step: str, payload: StepRequest) -> dict[str, Any]:
                     channels=active_channels or None,
                     countries=countries if payload.countries else None,
                     cities=cities or None,
+                    limit_per_keyword=payload.limit_per_keyword,
+                    grid_coverage=bool(payload.grid_coverage),
                 ),
             }
         pid = _optional_profile_id(payload.profile_id) if not payload.profile_id else _profile_id(payload.profile_id)
@@ -840,6 +990,7 @@ def _query_leads_pool(
     if group_by_product:
         items, product_groups = group_records_by_product(items, product_map=pmap)
         items = _sort_leads(items, sort_by, sort_order)
+    items = [_annotate_lead_api(item) for item in items]
 
     stats = dict(EMPTY_STATS) if stats_pid is None else collect_stats(stats_pid, workflow_run_id=scoped_run_id)
     result: dict[str, Any] = {
@@ -1008,7 +1159,7 @@ async def api_leads_import_file(
         imported = import_rows(pid, rows, source_type="import")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    items = [lead for lid in imported["lead_ids"] if (lead := get_lead(lid)) is not None]
+    items = [_annotate_lead_api(lead) for lid in imported["lead_ids"] if (lead := get_lead(lid)) is not None]
     return {
         **imported,
         "items": items,
@@ -1040,7 +1191,7 @@ def api_leads_import(payload: ImportRequest) -> dict[str, Any]:
         imported = import_rows(pid, rows, source_type="import")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    items = [lead for lid in imported["lead_ids"] if (lead := get_lead(lid)) is not None]
+    items = [_annotate_lead_api(lead) for lid in imported["lead_ids"] if (lead := get_lead(lid)) is not None]
     return {
         **imported,
         "items": items,
@@ -1067,10 +1218,13 @@ def api_leads_clean_and_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]
 @router.post("/leads/ai-deep-enrich")
 def api_leads_ai_deep_enrich(payload: CleanAndEnrichRequest) -> dict[str, Any]:
     try:
+        if payload.modules is not None:
+            normalize_ai_deep_modules(payload.modules)
         res = ai_deep_enrich_leads(
             payload.lead_ids or None,
             profile_id=payload.profile_id,
             check_mx=payload.check_mx,
+            modules=payload.modules,
         )
         if payload.modules is not None:
             res["selected_modules"] = list(payload.modules)
@@ -1141,7 +1295,30 @@ def api_lead_detail(lead_id: int) -> dict[str, Any]:
     lead = get_lead(lead_id)
     if lead is None:
         raise HTTPException(status_code=404, detail="线索不存在")
-    return lead
+    return _annotate_lead_api(lead)
+
+
+@router.post("/leads/{lead_id}/similar-buyers")
+def api_similar_buyers(lead_id: int, payload: SimilarBuyersRequest | None = None) -> dict[str, Any]:
+    body = payload or SimilarBuyersRequest()
+    try:
+        return find_similar_buyers(
+            lead_id,
+            profile_id=body.profile_id,
+            channels=body.channels,
+            limit=body.limit,
+            countries=body.countries,
+            do_import=bool(body.import_selected),
+            selected_domains=body.selected_domains,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RpaNotInstalledError as exc:
+        raise HTTPException(status_code=400, detail=exc.install_guide) from exc
+    except ChannelConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/peer-review-queue")

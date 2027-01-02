@@ -144,7 +144,35 @@ def serialize_lead(
     else:
         item["low_completeness"] = bool(item.get("low_completeness"))
     item["source_note"] = _source_note(int(item["id"])) if item.get("id") else ""
+    item["matched_keyword"] = str(item.get("product_keywords") or "")
+    research = item.get("research") if isinstance(item.get("research"), dict) else None
+    signals, signal_score = _purchase_signals_from_research(research)
+    item["purchase_signals"] = signals
+    item["purchase_signal_score"] = signal_score
+    if research is not None:
+        research["purchase_signals"] = signals
+        research["purchase_signal_score"] = signal_score
+        item["research"] = research
     return item
+
+
+def _purchase_signals_from_research(research: dict[str, Any] | None) -> tuple[list[str], int]:
+    if not isinstance(research, dict):
+        return [], 0
+    raw = research.get("purchase_signals")
+    score_raw = research.get("purchase_signal_score")
+    if isinstance(raw, dict):
+        signals = [str(x) for x in (raw.get("signals") or raw.get("purchase_signals") or []) if str(x).strip()]
+        score_raw = raw.get("score", raw.get("purchase_signal_score", score_raw))
+    elif isinstance(raw, list):
+        signals = [str(x) for x in raw if str(x).strip()]
+    else:
+        signals = []
+    try:
+        score = max(0, min(100, int(score_raw or 0)))
+    except (TypeError, ValueError):
+        score = 0
+    return signals, score
 
 
 def _source_note(lead_id: int) -> str:
@@ -373,6 +401,7 @@ def update_lead(lead_id: int, **fields: Any) -> dict[str, Any]:
         "enrichment_json",
         "clean_stage_json",
         "match_reason",
+        "product_keywords",
     }
     list_json_fields = {
         "profile_ids_json",
@@ -509,6 +538,10 @@ def save_research(lead_id: int, research: dict[str, Any], generated_by: str) -> 
             "SELECT id FROM research_cards WHERE lead_id = ? ORDER BY id DESC LIMIT 1",
             (lead_id,),
         ).fetchone()
+        purchase_payload = {
+            "signals": list(research.get("purchase_signals") or []),
+            "score": int(research.get("purchase_signal_score") or 0),
+        }
         values = (
             research.get("summary"),
             research.get("main_business"),
@@ -519,6 +552,7 @@ def save_research(lead_id: int, research: dict[str, Any], generated_by: str) -> 
             research.get("match_reason"),
             research.get("followup_check"),
             generated_by,
+            dumps(purchase_payload),
             stamp,
         )
         if existing:
@@ -526,7 +560,8 @@ def save_research(lead_id: int, research: dict[str, Any], generated_by: str) -> 
                 """
                 UPDATE research_cards SET
                     summary=?, main_business=?, sells_similar_products=?, facts_json=?,
-                    hook_candidates_json=?, score=?, match_reason=?, followup_check=?, generated_by=?, updated_at=?
+                    hook_candidates_json=?, score=?, match_reason=?, followup_check=?, generated_by=?,
+                    purchase_signals_json=?, updated_at=?
                 WHERE id=?
                 """,
                 values + (existing["id"],),
@@ -536,9 +571,9 @@ def save_research(lead_id: int, research: dict[str, Any], generated_by: str) -> 
                 """
                 INSERT INTO research_cards (
                     lead_id, summary, main_business, sells_similar_products, facts_json,
-                    hook_candidates_json, score, match_reason, followup_check, generated_by, workspace_id,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?)
+                    hook_candidates_json, score, match_reason, followup_check, generated_by,
+                    purchase_signals_json, workspace_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?)
                 """,
                 (lead_id,) + values[:-1] + (stamp, stamp),
             )
@@ -558,6 +593,15 @@ def get_research(lead_id: int) -> dict[str, Any] | None:
         return None
     data["facts"] = loads(data.get("facts_json"), [])
     data["hook_candidates"] = loads(data.get("hook_candidates_json"), [])
+    raw_signals = loads(data.get("purchase_signals_json"), [])
+    signals, signal_score = _purchase_signals_from_research(
+        {
+            "purchase_signals": raw_signals,
+            "purchase_signal_score": raw_signals.get("score") if isinstance(raw_signals, dict) else 0,
+        }
+    )
+    data["purchase_signals"] = signals
+    data["purchase_signal_score"] = signal_score
     return data
 
 

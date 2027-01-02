@@ -706,8 +706,15 @@ def get_google_maps_config() -> dict[str, Any]:
             "default_enabled": False,
             "note": "浏览器 RPA 保留空入口，默认禁用（暂不启用）",
         },
+        "gosom": _gosom_settings_block(),
         "auto_send": False,
     }
+
+
+def _gosom_settings_block() -> dict[str, Any]:
+    from .pipeline.rpa import get_gosom_status
+
+    return get_gosom_status()
 
 
 def set_robot_report_webhook_url(webhook_url: str | None) -> None:

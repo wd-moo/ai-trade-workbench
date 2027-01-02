@@ -283,3 +283,41 @@ def test_local_cli_failure_degrades_without_500(client, fakebin):
                     json={"profile_id": seed["profile"]["id"], "mode": "local_cli"})
     assert r.status_code == 400
     assert "本机 CLI" in json.dumps(r.json(), ensure_ascii=False)
+
+
+def test_pipeline_llm_mode_a_unavailable_and_mode_c_uses_local_cli(client, fakebin, monkeypatch):
+    from app.services.pipeline import llm as pipeline_llm
+
+    client.put("/api/v1/settings", json={"ai_mode": "A"})
+    assert pipeline_llm.llm_available() is False
+
+    monkeypatch.setattr(
+        "app.services.ai.local_cli.discover_local_clis",
+        lambda custom_paths=None, hydrate=False: [
+            {"id": "gemini", "found": True, "runnable": True, "path": str(fakebin / "gemini")}
+        ],
+    )
+    client.put("/api/v1/settings", json={"ai_mode": "C", "local_cli_provider": "gemini"})
+    assert pipeline_llm.llm_available() is True
+
+    called = {"provider": None, "http": False, "completed": False}
+
+    class FakeProvider:
+        def complete(self, prompt: str) -> str:
+            called["completed"] = True
+            return '{"ok": true}'
+
+    def fake_build(mode=None):
+        called["provider"] = "build"
+        return FakeProvider()
+
+    monkeypatch.setattr(pipeline_llm, "build_provider", fake_build)
+    monkeypatch.setattr(
+        "app.services.ai.providers.OpenAICompatProvider.complete",
+        lambda self, prompt: called.__setitem__("http", True) or '{"ok": false}',
+    )
+    parsed = pipeline_llm.complete_json("return json")
+    assert parsed == {"ok": True}
+    assert called["provider"] == "build"
+    assert called["completed"] is True
+    assert called["http"] is False

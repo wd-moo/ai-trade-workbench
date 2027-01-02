@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import io
+
 from app.services.jobs import JobStateError, create_contract_job, list_events, transition_job
 from app.services.pipeline.outreach import build_drafts, conflict_hits
 from app.services.pipeline.review import review_draft
+from app.services.pipeline.store import update_lead
 
 
 HTML_OK = """
@@ -105,6 +109,9 @@ def test_pipeline_isolation_review_and_resume(client):
 
     excluded = next(item for item in leads if "alibaba.com" in (item.get("website") or ""))
     assert excluded["exclusion_flag"] != "none"
+    assert kept["lifecycle_status"] == "ready"
+    assert kept["pipeline_status"] == "needs_review"
+    assert excluded["lifecycle_status"] == "rejected"
 
     resumed = resume_pipeline(result["run"]["run_id"], fetch_fn=fake_fetch, check_mx=False)
     assert resumed["stats"]["failed"] >= 1
@@ -125,6 +132,29 @@ def test_pipeline_isolation_review_and_resume(client):
     assert "company_name" in text
     assert "auto_send" in text
     assert "false" in text
+    update_lead(kept["id"], company_name="=1+1")
+    from app.services.pipeline.store import list_contacts, replace_contacts
+
+    contacts = list_contacts(kept["id"])
+    if contacts:
+        contacts[0]["email"] = "+cmd"
+        replace_contacts(kept["id"], contacts)
+    from app.services.pipeline.store import list_drafts, update_draft
+
+    draft_id = next(d["id"] for d in list_drafts(kept["id"]) if int(d.get("round") or 0) == 0)
+    update_draft(draft_id, subject="\tSUM", body_en="@SUM(A1)")
+    formula_export = client.get("/api/v1/review-queue/export.csv")
+    formula_text = formula_export.content.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(formula_text)))
+    assert rows[0][0] == "company_name"
+    data_row = next(row for row in rows[1:] if row and row[0] in {"=1+1", "'=1+1"})
+    assert data_row[0] == "'=1+1"
+    assert data_row[3] == "'+cmd"
+    assert data_row[11].startswith("'")
+    assert data_row[12] == "'@SUM(A1)"
+    assert "=1+1" not in {cell for row in rows for cell in row}
+    assert "+cmd" not in {cell for row in rows for cell in row}
+    assert "@SUM(A1)" not in {cell for row in rows for cell in row}
 
     spec = client.get("/openapi.json").json()
     joined = " ".join(p for p in spec.get("paths", {}) if p != "/api/v1/settings/sender-email")
@@ -983,3 +1013,59 @@ def test_mode_b_followups_missing_round_do_not_fail_lead(client, monkeypatch):
     assert lead.get("pipeline_status") != "failed"
     follow_ups = [item for item in lead["drafts"] if int(item.get("round") or 0) > 0]
     assert sorted(int(item["round"]) for item in follow_ups) == [1, 2, 3]
+
+
+def test_pipeline_writes_lifecycle_and_default_promote(client):
+    pid = _seed(client)
+    from app.services.pipeline.runner import run_pipeline
+    from app.services.pipeline.store import update_lead as store_update
+
+    result = run_pipeline(
+        pid,
+        rows=[
+            {"company_name": "Blue Wave Products", "website": "https://bluewaveproducts.com/", "country": "United States"},
+            {"company_name": "Alibaba", "website": "https://www.alibaba.com/", "country": ""},
+        ],
+        fetch_fn=fake_fetch,
+        check_mx=False,
+    )
+    assert result["stats"]["auto_send"] is False
+    leads = client.get("/api/v1/leads", params={"run_id": "all"}).json()["items"]
+    buyer = next(item for item in leads if "bluewaveproducts.com" in (item.get("website") or ""))
+    excluded = next(item for item in leads if "alibaba.com" in (item.get("website") or ""))
+    assert buyer["lifecycle_status"] == "ready"
+    assert buyer["pipeline_status"] == "needs_review"
+    assert excluded["lifecycle_status"] == "rejected"
+
+    ready = client.get("/api/v1/leads", params={"run_id": "all", "lifecycle_status": "ready"}).json()["items"]
+    assert any(item["id"] == buyer["id"] for item in ready)
+
+    promoted = client.post("/api/v1/leads/promote", json={"lead_ids": [buyer["id"]], "profile_id": pid})
+    assert promoted.status_code == 200, promoted.text
+    body = promoted.json()
+    assert body["promoted"] >= 1
+    assert client.get(f"/api/v1/leads/{buyer['id']}").json()["lifecycle_status"] == "promoted"
+
+    run_pipeline(
+        pid,
+        rows=[{"company_name": "Blue Wave Products", "website": "https://bluewaveproducts.com/", "country": "United States"}],
+        fetch_fn=fake_fetch,
+        check_mx=False,
+    )
+    store_update(buyer["id"], lifecycle_status="promoted")
+    from app.services.pipeline.runner import process_lead
+
+    process_lead(buyer["id"], {"id": pid, **(client.get(f"/api/v1/profiles/{pid}").json())}, result["run"]["run_id"], fake_fetch, check_mx=False)
+    assert client.get(f"/api/v1/leads/{buyer['id']}").json()["lifecycle_status"] == "promoted"
+
+    imported = client.post(
+        "/api/v1/pipeline/import",
+        json={"profile_id": pid, "csv_text": "company_name,website\nIntake Only,https://intake-only.example.test/\n"},
+    )
+    assert imported.status_code == 200, imported.text
+    intake = next(
+        item
+        for item in client.get("/api/v1/leads", params={"run_id": "all"}).json()["items"]
+        if "intake-only.example.test" in (item.get("website") or "")
+    )
+    assert intake["lifecycle_status"] == "raw"

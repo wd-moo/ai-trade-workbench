@@ -433,6 +433,116 @@ _CITY_ALIASES = ("city", "城市", "所在城市")
 _SOURCE_ALIASES = ("source", "sourcelabel", "channel", "origin", "exhibition", "来源", "来源渠道", "获客途径", "展会")
 _NOTE_ALIASES = ("notes", "note", "remark", "remarks", "booth", "address", "备注", "展位号", "地址")
 
+ALLOWED_IMPORT_TARGETS = frozenset({"lead_pool", "crm"})
+_LEAD_POOL_IMPORT_BATCH = 200
+
+
+def resolve_import_target(
+    *,
+    target: str | None = None,
+    into_lead_pool: bool | None = None,
+    direct_import: bool = False,
+) -> str:
+    """解析海关/名录导入去向。direct_import=True 表示显式写入 CRM，并覆盖 target。"""
+    if direct_import:
+        return "crm"
+    if into_lead_pool is True:
+        return "lead_pool"
+    if into_lead_pool is False:
+        return "crm"
+    raw = str(target or "lead_pool").strip().lower() or "lead_pool"
+    if raw not in ALLOWED_IMPORT_TARGETS:
+        raise ValueError("导入目标仅支持 lead_pool 或 crm")
+    return raw
+
+
+def _import_rows_to_lead_pool(
+    profile_id: int | None,
+    rows: list[dict[str, Any]],
+    *,
+    source_type: str,
+) -> dict[str, Any]:
+    from ..pipeline.runner import import_rows
+
+    created = 0
+    duplicates = 0
+    merged_enriched = 0
+    duplicate_unchanged = 0
+    suppressed_skipped = 0
+    noise_filtered = 0
+    lead_ids: list[int] = []
+    skipped_records: list[dict[str, Any]] = []
+    if not rows:
+        return {
+            "created": 0,
+            "duplicates": 0,
+            "merged_enriched": 0,
+            "duplicate_unchanged": 0,
+            "suppressed_skipped": 0,
+            "noise_filtered": 0,
+            "lead_ids": [],
+            "skipped_records": [],
+        }
+    for start in range(0, len(rows), _LEAD_POOL_IMPORT_BATCH):
+        chunk = rows[start : start + _LEAD_POOL_IMPORT_BATCH]
+        imported = import_rows(profile_id, chunk, source_type=source_type)
+        created += int(imported.get("created") or 0)
+        duplicates += int(imported.get("duplicates") or 0)
+        merged_enriched += int(imported.get("merged_enriched") or 0)
+        duplicate_unchanged += int(imported.get("duplicate_unchanged") or 0)
+        suppressed_skipped += int(imported.get("suppressed_skipped") or 0)
+        noise_filtered += int(imported.get("noise_filtered") or 0)
+        for lid in imported.get("lead_ids") or []:
+            lid_i = int(lid)
+            if lid_i not in lead_ids:
+                lead_ids.append(lid_i)
+        skipped_records.extend(imported.get("skipped_records") or [])
+    return {
+        "created": created,
+        "duplicates": duplicates,
+        "merged_enriched": merged_enriched,
+        "duplicate_unchanged": duplicate_unchanged,
+        "suppressed_skipped": suppressed_skipped,
+        "noise_filtered": noise_filtered,
+        "lead_ids": lead_ids,
+        "skipped_records": skipped_records,
+    }
+
+
+def _lead_pool_import_response(
+    *,
+    channel: str,
+    source_label: str,
+    direct_import: bool,
+    input_rows: int,
+    imported: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged = int(imported.get("duplicates") or 0)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "channel": channel,
+        "source_label": source_label,
+        "direct_import": bool(direct_import),
+        "target": "lead_pool",
+        "needs_cleaning": True,
+        "input_rows": input_rows,
+        "created": int(imported.get("created") or 0),
+        "updated": merged,
+        "merged": merged,
+        "merged_enriched": int(imported.get("merged_enriched") or 0),
+        "duplicate_unchanged": int(imported.get("duplicate_unchanged") or 0),
+        "suppressed_skipped": int(imported.get("suppressed_skipped") or 0),
+        "noise_filtered": int(imported.get("noise_filtered") or 0),
+        "customer_ids": [],
+        "lead_ids": list(imported.get("lead_ids") or []),
+        "cleaning_recommended": True,
+        "auto_send": False,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
 
 def import_customs_records(
     profile_id: int | None,
@@ -440,9 +550,11 @@ def import_customs_records(
     *,
     source_label: str = "海关提单数据",
     direct_import: bool = False,
+    target: str = "lead_pool",
     workspace_id: str = WORKSPACE_ID,
 ) -> dict[str, Any]:
     eff_pid = safe_optional_profile_id(profile_id)
+    eff_target = resolve_import_target(target=target, direct_import=direct_import)
     if not rows:
         raise ValueError("没有可导入的海关数据行")
     if len(rows) > MAX_CRM_IMPORT_ROWS:
@@ -470,6 +582,9 @@ def import_customs_records(
         ship_date = _pick_field(mapped, _DATE_ALIASES)[:32]
         website, domain = _optional_clean_website(_pick_field(mapped, _WEBSITE_ALIASES))
         email = _optional_clean_email(_pick_field(mapped, _EMAIL_ALIASES))
+        city = _pick_field(mapped, _CITY_ALIASES)
+        phone = _pick_field(mapped, _PHONE_ALIASES)
+        contact = _pick_field(mapped, _CONTACT_ALIASES)
 
         g_key = (buyer_key, hs_key)
         bucket = grouped.get(g_key)
@@ -484,9 +599,12 @@ def import_customs_records(
                 "latest_date": "",
                 "products": [],
                 "country": _safe_text(country, 64),
+                "city": _safe_text(city, 64),
                 "website": website,
                 "domain": domain,
                 "email": email,
+                "phone": _safe_text(phone, 40),
+                "contact_name": _safe_text(contact, 80),
             }
             grouped[g_key] = bucket
         bucket["shipment_count"] += 1
@@ -500,11 +618,17 @@ def import_customs_records(
                 bucket["products"].append(safe_prod)
         if country and not bucket["country"]:
             bucket["country"] = _safe_text(country, 64)
+        if city and not bucket["city"]:
+            bucket["city"] = _safe_text(city, 64)
         if website and not bucket["website"]:
             bucket["website"] = website
             bucket["domain"] = domain
         if email and not bucket["email"]:
             bucket["email"] = email
+        if phone and not bucket["phone"]:
+            bucket["phone"] = _safe_text(phone, 40)
+        if contact and not bucket["contact_name"]:
+            bucket["contact_name"] = _safe_text(contact, 80)
 
     if not grouped:
         raise ValueError("未识别到有效的采购商名称列（支持 buyer_name / company_name / importer / 采购商 / 进口商 等列名）")
@@ -513,6 +637,77 @@ def import_customs_records(
     buyers: dict[str, list[dict[str, Any]]] = {}
     for bucket in grouped.values():
         buyers.setdefault(bucket["buyer_key"], []).append(bucket)
+
+    if eff_target == "lead_pool":
+        lead_rows: list[dict[str, Any]] = []
+        merged_groups_out: list[dict[str, Any]] = []
+        for _buyer_key, buckets in buyers.items():
+            first = buckets[0]
+            domain = next((b["domain"] for b in buckets if b["domain"]), "")
+            website = next((b["website"] for b in buckets if b["website"]), "")
+            country = next((b["country"] for b in buckets if b["country"]), "")
+            city = next((b.get("city") for b in buckets if b.get("city")), "")
+            email = next((b["email"] for b in buckets if b["email"]), "")
+            phone = next((b.get("phone") for b in buckets if b.get("phone")), "")
+            contact_name = next((b.get("contact_name") for b in buckets if b.get("contact_name")), "")
+            products: list[str] = []
+            hs_codes: list[str] = []
+            for b in buckets:
+                merged_groups_out.append(
+                    {
+                        "company_name": b["company_name"],
+                        "hs_key": b["hs_key"],
+                        "hs_code": b["hs_code"],
+                        "shipment_count": b["shipment_count"],
+                        "total_amount_usd": b["total_amount_usd"],
+                        "latest_date": b["latest_date"],
+                        "products": list(b["products"]),
+                    }
+                )
+                if b.get("hs_code") and b["hs_code"] not in hs_codes:
+                    hs_codes.append(b["hs_code"])
+                for prod in b.get("products") or []:
+                    if prod and prod not in products and len(products) < 5:
+                        products.append(prod)
+            notes = _safe_text(
+                f"海关提单导入 · {safe_source} 归并 {len(buckets)} 组",
+                300,
+            )
+            product_bits = [p for p in products if p]
+            if hs_codes:
+                product_bits.append("HS " + ", ".join(hs_codes))
+            lead_rows.append(
+                {
+                    "company_name": first["company_name"],
+                    "website": website,
+                    "domain": domain,
+                    "country": country,
+                    "city": city,
+                    "email": email,
+                    "phone": phone,
+                    "contact_name": contact_name,
+                    "notes": notes,
+                    "product_keywords": _safe_text(" / ".join(product_bits), 200),
+                    "acquisition_channel": "customs_import",
+                    "source_type": "customs_import",
+                    "source_name": safe_source,
+                    "source_label": safe_source,
+                    "_from_discovery": True,
+                }
+            )
+        imported = _import_rows_to_lead_pool(eff_pid, lead_rows, source_type="customs_import")
+        return _lead_pool_import_response(
+            channel="customs_import",
+            source_label=safe_source,
+            direct_import=direct_import,
+            input_rows=len(rows),
+            imported=imported,
+            extra={
+                "merged_groups": len(merged_groups_out),
+                "skipped_rows": skipped_rows,
+                "groups": merged_groups_out,
+            },
+        )
 
     created = 0
     updated = 0
@@ -663,6 +858,7 @@ def import_customs_records(
         "channel": "customs_import",
         "source_label": safe_source,
         "direct_import": bool(direct_import),
+        "target": "crm",
         "needs_cleaning": True,
         "input_rows": len(rows),
         "merged_groups": len(merged_groups_out),
@@ -685,9 +881,11 @@ def import_customer_directory(
     source_label: str = "客户名单导入",
     source_channel: str = "customer_import",
     direct_import: bool = False,
+    target: str = "lead_pool",
     workspace_id: str = WORKSPACE_ID,
 ) -> dict[str, Any]:
     eff_pid = safe_optional_profile_id(profile_id)
+    eff_target = resolve_import_target(target=target, direct_import=direct_import)
     if not rows:
         raise ValueError("没有可导入的客户名单行")
     if len(rows) > MAX_CRM_IMPORT_ROWS:
@@ -699,6 +897,84 @@ def import_customer_directory(
     if normalized_ch == "unknown":
         normalized_ch = "customer_import"
     default_label = _safe_text(source_label or "客户名单导入", 80) or "客户名单导入"
+
+    if eff_target == "lead_pool":
+        lead_rows: list[dict[str, Any]] = []
+        skipped = 0
+        noise_filtered = 0
+        for raw_row in rows:
+            if not isinstance(raw_row, dict):
+                skipped += 1
+                continue
+            mapped = {_norm_col_key(str(k)): v for k, v in raw_row.items() if k is not None}
+            raw_name = _pick_field(mapped, _BUYER_ALIASES)
+            raw_site = _pick_field(mapped, _WEBSITE_ALIASES)
+            email = _optional_clean_email(_pick_field(mapped, _EMAIL_ALIASES))
+            phone = _pick_field(mapped, _PHONE_ALIASES)
+            city = _pick_field(mapped, _CITY_ALIASES)
+            country_raw = _pick_field(mapped, _COUNTRY_ALIASES)
+            contact_raw = _pick_field(mapped, _CONTACT_ALIASES)
+            product_interest = _pick_field(mapped, _PRODUCT_ALIASES)
+            raw_note = _pick_field(mapped, _NOTE_ALIASES)
+            cand = prepare_candidate(
+                {
+                    "company_name": raw_name,
+                    "website": raw_site,
+                    "email": email,
+                    "phone": phone,
+                    "city": city,
+                    "country": country_raw,
+                    "contact_name": contact_raw,
+                    "address": raw_note,
+                    "acquisition_channel": normalized_ch,
+                },
+                default_channel=normalized_ch,
+            )
+            if cand["noise_filtered"] and not normalize_company_key(raw_name):
+                noise_filtered += 1
+                continue
+            if not cand["company_key"] and not cand["domain"]:
+                skipped += 1
+                continue
+            company_name = _safe_text(cand["company_name"], 160)
+            country = _safe_text(country_raw, 64)
+            contact = _safe_text(contact_raw, 80)
+            row_source = _safe_text(_pick_field(mapped, _SOURCE_ALIASES), 80) or default_label
+            notes = _safe_text(f"展会名录导入 · {row_source}", 300)
+            lead_rows.append(
+                {
+                    "company_name": company_name,
+                    "website": cand["website"] or raw_site,
+                    "domain": cand["domain"],
+                    "country": country,
+                    "city": _safe_text(city, 64),
+                    "email": cand["email"],
+                    "phone": _safe_text(cand["phone"] or phone, 40),
+                    "contact_name": contact,
+                    "address": _safe_text(raw_note, 200),
+                    "notes": notes,
+                    "product_keywords": _safe_text(product_interest, 160),
+                    "acquisition_channel": "customer_import",
+                    "source_type": "customer_import",
+                    "source_name": row_source,
+                    "source_label": row_source,
+                    "_from_discovery": True,
+                }
+            )
+        if not lead_rows and skipped == 0 and noise_filtered == 0:
+            raise ValueError("未识别到有效的客户公司名称列（支持 company_name / name / 公司名 / 客户名称 等列名）")
+        if not lead_rows and skipped + noise_filtered == len(rows):
+            raise ValueError("未识别到有效的客户公司名称列（支持 company_name / name / 公司名 / 客户名称 等列名）")
+        imported = _import_rows_to_lead_pool(eff_pid, lead_rows, source_type="customer_import")
+        imported["noise_filtered"] = int(imported.get("noise_filtered") or 0) + noise_filtered
+        return _lead_pool_import_response(
+            channel=normalized_ch,
+            source_label=default_label,
+            direct_import=direct_import,
+            input_rows=len(rows),
+            imported=imported,
+            extra={"skipped": skipped, "items": []},
+        )
 
     created = 0
     updated = 0
@@ -866,6 +1142,7 @@ def import_customer_directory(
         "channel": normalized_ch,
         "source_label": default_label,
         "direct_import": bool(direct_import),
+        "target": "crm",
         "needs_cleaning": True if direct_import else any(bool(x.get("needs_cleaning")) for x in imported_items),
         "input_rows": len(rows),
         "created": created,
@@ -881,6 +1158,58 @@ def import_customer_directory(
     }
 
 
+def _load_customs_source_rows(
+    profile_id: int | None,
+    workspace_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """读取已入库海关提单：CRM 客户库与线索池两处都要查。
+
+    默认导入去向已改为线索池，只查 crm_customers 会漏掉新导入的提单。
+    """
+    from ...db import get_conn, row_to_dict
+
+    crm_sql = (
+        "SELECT * FROM crm_customers WHERE workspace_id = ? "
+        "AND (acquisition_channel = 'customs_import' OR customs_summary_json IS NOT NULL)"
+    )
+    lead_sql = (
+        "SELECT * FROM leads WHERE workspace_id = ? "
+        "AND (acquisition_channel = 'customs_import' OR source_type = 'customs_import')"
+    )
+    crm_params: list[Any] = [workspace_id]
+    lead_params: list[Any] = [workspace_id]
+    if profile_id:
+        # 优先当前档案，同时允许同工作空间已导入的海关提单库被跨轮次检索
+        crm_sql += " ORDER BY CASE WHEN profile_id = ? THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT 500"
+        lead_sql += " ORDER BY CASE WHEN profile_id = ? THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT 500"
+        crm_params.append(int(profile_id))
+        lead_params.append(int(profile_id))
+    else:
+        crm_sql += " ORDER BY updated_at DESC, id DESC LIMIT 500"
+        lead_sql += " ORDER BY updated_at DESC, id DESC LIMIT 500"
+    with get_conn() as conn:
+        crm_rows = [row_to_dict(r) or {} for r in conn.execute(crm_sql, crm_params).fetchall()]
+        lead_rows = [row_to_dict(r) or {} for r in conn.execute(lead_sql, lead_params).fetchall()]
+        if lead_rows:
+            ids = [int(r["id"]) for r in lead_rows if r.get("id") is not None]
+            emails: dict[int, str] = {}
+            for start in range(0, len(ids), 200):
+                chunk = ids[start : start + 200]
+                marks = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT lead_id, email FROM contacts WHERE lead_id IN ({marks}) AND email IS NOT NULL AND email != ''",
+                    tuple(chunk),
+                ).fetchall():
+                    lid = int(row["lead_id"])
+                    if lid not in emails:
+                        emails[lid] = str(row["email"])
+            for lead in lead_rows:
+                lid = lead.get("id")
+                if lid is not None and int(lid) in emails:
+                    lead["email"] = emails[int(lid)]
+    return crm_rows, lead_rows
+
+
 def search_imported_customs_db(
     profile_id: int | None,
     *,
@@ -889,19 +1218,11 @@ def search_imported_customs_db(
     limit: int = 30,
     workspace_id: str = WORKSPACE_ID,
 ) -> list[dict[str, Any]]:
-    """从已导入本地海关数据（crm_customers 中 customs_import 记录）按关键词/HS 编码与国家联合检索候选买家。"""
-    from ...db import get_conn, loads, row_to_dict
+    """从已导入本地海关数据（客户库与线索池）按关键词/HS 编码与国家联合检索候选买家。"""
+    from ...db import loads
 
-    sql = "SELECT * FROM crm_customers WHERE workspace_id = ? AND (acquisition_channel = 'customs_import' OR customs_summary_json IS NOT NULL)"
-    params: list[Any] = [workspace_id]
-    if profile_id:
-        # 优先当前档案，同时允许同工作空间已导入的海关提单库被跨轮次检索
-        sql += " ORDER BY CASE WHEN profile_id = ? THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT 500"
-        params.append(int(profile_id))
-    else:
-        sql += " ORDER BY updated_at DESC, id DESC LIMIT 500"
-    with get_conn() as conn:
-        rows = [row_to_dict(r) or {} for r in conn.execute(sql, params).fetchall()]
+    crm_rows, lead_rows = _load_customs_source_rows(profile_id, workspace_id)
+    rows = crm_rows + lead_rows
 
     norm_countries = {
         normalize_location_token(c, "")[0]
@@ -924,6 +1245,7 @@ def search_imported_customs_db(
             [
                 str(row.get("company_name") or ""),
                 " ".join(str(x) for x in hs_list),
+                str(row.get("product_keywords") or ""),
                 str(row.get("notes") or ""),
                 " ".join(
                     " ".join(str(p) for p in (g.get("products") or [])) + " " + str(g.get("hs_code") or "")

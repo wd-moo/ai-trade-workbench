@@ -182,6 +182,26 @@ export const api = {
       "/api/v1/pipeline/run",
       { method: "POST", body: JSON.stringify(payload) },
     ),
+  searchPlan: (payload: Record<string, unknown>) =>
+    request<import("./types").SearchPlanResponse>("/api/v1/pipeline/search-plan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  similarBuyers: (
+    leadId: number,
+    payload: {
+      profile_id?: number | null;
+      channels?: string[];
+      limit?: number;
+      countries?: string[];
+      import?: boolean;
+      selected_domains?: string[];
+    } = {},
+  ) =>
+    request<import("./types").SimilarBuyersResponse>(`/api/v1/leads/${leadId}/similar-buyers`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   resumePipeline: (runId: string) =>
     request<{ stats: import("./types").PipelineStats }>(`/api/v1/pipeline/runs/${runId}/resume`, {
       method: "POST",
@@ -433,13 +453,20 @@ export const api = {
     ),
   importCustomsFile: (
     file: File,
-    options?: { profileId?: number | null; sourceLabel?: string; directImport?: boolean },
+    options?: {
+      profileId?: number | null;
+      sourceLabel?: string;
+      directImport?: boolean;
+      target?: import("./types").CrmImportTarget;
+    },
   ) => {
     const form = new FormData();
     form.append("file", file);
     if (options?.profileId) form.append("profile_id", String(options.profileId));
     if (options?.sourceLabel) form.append("source_label", options.sourceLabel);
     if (options?.directImport) form.append("direct_import", "true");
+    if (options?.target) form.append("target", options.target);
+    if (options?.target === "lead_pool") form.append("into_lead_pool", "true");
     return request<import("./types").CrmImportCustomsResult>("/api/v1/crm/import/customs", {
       method: "POST",
       body: form,
@@ -450,6 +477,8 @@ export const api = {
     profile_id?: number | null;
     source_label?: string;
     direct_import?: boolean;
+    target?: import("./types").CrmImportTarget;
+    into_lead_pool?: boolean;
   }) =>
     request<import("./types").CrmImportCustomsResult>("/api/v1/crm/import/customs", {
       method: "POST",
@@ -462,6 +491,7 @@ export const api = {
       sourceLabel?: string;
       sourceChannel?: string;
       directImport?: boolean;
+      target?: import("./types").CrmImportTarget;
     },
   ) => {
     const form = new FormData();
@@ -470,6 +500,8 @@ export const api = {
     if (options?.sourceLabel) form.append("source_label", options.sourceLabel);
     if (options?.sourceChannel) form.append("source_channel", options.sourceChannel);
     if (options?.directImport) form.append("direct_import", "true");
+    if (options?.target) form.append("target", options.target);
+    if (options?.target === "lead_pool") form.append("into_lead_pool", "true");
     return request<import("./types").CrmImportCustomersResult>("/api/v1/crm/import/customers", {
       method: "POST",
       body: form,
@@ -481,6 +513,8 @@ export const api = {
     source_label?: string;
     source_channel?: string;
     direct_import?: boolean;
+    target?: import("./types").CrmImportTarget;
+    into_lead_pool?: boolean;
   }) =>
     request<import("./types").CrmImportCustomersResult>("/api/v1/crm/import/customers", {
       method: "POST",

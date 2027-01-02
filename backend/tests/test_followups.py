@@ -133,6 +133,17 @@ def test_suppression_blocks_email_and_domain(client):
     assert mark.status_code == 400
 
 
+def test_suppression_import_rejects_501_rows_without_partial_write(client):
+    _seed_baoyang(client)
+    before = client.get("/api/v1/suppression").json()["items"]
+    lines = ["email,reason"] + [f"row{i}@block-cap.test,manual_block" for i in range(501)]
+    imported = client.post("/api/v1/suppression/import", json={"csv_text": "\n".join(lines)})
+    assert imported.status_code == 400
+    after = client.get("/api/v1/suppression").json()["items"]
+    assert after == before
+    assert not any("block-cap.test" in str(item.get("match_value") or item.get("email") or "") for item in after)
+
+
 def test_suppression_csv_search_and_remove(client):
     _seed_baoyang(client)
     imported = client.post(
@@ -377,10 +388,14 @@ def test_due_csv_skips_blocked_and_escapes_formula(client):
     text = export.content.decode("utf-8-sig")
     assert "Best price guaranteed." not in text
     assert "review_decision" in text
+    from app.services.export import safe_cell
+
     assert _csv_cell("=CMD()") == "'=CMD()"
     assert _csv_cell("+123") == "'+123"
     assert _csv_cell("-1") == "'-1"
     assert _csv_cell("@sum") == "'@sum"
+    for sample in ("=1+1", "＝1+1", "  @SUM(A1)", "\tTAB"):
+        assert _csv_cell(sample) == safe_cell(sample)
 
 
 def test_suppression_is_isolated_by_profile(client):

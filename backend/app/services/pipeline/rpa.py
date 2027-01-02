@@ -137,6 +137,43 @@ def validate_gmaps_scraper_path(raw_path: Any) -> str:
     return real
 
 
+GOSOM_INSTALL_HINT = "请将 gosom 的 google-maps-scraper 可执行文件放到 ~/.local/bin 或 ~/go/bin。"
+
+
+def _gosom_path_label(cli_path: str) -> str:
+    """只返回受信目录标签，避免把完整家目录路径暴露给前端。"""
+    if not cli_path:
+        return ""
+    try:
+        parent = os.path.realpath(os.path.dirname(cli_path))
+    except OSError:
+        parent = os.path.dirname(cli_path)
+    home = Path.home()
+    labels = (
+        (os.path.realpath(str(home / ".local/bin")), "~/.local/bin"),
+        (os.path.realpath(str(home / "go/bin")), "~/go/bin"),
+        (os.path.realpath(str(home / "bin")), "~/bin"),
+        (os.path.realpath("/opt/homebrew/bin"), "/opt/homebrew/bin"),
+        (os.path.realpath("/usr/local/bin"), "/usr/local/bin"),
+    )
+    for root, label in labels:
+        if parent == root:
+            return label
+    return "trusted-bin"
+
+
+def get_gosom_status() -> dict[str, Any]:
+    from ..settings_store import get_public_settings
+
+    configured = str(get_public_settings().get("gmaps_scraper_cli_path") or "").strip()
+    cli = _discover_gmaps_scraper_cli(configured)
+    return {
+        "ready": bool(cli),
+        "path_label": _gosom_path_label(cli) if cli else "",
+        "install_hint": GOSOM_INSTALL_HINT,
+    }
+
+
 def _discover_gmaps_scraper_cli(configured_path: str = "") -> str:
     if local_cli_disabled():
         return ""

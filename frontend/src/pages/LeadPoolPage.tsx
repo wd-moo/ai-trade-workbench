@@ -6,6 +6,7 @@ import {
   ALL_CHANNEL_FILTER_OPTIONS,
   COUNTRY_OPTIONS,
   DEDUP_LABEL_MAP,
+  channelShortLabel,
   formatDateTimeShort,
   profileLinkedCount,
 } from "../constants";
@@ -20,6 +21,8 @@ import type {
   LeadsAnalyticsResponse,
   PeerReviewItem,
   Profile,
+  SimilarBuyerItem,
+  SimilarBuyersResponse,
   WorkflowRun,
 } from "../types";
 
@@ -103,7 +106,7 @@ function getLeadLifecycle(lead: Lead): string {
   if (lead.status === "excluded" || lead.status === "suppressed" || lead.tier === "excluded") {
     return "rejected";
   }
-  if (lead.peer_review_status === "pending" || lead.pipeline_status === "needs_review") {
+  if (lead.peer_review_status === "pending" || lead.business_role === "peer_suspected") {
     return "needs_review";
   }
   if (
@@ -120,6 +123,49 @@ function getLeadLifecycle(lead: Lead): string {
 function pickPrimaryContact(lead: Lead): Contact | undefined {
   const list = lead.contacts || [];
   return list.find((c) => Boolean(c.email)) || list[0];
+}
+
+function matchedKeywordLabel(lead: Lead): string {
+  return (lead.matched_keyword || lead.product_keywords || "").trim() || "—";
+}
+
+function purchaseSignalList(lead: Lead): string[] {
+  if (Array.isArray(lead.purchase_signals)) {
+    return lead.purchase_signals.map((item) => String(item).trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function similarItemDomain(item: SimilarBuyerItem): string {
+  if (item.domain) return item.domain;
+  const site = item.website || "";
+  try {
+    return site ? new URL(site.startsWith("http") ? site : `https://${site}`).hostname : "";
+  } catch {
+    return site.replace(/^https?:\/\//, "").split("/")[0] || "";
+  }
+}
+
+function similarQueryText(queries: SimilarBuyersResponse["queries"]): string[] {
+  if (!queries) return [];
+  return queries
+    .map((item) => (typeof item === "string" ? item : item.query || ""))
+    .map((text) => text.trim())
+    .filter(Boolean);
+}
+
+function similarImportedCount(res: SimilarBuyersResponse): number {
+  if (typeof res.imported_count === "number") return res.imported_count;
+  if (typeof res.imported === "number") return res.imported;
+  if (Array.isArray(res.imported)) return res.imported.length;
+  if (Array.isArray(res.lead_ids)) return res.lead_ids.length;
+  return 0;
+}
+
+function similarSkippedCount(res: SimilarBuyersResponse): number {
+  if (typeof res.skipped === "number") return res.skipped;
+  if (Array.isArray(res.skipped)) return res.skipped.length;
+  return 0;
 }
 
 export default function LeadPoolPage() {
@@ -194,6 +240,12 @@ export default function LeadPoolPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+
+  const [similarLead, setSimilarLead] = useState<Lead | null>(null);
+  const [similarResult, setSimilarResult] = useState<SimilarBuyersResponse | null>(null);
+  const [similarSelected, setSimilarSelected] = useState<string[]>([]);
+  const [similarBusy, setSimilarBusy] = useState(false);
+  const [similarImported, setSimilarImported] = useState<number | null>(null);
 
   // 监听 URL 参数变化（例如从客户管理点「去数据清洗」或「前往线索池导入」跳转过来）
   useEffect(() => {
@@ -603,6 +655,60 @@ export default function LeadPoolPage() {
     );
   }
 
+  async function openSimilarBuyers(lead: Lead) {
+    setSimilarLead(lead);
+    setSimilarResult(null);
+    setSimilarSelected([]);
+    setSimilarImported(null);
+    setSimilarBusy(true);
+    setError("");
+    try {
+      const res = await api.similarBuyers(lead.id, {
+        profile_id: lead.profile_id ?? (profileFilter !== "all" ? Number(profileFilter) : undefined),
+        limit: 10,
+        import: false,
+      });
+      setSimilarResult(res);
+      const domains = (res.items || []).map(similarItemDomain).filter(Boolean);
+      setSimilarSelected(domains);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "查找相似买家失败");
+    } finally {
+      setSimilarBusy(false);
+    }
+  }
+
+  async function importSimilarBuyers() {
+    if (!similarLead) return;
+    if (similarSelected.length === 0) {
+      setError("请至少勾选 1 家相似买家再加入线索池");
+      return;
+    }
+    setSimilarBusy(true);
+    setError("");
+    try {
+      const res = await api.similarBuyers(similarLead.id, {
+        profile_id: similarLead.profile_id ?? (profileFilter !== "all" ? Number(profileFilter) : undefined),
+        limit: 10,
+        import: true,
+        selected_domains: similarSelected,
+      });
+      setSimilarResult(res);
+      const importedCount = similarImportedCount(res);
+      const skippedCount = similarSkippedCount(res);
+      setSimilarImported(importedCount);
+      setMessage(
+        `已将 ${importedCount} 家相似买家加入线索池${skippedCount ? `，跳过 ${skippedCount} 家` : ""}。`,
+      );
+      await loadLeadsList();
+      await ctx.refreshDash?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "相似买家入池失败");
+    } finally {
+      setSimilarBusy(false);
+    }
+  }
+
   const hasActiveFilters =
     runScope !== "all" ||
     profileFilter !== "all" ||
@@ -903,6 +1009,8 @@ export default function LeadPoolPage() {
                       />
                     </th>
                     <th>买家公司 / 官网</th>
+                    <th>命中关键词</th>
+                    <th>采购信号</th>
                     <th>产品线 / 关联画像</th>
                     <th>来源与去重状态</th>
                     <th>国家 / 城市</th>
@@ -949,12 +1057,13 @@ export default function LeadPoolPage() {
                         {renderSortArrow("created_at")}
                       </button>
                     </th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {items.length === 0 ? (
                     <tr>
-                      <td colSpan={10} style={{ textAlign: "center", padding: "36px 16px" }}>
+                      <td colSpan={13} style={{ textAlign: "center", padding: "36px 16px" }}>
                         <div className="muted" style={{ marginBottom: 10 }}>
                           {hasActiveFilters
                             ? "当前筛选条件下暂无匹配线索。"
@@ -1014,6 +1123,31 @@ export default function LeadPoolPage() {
                                 </span>
                               )}
                             </div>
+                          </td>
+
+                          <td style={{ minWidth: 120 }}>
+                            <span className="tag">{matchedKeywordLabel(lead)}</span>
+                          </td>
+
+                          <td style={{ minWidth: 140 }}>
+                            {purchaseSignalList(lead).length > 0 ? (
+                              <div className="signal-tag-row">
+                                {purchaseSignalList(lead).map((sig) => (
+                                  <span className="signal-tag" key={sig}>
+                                    {sig}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                —
+                              </span>
+                            )}
+                            {lead.purchase_signal_score != null && lead.purchase_signal_score > 0 ? (
+                              <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                信号分 {lead.purchase_signal_score}
+                              </div>
+                            ) : null}
                           </td>
 
                           <td style={{ minWidth: 150 }}>
@@ -1109,6 +1243,16 @@ export default function LeadPoolPage() {
 
                           <td className="muted" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
                             {formatDateTimeShort(lead.created_at)}
+                          </td>
+                          <td style={{ whiteSpace: "nowrap" }}>
+                            <button
+                              type="button"
+                              className="ecs-op-link"
+                              disabled={similarBusy}
+                              onClick={() => openSimilarBuyers(lead)}
+                            >
+                              找相似买家
+                            </button>
                           </td>
                         </tr>
                       );
@@ -1805,12 +1949,43 @@ export default function LeadPoolPage() {
                   {detailLead.city ? ` / ${detailLead.city}` : ""}
                 </div>
               </div>
-              <button type="button" onClick={() => setDetailLead(null)}>
-                关闭
-              </button>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  onClick={() => openSimilarBuyers(detailLead)}
+                >
+                  找相似买家
+                </button>
+                <button type="button" onClick={() => setDetailLead(null)}>
+                  关闭
+                </button>
+              </div>
             </div>
 
             <div className="console-drawer-body">
+              <div className="card">
+                <h3>命中关键词与采购信号</h3>
+                <p style={{ margin: "0 0 6px" }}>命中关键词：{matchedKeywordLabel(detailLead)}</p>
+                {purchaseSignalList(detailLead).length > 0 ? (
+                  <div className="signal-tag-row">
+                    {purchaseSignalList(detailLead).map((sig) => (
+                      <span className="signal-tag" key={sig}>
+                        {sig}
+                      </span>
+                    ))}
+                    {detailLead.purchase_signal_score != null && detailLead.purchase_signal_score > 0 ? (
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        信号分 {detailLead.purchase_signal_score}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="muted" style={{ margin: 0 }}>
+                    暂无规则采购信号
+                  </p>
+                )}
+              </div>
+
               <div className="review-meta">
                 <div>
                   <span className="muted">流程状态与分级</span>
@@ -1922,6 +2097,124 @@ export default function LeadPoolPage() {
               ) : null}
             </div>
           </aside>
+        </div>
+      ) : null}
+
+      {similarLead ? (
+        <div className="modal-backdrop" onClick={() => setSimilarLead(null)}>
+          <div
+            className="modal-card similar-buyer-panel"
+            style={{ width: "min(720px, 100%)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: 10,
+              }}
+            >
+              <h3 style={{ margin: 0 }}>找相似买家 · {similarLead.company_name}</h3>
+              <button type="button" onClick={() => setSimilarLead(null)}>
+                关闭
+              </button>
+            </div>
+            <p className="muted" style={{ marginTop: 0 }}>
+              根据当前线索生成检索词，勾选候选后加入线索池。本操作不会自动发信。
+            </p>
+            {similarBusy && !similarResult ? (
+              <p className="muted">正在查找相似买家…</p>
+            ) : null}
+            {similarQueryText(similarResult?.queries).length > 0 ? (
+              <div className="soft-hint">
+                <strong>生成的检索词</strong>
+                <div className="signal-tag-row" style={{ marginTop: 6 }}>
+                  {similarQueryText(similarResult?.queries).map((query) => (
+                    <span className="tag" key={query}>
+                      {query}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {(similarResult?.items || []).length === 0 && similarResult && !similarBusy ? (
+              <p className="muted">未找到相似买家。可稍后更换渠道或国家后再试。</p>
+            ) : null}
+            {(similarResult?.items || []).length > 0 ? (
+              <table className="ecs-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 36 }}>勾选</th>
+                    <th>候选买家</th>
+                    <th>相似原因</th>
+                    <th>来源渠道</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(similarResult?.items || []).map((item, idx) => {
+                    const domain = similarItemDomain(item);
+                    const checked = Boolean(domain && similarSelected.includes(domain));
+                    const channel =
+                      item.source_channel ||
+                      item.acquisition_channel ||
+                      item.channel ||
+                      (item.sources || [])[0] ||
+                      "";
+                    return (
+                      <tr key={`${domain || item.company_name || idx}`}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!domain}
+                            onChange={() => {
+                              if (!domain) return;
+                              setSimilarSelected((prev) =>
+                                prev.includes(domain)
+                                  ? prev.filter((x) => x !== domain)
+                                  : [...prev, domain],
+                              );
+                            }}
+                          />
+                        </td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{item.company_name || domain || "待解析企业"}</div>
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            {item.website || domain || "—"}
+                          </div>
+                        </td>
+                        <td style={{ fontSize: 12 }}>
+                          {item.similarity_reason || item.reason || item.match_reason || "—"}
+                        </td>
+                        <td>
+                          <span className="tag">{channelShortLabel(channel)}</span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : null}
+            {similarImported != null ? (
+              <div className="soft-hint" style={{ marginTop: 10 }}>
+                已加入线索池 {similarImported} 家。
+              </div>
+            ) : null}
+            <div className="btn-row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
+              <button type="button" onClick={() => setSimilarLead(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={similarBusy || similarSelected.length === 0}
+                onClick={importSimilarBuyers}
+              >
+                {similarBusy ? "处理中…" : `加入线索池 (${similarSelected.length})`}
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
     </div>

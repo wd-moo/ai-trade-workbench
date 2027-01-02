@@ -211,6 +211,7 @@ def test_dedup_merge_preserves_and_appends_multiple_profile_links_across_discove
         "/api/v1/crm/import/customers",
         json={
             "profile_id": p_alpha["id"],
+            "target": "crm",
             "rows": [
                 {
                     "company_name": "Sunbelt Patio & Pool LLC",
@@ -258,6 +259,7 @@ def test_dedup_merge_preserves_and_appends_multiple_profile_links_across_discove
         "/api/v1/crm/import/customs",
         json={
             "profile_id": p_gamma["id"],
+            "target": "crm",
             "rows": [
                 {
                     "buyer_name": "SUNBELT PATIO & POOL LLC",

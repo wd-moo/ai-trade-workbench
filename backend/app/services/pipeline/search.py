@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
+import unicodedata
 from html import unescape
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -30,6 +32,162 @@ DATAFORSEO_MAPS_URL = "https://api.dataforseo.com/v3/serp/google/maps/live/advan
 OVERPASS_ALLOWED_HOST = "overpass-api.de"
 OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
 DEFAULT_SEARCH_TIMEOUT = 12.0
+DEFAULT_AROUND_RADIUS_M = 25000
+GRID_SUBQUERY_CAP = 4
+GRID_OFFSET_DEG = 0.15
+
+# 与前端 MAJOR_GRID_CITIES 对齐的大城市名单（网格检索只对这些城市展开）。
+MAJOR_GRID_CITIES: frozenset[str] = frozenset(
+    {
+        "los angeles",
+        "new york",
+        "houston",
+        "chicago",
+        "miami",
+        "dallas",
+        "london",
+        "hamburg",
+        "munich",
+        "berlin",
+        "paris",
+        "milan",
+        "madrid",
+        "barcelona",
+        "dubai",
+        "tokyo",
+        "osaka",
+        "seoul",
+        "sydney",
+        "melbourne",
+        "toronto",
+        "sao paulo",
+        "mexico city",
+    }
+)
+
+# 离线城市坐标表（纬度, 经度）。覆盖 MAJOR_GRID_CITIES 与常见外贸城市。
+CITY_COORDINATES: dict[str, tuple[float, float]] = {
+    "los angeles": (34.0522, -118.2437),
+    "new york": (40.7128, -74.0060),
+    "houston": (29.7604, -95.3698),
+    "chicago": (41.8781, -87.6298),
+    "miami": (25.7617, -80.1918),
+    "dallas": (32.7767, -96.7970),
+    "london": (51.5074, -0.1278),
+    "hamburg": (53.5511, 9.9937),
+    "munich": (48.1351, 11.5820),
+    "berlin": (52.5200, 13.4050),
+    "paris": (48.8566, 2.3522),
+    "milan": (45.4642, 9.1900),
+    "madrid": (40.4168, -3.7038),
+    "barcelona": (41.3874, 2.1686),
+    "dubai": (25.2048, 55.2708),
+    "tokyo": (35.6762, 139.6503),
+    "osaka": (34.6937, 135.5023),
+    "seoul": (37.5665, 126.9780),
+    "sydney": (-33.8688, 151.2093),
+    "melbourne": (-37.8136, 144.9631),
+    "toronto": (43.6532, -79.3832),
+    "sao paulo": (-23.5505, -46.6333),
+    "mexico city": (19.4326, -99.1332),
+    "amsterdam": (52.3676, 4.9041),
+    "rotterdam": (51.9244, 4.4777),
+    "antwerp": (51.2194, 4.4025),
+    "warsaw": (52.2297, 21.0122),
+    "istanbul": (41.0082, 28.9784),
+    "singapore": (1.3521, 103.8198),
+    "bangkok": (13.7563, 100.5018),
+    "jakarta": (-6.2088, 106.8456),
+    "mumbai": (19.0760, 72.8777),
+    "delhi": (28.6139, 77.2090),
+    "ho chi minh city": (10.8231, 106.6297),
+    "kuala lumpur": (3.1390, 101.6869),
+    "manila": (14.5995, 120.9842),
+    "riyadh": (24.7136, 46.6753),
+    "jeddah": (21.4858, 39.1925),
+    "tel aviv": (32.0853, 34.7818),
+    "johannesburg": (-26.2041, 28.0473),
+    "lagos": (6.5244, 3.3792),
+    "nairobi": (-1.2921, 36.8219),
+    "auckland": (-36.8509, 174.7645),
+    "vancouver": (49.2827, -123.1207),
+    "montreal": (45.5017, -73.5673),
+    "guadalajara": (20.6597, -103.3496),
+    "monterrey": (25.6866, -100.3161),
+    "lima": (-12.0464, -77.0428),
+    "santiago": (-33.4489, -70.6693),
+    "bogota": (4.7110, -74.0721),
+    "buenos aires": (-34.6037, -58.3816),
+}
+
+_CITY_ALIASES: dict[str, str] = {
+    "new york city": "new york",
+    "nyc": "new york",
+    "la": "los angeles",
+    "sao paulo": "sao paulo",
+    "sao paulo city": "sao paulo",
+    "mexico": "mexico city",
+    "ciudad de mexico": "mexico city",
+    "cdmx": "mexico city",
+    "saigon": "ho chi minh city",
+    "hcmc": "ho chi minh city",
+    "hochiminh": "ho chi minh city",
+    "hochiminh city": "ho chi minh city",
+    "bombay": "mumbai",
+    "new delhi": "delhi",
+}
+
+GRID_QUADRANTS: tuple[tuple[str, int, int], ...] = (
+    ("NW", 1, -1),
+    ("NE", 1, 1),
+    ("SW", -1, -1),
+    ("SE", -1, 1),
+)
+
+
+def normalize_city_key(city: str) -> str:
+    text = unicodedata.normalize("NFKD", str(city or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff\s\-]", " ", text)
+    text = " ".join(text.lower().split())
+    if text.endswith(" city") and text not in CITY_COORDINATES and text.replace(" city", "") in CITY_COORDINATES:
+        text = text[: -len(" city")]
+    return _CITY_ALIASES.get(text, text)
+
+
+def lookup_city_coordinates(city: str) -> tuple[float, float] | None:
+    key = normalize_city_key(city)
+    if not key:
+        return None
+    return CITY_COORDINATES.get(key)
+
+
+def is_major_grid_city(city: str) -> bool:
+    return normalize_city_key(city) in MAJOR_GRID_CITIES
+
+
+def city_grid_subqueries(city: str, *, grid_coverage: bool = False) -> list[dict[str, Any]]:
+    """返回某个城市的检索槽位。网格开启且城市在大城市名单中时最多 4 个象限子查询。"""
+    coords = lookup_city_coordinates(city)
+    lat = coords[0] if coords else None
+    lon = coords[1] if coords else None
+    base = {"city": city, "lat": lat, "lon": lon, "quadrant": "", "grid": False}
+    if not grid_coverage or not city or not is_major_grid_city(city) or coords is None:
+        return [base]
+    slots: list[dict[str, Any]] = []
+    lat0, lon0 = coords
+    lon_scale = max(0.2, abs(math.cos(math.radians(lat0))))
+    for label, dlat, dlon in GRID_QUADRANTS[:GRID_SUBQUERY_CAP]:
+        slots.append(
+            {
+                "city": city,
+                "lat": round(lat0 + dlat * GRID_OFFSET_DEG, 6),
+                "lon": round(lon0 + (dlon * GRID_OFFSET_DEG) / lon_scale, 6),
+                "quadrant": label,
+                "grid": True,
+            }
+        )
+    return slots or [base]
 
 
 def _safe_record_quota(provider: str, count: int = 1) -> None:
@@ -329,12 +487,39 @@ def _assert_fixed_overpass_url(endpoint: str) -> None:
         raise SearchProviderError("不允许访问未注册的 Overpass 路径")
 
 
-def build_overpass_ql(keyword: str, country: str = "", limit: int = 12) -> str:
+def build_overpass_ql(
+    keyword: str,
+    country: str = "",
+    limit: int = 12,
+    *,
+    city: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
+    radius_m: int = DEFAULT_AROUND_RADIUS_M,
+) -> str:
     safe_kw = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff\s\-]', " ", (keyword or "")).strip()[:60]
     tokens = [t for t in safe_kw.split() if len(t) >= 2][:3]
     pattern = "|".join(re.escape(t) for t in tokens) or "pool|outdoor|wholesale"
     capped = max(1, min(int(limit or 10), 40))
     safe_country = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff\s\-]', "", (country or "")).strip()[:40]
+    use_lat = lat
+    use_lon = lon
+    if use_lat is None or use_lon is None:
+        coords = lookup_city_coordinates(city)
+        if coords:
+            use_lat, use_lon = coords
+    if use_lat is not None and use_lon is not None:
+        radius = max(1000, min(int(radius_m or DEFAULT_AROUND_RADIUS_M), 50000))
+        around = f"(around:{radius},{float(use_lat):.6f},{float(use_lon):.6f})"
+        return (
+            f'[out:json][timeout:12];'
+            f'('
+            f'nwr["name"~"{pattern}",i]["shop"]{around};'
+            f'nwr["name"~"{pattern}",i]["office"]{around};'
+            f'nwr["name"~"{pattern}",i]["craft"]{around};'
+            f');'
+            f'out center {capped};'
+        )
     if safe_country:
         return (
             f'[out:json][timeout:12];'
@@ -363,10 +548,22 @@ def search_osm_overpass(
     country: str = "",
     limit: int = 10,
     timeout: float = 15.0,
+    city: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
+    radius_m: int = DEFAULT_AROUND_RADIUS_M,
 ) -> list[dict[str, Any]]:
     """调用固定官方 HTTPS 接口 https://overpass-api.de/api/interpreter 检索商业 POI。"""
     _assert_fixed_overpass_url(OVERPASS_API_URL)
-    ql = build_overpass_ql(query, country=country, limit=limit)
+    ql = build_overpass_ql(
+        query,
+        country=country,
+        limit=limit,
+        city=city,
+        lat=lat,
+        lon=lon,
+        radius_m=radius_m,
+    )
     headers = {
         "User-Agent": "HaiyuWorkbench/0.2 (B2B POI discovery)",
         "Accept": "application/json",
@@ -667,6 +864,9 @@ def search_google_maps_routed(
     country: str = "",
     serper_key: str = "",
     limit: int = 8,
+    city: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
 ) -> list[dict[str, Any]]:
     """按用户配置的 Google Maps 数据源优先级执行检索并累计额度计数。"""
     from ..settings_store import (
@@ -678,11 +878,13 @@ def search_google_maps_routed(
     )
     from .rpa import _discover_gmaps_scraper_cli, run_gmaps_scraper_cli
 
-    order = resolve_google_maps_candidate_order(include_osm_free=False)
-    if not order and serper_key.strip():
-        order = ["serper"]
-    if not order:
-        raise SearchProviderError("未配置任何可用的 Google Maps 数据源（如 serper_api_key / serpapi_api_key / dataforseo）")
+    primary = resolve_google_maps_candidate_order(include_osm_free=False)
+    if not primary and serper_key.strip():
+        primary = ["serper"]
+    # Paid/gosom first; OSM is the free fallback when those are unavailable or all fail.
+    order = list(primary)
+    if "osm_overpass" not in order:
+        order.append("osm_overpass")
 
     last_err: Exception | None = None
     for prov in order:
@@ -709,7 +911,19 @@ def search_google_maps_routed(
                 if login and pwd:
                     return search_google_maps_dataforseo(query, login=login, password=pwd, limit=limit)
             elif prov == "osm_overpass":
-                return search_osm_overpass(query, country=country, limit=limit)
+                items = search_osm_overpass(
+                    query,
+                    country=country,
+                    limit=limit,
+                    city=city,
+                    lat=lat,
+                    lon=lon,
+                )
+                for item in items:
+                    item["maps_fallback"] = "osm_overpass"
+                    item["source_name"] = "Google Maps 免费兜底 · OpenStreetMap Overpass"
+                    item["source_type"] = "osm_overpass"
+                return items
         except SearchProviderError as exc:
             last_err = exc
             continue

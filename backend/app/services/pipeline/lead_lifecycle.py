@@ -57,6 +57,20 @@ logger = logging.getLogger(__name__)
 
 FetchFn = Callable[[str], dict]
 
+LEGAL_AI_DEEP_MODULES = (
+    "crawl_products",
+    "decision_contacts",
+    "peer_review",
+    "buying_signals",
+    "tier_pitch",
+)
+IMPLEMENTED_AI_DEEP_MODULES = (
+    "crawl_products",
+    "decision_contacts",
+    "peer_review",
+    "tier_pitch",
+)
+
 VALID_LIFECYCLE_STATUSES = ("raw", "cleaning", "needs_review", "ready", "promoted", "rejected")
 VALID_AI_REVIEW_DECISIONS = ("pass", "suspected_competitor", "needs_human_review")
 DEFAULT_PROMOTABLE_LIFECYCLES = frozenset({"ready", "needs_review"})
@@ -122,6 +136,36 @@ def _extract_phone_from_text(text: str, html: str = "") -> str:
     return ""
 
 
+def normalize_ai_deep_modules(modules: list[str] | None) -> list[str] | None:
+    if modules is None:
+        return None
+    if not isinstance(modules, (list, tuple)):
+        raise ValueError("modules 必须是字符串列表")
+    cleaned: list[str] = []
+    for raw in modules:
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        if name not in LEGAL_AI_DEEP_MODULES:
+            raise ValueError(f"未知 AI 深度挖掘模块：{name}")
+        if name not in cleaned:
+            cleaned.append(name)
+    return cleaned
+
+
+def _ai_deep_module_report(modules: list[str] | None) -> tuple[list[str], list[str]]:
+    if modules is None:
+        executed = list(IMPLEMENTED_AI_DEEP_MODULES)
+        skipped = [name for name in LEGAL_AI_DEEP_MODULES if name not in executed]
+        return executed, skipped
+    executed = [name for name in modules if name in IMPLEMENTED_AI_DEEP_MODULES]
+    skipped = [name for name in LEGAL_AI_DEEP_MODULES if name not in executed]
+    for name in modules:
+        if name not in executed and name not in skipped:
+            skipped.append(name)
+    return executed, skipped
+
+
 def _resolve_lead_profile(lead: dict[str, Any], explicit_profile_id: int | None) -> dict[str, Any]:
     for cand_pid in (
         explicit_profile_id,
@@ -146,6 +190,7 @@ def clean_and_enrich_leads(
     enable_ai_deep: bool = False,
     target_lifecycles: set[str] | None = None,
     workspace_id: str = "default",
+    modules: list[str] | None = None,
 ) -> dict[str, Any]:
     """对选中线索（为空时默认处理全部 raw 未清洗线索）执行清洗与分级。
 
@@ -155,6 +200,16 @@ def clean_and_enrich_leads(
     explicit_pid = safe_optional_profile_id(profile_id)
     if explicit_pid is not None and get_profile(explicit_pid) is None:
         raise LookupError("档案不存在")
+
+    selected_modules = normalize_ai_deep_modules(modules) if enable_ai_deep else None
+    executed_modules, skipped_modules = (
+        _ai_deep_module_report(selected_modules) if enable_ai_deep else ([], [])
+    )
+    # modules is None keeps today's full deep-enrich behavior. A provided list skips unselected LLM/deep stages.
+    run_full_deep = selected_modules is None
+    run_crawl_products = run_full_deep or ("crawl_products" in (selected_modules or []))
+    run_peer_review = run_full_deep or ("peer_review" in (selected_modules or []))
+    run_tier_pitch = run_full_deep or ("tier_pitch" in (selected_modules or []))
 
     skipped_promoted: list[int] = []
     missing_ids: list[int] = []
@@ -284,10 +339,12 @@ def clean_and_enrich_leads(
             if eff_fetch is None and _is_reserved_test_domain(lead_domain):
                 offline_dns_fallback = True
             else:
+                # Unselected crawl_products still keeps a homepage fetch so rule cleaning can extract emails.
                 crawled = crawl_mod.crawl_site(
                     website,
                     fetch=eff_fetch,
                     delay_seconds=0.0 if eff_fetch is not None else None,
+                    max_pages=crawl_mod.MAX_PAGES if run_crawl_products or not enable_ai_deep else 1,
                 )
                 err_msg = str(crawled.get("error") or "")
                 if (
@@ -350,7 +407,7 @@ def clean_and_enrich_leads(
 
         enrich_engine = "deterministic_fallback"
         ai_business_focus = ""
-        if allow_llm:
+        if allow_llm and run_crawl_products:
             try:
                 enrich_prompt = (
                     "根据企业公开信息提取主营业务一句话摘要（不超过80字），不要编造联系方式。返回 JSON：{\"business_focus\": \"...\"}\n"
@@ -554,7 +611,7 @@ def clean_and_enrich_leads(
         )
 
         review_engine = "deterministic_fallback"
-        if not hard_compliance_veto and allow_llm:
+        if not hard_compliance_veto and allow_llm and run_peer_review:
             try:
                 peer_prompt = (
                     "判断该企业对我们而言是目标海外采购商(pass)、明确同行制造商(suspected_competitor)、"
@@ -645,7 +702,7 @@ def clean_and_enrich_leads(
         }
         research = research_and_score(lead_for_scoring, profile, page_for_scoring)
         research_engine = "deterministic_fallback"
-        if allow_llm:
+        if allow_llm and run_tier_pitch:
             try:
                 llm_calls += 1
                 model_res = runner_mod.complete_json(research_prompt(lead_for_scoring, profile, page_for_scoring))
@@ -764,6 +821,8 @@ def clean_and_enrich_leads(
         "skipped_promoted": skipped_promoted,
         "missing_ids": missing_ids,
         "items": cleaned_items,
+        "executed_modules": executed_modules,
+        "skipped_modules": skipped_modules,
         "requires_human_gate": True,
         "auto_send": False,
     }
@@ -776,6 +835,7 @@ def ai_deep_enrich_leads(
     fetch_fn: FetchFn | None = None,
     check_mx: bool = True,
     workspace_id: str = "default",
+    modules: list[str] | None = None,
 ) -> dict[str, Any]:
     """显式执行 AI 深度挖掘与 AI 同行/背调审核接口（enable_ai_deep=True）。"""
     return clean_and_enrich_leads(
@@ -786,6 +846,7 @@ def ai_deep_enrich_leads(
         enable_ai_deep=True,
         target_lifecycles={"raw", "ready", "needs_review"},
         workspace_id=workspace_id,
+        modules=modules,
     )
 
 

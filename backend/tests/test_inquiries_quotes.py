@@ -412,12 +412,16 @@ def test_approve_with_blocked_edit_does_not_persist(client):
 def test_export_gates_csv_injection_and_baoyang_seller(client):
     from app.services.inquiries.quotes import csv_safe_cell, quote_csv
 
+    from app.services.export import safe_cell
+
     assert csv_safe_cell("=1+1") == "'=1+1"
     assert csv_safe_cell("+cmd") == "'+cmd"
     assert csv_safe_cell("-2") == "'-2"
     assert csv_safe_cell("@SUM(A1)") == "'@SUM(A1)"
     assert csv_safe_cell("\tTAB") == "'\tTAB"
     assert csv_safe_cell("\rCR") == "'\rCR"
+    for sample in ("=1+1", "＝1+1", "  @SUM(A1)", "\tTAB"):
+        assert csv_safe_cell(sample) == safe_cell(sample)
     escaped = quote_csv({"seller": "=HYPERLINK(\"http://evil\")", "buyer": "Buyer"})
     assert "'=HYPERLINK" in escaped
 

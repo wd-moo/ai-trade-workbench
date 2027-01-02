@@ -302,6 +302,7 @@ def test_crm_imports_return_ids_and_cleaning_recommended(client):
         "/api/v1/crm/import/customs",
         json={
             "profile_id": prof["id"],
+            "target": "crm",
             "rows": [
                 {
                     "buyer_name": "Pacific Flow Controls Inc",
@@ -325,6 +326,7 @@ def test_crm_imports_return_ids_and_cleaning_recommended(client):
         "/api/v1/crm/import/customers",
         json={
             "profile_id": prof["id"],
+            "target": "crm",
             "rows": [
                 {
                     "company_name": "Nordic Industrial Piping AB",

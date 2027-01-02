@@ -230,6 +230,9 @@ def remove_entry(
     return {"ok": True, "removed": entry}
 
 
+MAX_SUPPRESSION_IMPORT_ROWS = 500
+
+
 def import_csv(csv_text: str, workspace_id: str = "default", profile_id: int | None = None) -> dict[str, Any]:
     text = (csv_text or "").lstrip("\ufeff")
     if not text.strip():
@@ -237,11 +240,14 @@ def import_csv(csv_text: str, workspace_id: str = "default", profile_id: int | N
     reader = csv.DictReader(io.StringIO(text))
     if not reader.fieldnames:
         raise ValueError("CSV 缺少表头")
+    rows = list(reader)
+    if len(rows) > MAX_SUPPRESSION_IMPORT_ROWS:
+        raise ValueError(f"单次最多导入 {MAX_SUPPRESSION_IMPORT_ROWS} 行数据")
     created = 0
     updated = 0
     errors: list[str] = []
     pid = current_profile_id(profile_id)
-    for index, row in enumerate(reader, start=2):
+    for index, row in enumerate(rows, start=2):
         payload = {str(key or "").strip().lower(): (value or "").strip() for key, value in row.items()}
         try:
             before = _find_existing(

@@ -1074,7 +1074,7 @@ def test_outreach_round_progress_labels_and_sender_email_security(client):
     assert client.put("/api/v1/settings/sender-email", json={"smtp_port": 70000}).status_code == 400
 
 
-def test_leads_import_file_and_ai_deep_modules_contract(client):
+def test_leads_import_file_and_ai_deep_modules_contract(client, monkeypatch):
     _clear_profiles(client)
     prof = _create_profile(client, name="线索文件导入联调画像", target_product="Solar Garden Light")
     csv_bytes = (
@@ -1105,5 +1105,61 @@ def test_leads_import_file_and_ai_deep_modules_contract(client):
     deep_body = deep.json()
     assert deep_body["processed"] == 1
     assert deep_body["selected_modules"] == ["crawl_products", "peer_review", "tier_pitch"]
+    assert "crawl_products" in deep_body["executed_modules"]
+    assert "peer_review" in deep_body["executed_modules"]
+    assert "tier_pitch" in deep_body["executed_modules"]
+    assert "decision_contacts" in deep_body["skipped_modules"]
+    assert "buying_signals" in deep_body["skipped_modules"]
     assert deep_body["auto_send"] is False
     assert deep_body["requires_human_gate"] is True
+
+    unknown = client.post(
+        "/api/v1/leads/ai-deep-enrich",
+        json={"lead_ids": [lead_id], "profile_id": prof["id"], "check_mx": False, "modules": ["not_a_module"]},
+    )
+    assert unknown.status_code == 400
+
+    from app.services.pipeline import runner as pipeline_runner
+
+    llm_calls_seen: list[str] = []
+    monkeypatch.setattr(pipeline_runner, "llm_available", lambda: True)
+
+    def spy(prompt: str):
+        llm_calls_seen.append(prompt)
+        return {"business_focus": "x", "decision": "pass", "summary": "s", "score": 80, "tier": "A"}
+
+    monkeypatch.setattr(pipeline_runner, "complete_json", spy)
+    contacts_only = client.post(
+        "/api/v1/leads/ai-deep-enrich",
+        json={
+            "lead_ids": [lead_id],
+            "profile_id": prof["id"],
+            "check_mx": False,
+            "modules": ["decision_contacts"],
+        },
+    )
+    assert contacts_only.status_code == 200, contacts_only.text
+    contacts_body = contacts_only.json()
+    assert contacts_body["selected_modules"] == ["decision_contacts"]
+    assert contacts_body["executed_modules"] == ["decision_contacts"]
+    assert "peer_review" in contacts_body["skipped_modules"]
+    assert "tier_pitch" in contacts_body["skipped_modules"]
+    assert "buying_signals" in contacts_body["skipped_modules"]
+    assert contacts_body["llm_calls"] == 0
+    assert llm_calls_seen == []
+
+    signals = client.post(
+        "/api/v1/leads/ai-deep-enrich",
+        json={
+            "lead_ids": [lead_id],
+            "profile_id": prof["id"],
+            "check_mx": False,
+            "modules": ["buying_signals"],
+        },
+    )
+    assert signals.status_code == 200, signals.text
+    signals_body = signals.json()
+    assert signals_body["selected_modules"] == ["buying_signals"]
+    assert "buying_signals" in signals_body["skipped_modules"]
+    assert "buying_signals" not in signals_body["executed_modules"]
+    assert signals_body["llm_calls"] == 0

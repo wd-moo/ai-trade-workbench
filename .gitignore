@@ -16,6 +16,9 @@ frontend/.vite/
 # Local runtime data (SQLite, keys, backups)
 data/*
 !data/.gitkeep
+.env
+.env.*
+!.env.example
 
 # OS / editor
 .DS_Store

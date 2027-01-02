@@ -145,7 +145,8 @@ def test_channels_endpoint_metadata_and_serper_key_security(client):
         assert required_fields <= set(item.keys())
 
     assert channels["google_search"]["configured"] is False and channels["google_search"]["status"] == "needs_config"
-    assert channels["google_maps"]["configured"] is False and channels["google_maps"]["status"] == "needs_config"
+    assert channels["google_maps"]["configured"] is True and channels["google_maps"]["status"] == "ready"
+    assert "OpenStreetMap" in channels["google_maps"]["config_hint"]
     assert channels["duckduckgo"]["configured"] is True and channels["duckduckgo"]["status"] == "ready"
     assert channels["bing"]["configured"] is True and channels["bing"]["status"] == "ready"
     assert channels["customs_import"]["configured"] is True and channels["customs_import"]["status"] == "ready"
@@ -181,7 +182,7 @@ def test_channels_endpoint_metadata_and_serper_key_security(client):
 
 def test_unconfigured_or_pending_channels_never_fabricate_leads(client):
     client.put("/api/v1/settings", json={"serper_api_key": ""})
-    for bad_channel in ("google_search", "google_maps", "linkedin_search", "b2b_directory", "customer_import", "nonexistent"):
+    for bad_channel in ("google_search", "linkedin_search", "b2b_directory", "customer_import", "nonexistent"):
         r1 = client.post("/api/v1/pipeline/step/collect", json={"channel": bad_channel, "keywords": "pool"})
         assert r1.status_code == 400, f"{bad_channel} 应返回 400"
         r2 = client.post("/api/v1/pipeline/run", json={"channel": bad_channel, "keywords": "pool"})
@@ -349,7 +350,7 @@ def test_customs_import_gbk_csv_xlsx_merging_and_formula_guard(client):
     res = client.post(
         "/api/v1/crm/import/customs",
         files={"file": ("customs_gbk.csv", gbk_csv, "text/csv")},
-        data={"source_label": "2026 北美海关提单"},
+        data={"source_label": "2026 北美海关提单", "target": "crm"},
     )
     assert res.status_code == 200, res.text
     body = res.json()
@@ -373,6 +374,7 @@ def test_customs_import_gbk_csv_xlsx_merging_and_formula_guard(client):
     res_xlsx = client.post(
         "/api/v1/crm/import/customs",
         files={"file": ("customs.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"target": "crm"},
     )
     assert res_xlsx.status_code == 200, res_xlsx.text
     assert res_xlsx.json()["created"] == 0 and res_xlsx.json()["updated"] == 1
@@ -421,6 +423,7 @@ def test_customs_and_customer_import_security_limits_and_source_annotation(clien
         "/api/v1/crm/import/customers",
         json={
             "source_label": "2026 春季广交会名片",
+            "target": "crm",
             "rows": [
                 {
                     "客户名称": "EuroGarden Handels GmbH",
@@ -652,6 +655,7 @@ def test_mf1_spoofed_zip_header_bomb_and_shared_strings_amplification_blocked(cl
     res_amp = no_raise_client.post(
         "/api/v1/crm/import/customers",
         files={"file": ("shared_amp.xlsx", amp_zip.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"target": "crm"},
     )
     assert res_amp.status_code == 200, res_amp.text
     customers = client.get("/api/v1/crm/customers", params={"channel": "customer_import"}).json()["items"]

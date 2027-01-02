@@ -6,18 +6,46 @@ import json
 from typing import Any
 
 from ..ai.json_extract import extract_json
-from ..ai.providers import build_provider
+from ..ai.providers import build_provider, normalize_mode
 from ..settings_store import get_api_key_for_base_url, get_public_settings
+
+
+def _selected_cli_id(settings: dict[str, Any]) -> str:
+    from ..ai.local_cli import CLI_IDS
+
+    cli_id = str(settings.get("local_cli_provider") or "").strip()
+    if cli_id:
+        return cli_id
+    legacy_cli = str(settings.get("cli_name") or "").strip()
+    return legacy_cli if legacy_cli in CLI_IDS else "gemini"
+
+
+def _mode_c_cli_runnable(settings: dict[str, Any]) -> bool:
+    from ..ai.local_cli import discover_local_clis, local_cli_disabled
+
+    if local_cli_disabled():
+        return False
+    cli_id = _selected_cli_id(settings)
+    custom_paths = settings.get("local_cli_custom_paths") or {}
+    items = {item["id"]: item for item in discover_local_clis(custom_paths=custom_paths, hydrate=False)}
+    return bool((items.get(cli_id) or {}).get("runnable"))
 
 
 def llm_available() -> bool:
     settings = get_public_settings()
-    base_url = str(settings.get("api_base_url") or "")
-    return (settings.get("ai_mode") or "A").upper() == "B" and bool(get_api_key_for_base_url(base_url))
+    mode = normalize_mode(settings.get("ai_mode") or "A")
+    if mode == "A":
+        return False
+    if mode == "B":
+        base_url = str(settings.get("api_base_url") or "")
+        return bool(get_api_key_for_base_url(base_url))
+    if mode == "C":
+        return _mode_c_cli_runnable(settings)
+    return False
 
 
 def complete_json(prompt: str) -> dict[str, Any]:
-    provider = build_provider("B")
+    provider = build_provider()
     raw = provider.complete(prompt)
     parsed = extract_json(raw)
     if not isinstance(parsed, dict):

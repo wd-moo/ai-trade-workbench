@@ -39,6 +39,7 @@ from ..services.crm.importers import (
     import_customs_records,
     parse_tabular_bytes,
     parse_tabular_text,
+    resolve_import_target,
 )
 from ..services.crm.samples import (
     apply_draft_action,
@@ -348,18 +349,35 @@ def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
     return default
 
 
+def _parse_optional_bool(raw: Any) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 async def _extract_import_payload(
     request: Request,
     query_profile_id: int | None,
     query_source_label: str | None = None,
     query_source_channel: str | None = None,
     query_direct_import: bool | None = None,
-) -> tuple[int | None, list[dict[str, Any]], str, str, bool]:
+    query_target: str | None = None,
+    query_into_lead_pool: bool | None = None,
+) -> tuple[int | None, list[dict[str, Any]], str, str, bool, str]:
     content_type = (request.headers.get("content-type") or "").lower()
     explicit_pid = query_profile_id
     source_label = query_source_label or ""
     source_channel = query_source_channel or ""
     direct_flag = bool(query_direct_import) if query_direct_import is not None else False
+    target_raw = query_target
+    into_lead_pool = query_into_lead_pool
     rows: list[dict[str, Any]] = []
 
     if "multipart/form-data" in content_type:
@@ -375,6 +393,10 @@ async def _extract_import_payload(
             source_channel = str(form.get("source_channel"))
         if query_direct_import is None and form.get("direct_import") is not None:
             direct_flag = _parse_bool_flag(form.get("direct_import"))
+        if target_raw is None and form.get("target") is not None:
+            target_raw = str(form.get("target"))
+        if into_lead_pool is None and form.get("into_lead_pool") is not None:
+            into_lead_pool = _parse_optional_bool(form.get("into_lead_pool"))
         upload = form.get("file")
         if upload is None or not hasattr(upload, "read"):
             raise HTTPException(status_code=400, detail="请通过 file 字段上传 CSV 或 .xlsx 文件")
@@ -401,6 +423,12 @@ async def _extract_import_payload(
         source_channel = source_channel or str(body.get("source_channel") or body.get("channel") or "")
         if query_direct_import is None and "direct_import" in body:
             direct_flag = _parse_bool_flag(body.get("direct_import"))
+        if target_raw is None and body.get("target") is not None:
+            target_raw = str(body.get("target"))
+        if into_lead_pool is None and "into_lead_pool" in body:
+            into_lead_pool = _parse_optional_bool(body.get("into_lead_pool"))
+            if into_lead_pool is None:
+                into_lead_pool = _parse_bool_flag(body.get("into_lead_pool"))
         if isinstance(body.get("rows"), list):
             rows.extend(r for r in body["rows"] if isinstance(r, dict))
         if body.get("csv_text"):
@@ -409,8 +437,17 @@ async def _extract_import_payload(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    try:
+        resolved_target = resolve_import_target(
+            target=target_raw,
+            into_lead_pool=into_lead_pool,
+            direct_import=direct_flag,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     pid = _optional_profile_id(explicit_pid) if (direct_flag and explicit_pid is None) else _profile_id(explicit_pid)
-    return pid, rows, source_label, source_channel, direct_flag
+    return pid, rows, source_label, source_channel, direct_flag, resolved_target
 
 
 @router.post("/import/customs")
@@ -419,12 +456,25 @@ async def api_import_customs(
     profile_id: int | None = None,
     source_label: str | None = None,
     direct_import: bool | None = None,
+    target: str | None = None,
+    into_lead_pool: bool | None = None,
 ) -> dict[str, Any]:
-    pid, rows, label, _, direct_flag = await _extract_import_payload(
-        request, profile_id, source_label, query_direct_import=direct_import
+    pid, rows, label, _, direct_flag, resolved_target = await _extract_import_payload(
+        request,
+        profile_id,
+        source_label,
+        query_direct_import=direct_import,
+        query_target=target,
+        query_into_lead_pool=into_lead_pool,
     )
     try:
-        return import_customs_records(pid, rows, source_label=label or "海关提单数据", direct_import=direct_flag)
+        return import_customs_records(
+            pid,
+            rows,
+            source_label=label or "海关提单数据",
+            direct_import=direct_flag,
+            target=resolved_target,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -436,9 +486,17 @@ async def api_import_customers_directory(
     source_label: str | None = None,
     source_channel: str | None = None,
     direct_import: bool | None = None,
+    target: str | None = None,
+    into_lead_pool: bool | None = None,
 ) -> dict[str, Any]:
-    pid, rows, label, channel, direct_flag = await _extract_import_payload(
-        request, profile_id, source_label, source_channel, query_direct_import=direct_import
+    pid, rows, label, channel, direct_flag, resolved_target = await _extract_import_payload(
+        request,
+        profile_id,
+        source_label,
+        source_channel,
+        query_direct_import=direct_import,
+        query_target=target,
+        query_into_lead_pool=into_lead_pool,
     )
     try:
         return import_customer_directory(
@@ -447,6 +505,7 @@ async def api_import_customers_directory(
             source_label=label or "客户名单导入",
             source_channel=channel or "customer_import",
             direct_import=direct_flag,
+            target=resolved_target,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
